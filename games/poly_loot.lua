@@ -7031,6 +7031,12 @@ end)()
 	pcall(function()
 		MapR.TravelResult.OnClientEvent:Connect(function(a) lastRes = a end)
 	end)
+	local ItemReg
+	pcall(function() ItemReg = require(RS.Inventory_Engine.Modules.ItemRegistry) end)
+	local function travelStone()
+		local def = ItemReg and ItemReg.Map
+		return type(def) == "table" and not def.Equippable
+	end
 	local NAMES = {}
 	for id, d in pairs(MapC.Destinations or {}) do NAMES[id] = d.name or id end
 	-- how far `goal` is from the nearest discovered warp point (boss trips count warp + ride, not a straight ride)
@@ -7104,6 +7110,32 @@ end)()
 				if c:GetAttribute("Mounted") ~= true then break end
 			end
 			task.wait(0.3)
+		end
+		if travelStone() then
+			local p0 = hrp.Position
+			st.warpedTo = {id = best, at = os.clock()}
+			log(("วาร์ปด้วย Travel Stone → %s (เดินเองไกล %.0f stud · จากจุดวาร์ปเหลือ %.0f)"):format(NAMES[best], d, bd))
+			st.status = ("วาร์ปไป %s"):format(NAMES[best])
+			local moved = false
+			pcall(function() MapR.MapOpen:FireServer(true) end)
+			task.wait(0.5)
+			lastRes = nil
+			pcall(function() MapR.Travel:FireServer(best) end)
+			local t0 = os.clock()
+			while os.clock() - t0 < 7 do
+				task.wait(0.25)
+				if type(lastRes) == "table" and lastRes.ok == false then break end
+				local _, h = char()
+				if h and (h.Position - p0).Magnitude > 100 then moved = true; task.wait(1.2) break end
+			end
+			pcall(function() MapR.MapOpen:FireServer(false) end)
+			if not moved then
+				local why = type(lastRes) == "table" and tostring(lastRes.reason) or "ไม่มีคำตอบ"
+				log(("วาร์ปไม่สำเร็จ (%s)"):format(why))
+				if why == "combat" then st.combatAt = os.clock() else quietUntil = os.clock() + 30 end
+				return false
+			end
+			return true
 		end
 		local held = c:FindFirstChildOfClass("Tool")
 		st.warping = true   -- st.fixHeld must not put the Map away while we're about to use it
