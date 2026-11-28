@@ -4589,7 +4589,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		local h0, t0 = o:GetAttribute("Health"), os.clock()
 		local lastHp, lastHit, nudged = h0, os.clock(), false
 		say(("ขุด %s ด้วย %s"):format(oreKind(o), tool.id))
-		while o.Parent and not o:GetAttribute(MC.BROKEN_ATTR) and os.clock() - t0 < 25 do
+		while o.Parent and not o:GetAttribute(MC.BROKEN_ATTR) and os.clock() - t0 < 180 do
 			if interrupted() then return end
 			local sd = surf()
 			if sd > 8 then return end   -- something pulled us away (boss / player): don't swing at air
@@ -4615,7 +4615,10 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			pcall(function() held:Activate() end)
 			task.wait(0.35)
 			local hp = o:GetAttribute("Health")
-			if hp ~= lastHp then lastHp, lastHit = hp, os.clock() end
+			if hp ~= lastHp then
+				lastHp, lastHit = hp, os.clock()
+				say(("ขุด %s ด้วย %s · เลือด %s/%s"):format(oreKind(o), tool.id, tostring(hp), tostring(h0)))
+			end
 			if os.clock() - lastHit > 5 then
 				if nudged then break end
 				-- 5 s without a dent: re-approach from the game's stance once more
@@ -4624,8 +4627,8 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			end
 		end
 		if o.Parent and not o:GetAttribute(MC.BROKEN_ATTR) then
-			G.noDent = (G.noDent or 0) + 1
-			if G.noDent >= 2 then
+			if o:GetAttribute("Health") == h0 then G.noDent = (G.noDent or 0) + 1 end
+			if (G.noDent or 0) >= 2 then
 				-- two ores in a row without a dent: re-draw the pickaxe the server way before blaming the ores
 				G.noDent = 0
 				local d = invData()
