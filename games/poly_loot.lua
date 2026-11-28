@@ -4791,7 +4791,22 @@ end)()
 	-- where the player stood when "start" worked (the prompt itself sits 7 studs further in, at 1314, 192.75, -84)
 	local DOOR = Vector3.new(1307.5, 186.3, -85)
 	local function towerNow() return plr:GetAttribute("TowerRun") ~= nil or plr:GetAttribute("TowerState") ~= nil end
-	local function srvNow() return towerNow() or plr:GetAttribute("VDRun") ~= nil or workspace:GetAttribute("DungeonServer") ~= nil end
+	local SAVANNA_PLACE = 100269907687811
+	local DG
+	if game.PlaceId == SAVANNA_PLACE or (workspace:FindFirstChild("Worlds") and workspace.Worlds:FindFirstChild("Savanna")) then
+		DG = {key = "Savanna", name = "Iron Kraal", engine = "SavannaDungeon_Engine", chain = "SavannaDungeon_Chain",
+			markers = "SD_Markers", minLevel = 340, seal = Vector3.new(24513.9, 213.5, 525),
+			gate = function() return workspace.Worlds.Savanna.IronKraalGate end,
+			sealPart = function(g) return g:FindFirstChild("Seal") end}
+	else
+		DG = {key = "Volcano", name = "Dragon's Hoard", engine = "VolcanoDungeon_Engine", chain = "VolcanoDungeon_Chain",
+			markers = "VD_Markers", minLevel = 300, seal = Vector3.new(195.2, 168.8, -3672.7),
+			gate = function() return workspace.Volcano.Assets.DungeonEntrance.DragonSeal end,
+			sealPart = function(g) return g:FindFirstChild("Seal") end}
+	end
+	st.dungeonProfile = DG
+	local function dungeonRun() return plr:GetAttribute("VDRun") or plr:GetAttribute("SDRun") end
+	local function srvNow() return towerNow() or dungeonRun() ~= nil or workspace:GetAttribute("DungeonServer") ~= nil end
 	st.towerSrvNow = srvNow
 	st.towerSrv = srvNow() or nil
 	local T = {state = nil, stateAt = -1e9, startAt = -1e9, res = nil, sent = {}, readyRun = nil, endedAt = nil}
@@ -4888,14 +4903,14 @@ end)()
 						T.readyRun = run
 						task.spawn(ask, "ready")
 					end
-				elseif e.dungeonAuto and plr:GetAttribute("VDRun") ~= nil then
-					local vd = plr:GetAttribute("VDRun")
+				elseif e.dungeonAuto and dungeonRun() ~= nil then
+					local vd = dungeonRun()
 					if not st.tw or st.tw.run ~= vd then
 						st.tw = {run = vd, kind = "vd", floor = 0, at = os.clock()}
 						T.runDeaths0, T.lastRoomMin, T.roomMinHp = st.deaths or 0, 100, 100
 						st.target, st.blocker, st.bossLock = nil, nil, nil
 						path.wps = nil
-						log("Dungeon: อยู่ใน Dragon's Hoard แล้ว")
+						log(("Dungeon: อยู่ใน %s แล้ว"):format(DG.name))
 					end
 				elseif st.tw then
 					st.tw = nil
@@ -5145,7 +5160,7 @@ end)()
 			local sh = r:FindFirstChild("Shell")
 			local tf = sh and sh:FindFirstChild("Top_flag")
 			if tf then p = tf.Position return end
-			local mk = r:FindFirstChild("VD_Markers")
+			local mk = r:FindFirstChild("VD_Markers") or r:FindFirstChild("SD_Markers")
 			local sum, n = Vector3.zero, 0
 			for _, d in ipairs(mk and mk:GetChildren() or {}) do
 				if d:IsA("BasePart") and d.Name:match("^Spawn") then sum += d.Position; n += 1 end
@@ -5180,11 +5195,14 @@ end)()
 			return g.at
 		end
 		local want = state == "fight" and room or room + 1
-		local chain = workspace:FindFirstChild("VolcanoDungeon_Chain")
+		local chain = workspace:FindFirstChild(DG.chain) or workspace:FindFirstChild("VolcanoDungeon_Chain")
 		local best, bd
 		for _, ch in ipairs(chain and chain:GetChildren() or {}) do
 			for _, r in ipairs(ch:GetChildren()) do
-				if r:GetAttribute("VDIndex") == want then
+				-- room number: VDIndex / SDIndex attr, else the "NN_" in the folder name
+				local idx = r:GetAttribute("VDIndex") or r:GetAttribute("SDIndex") or r:GetAttribute("RoomIndex")
+					or tonumber(tostring(r.Name):match("^(%d+)_"))
+				if idx == want then
 					local c = roomCentre(r)
 					local d = c and (c - hrp.Position).Magnitude
 					if d and (not bd or d < bd) then best, bd = c, d end
@@ -5194,8 +5212,8 @@ end)()
 		return best
 	end
 	-- wave spawn spots (Scene "wave" {spots, room}) -> wait where they rise; cleared -> forget
-	pcall(function()
-		RS.VolcanoDungeon_Engine.Remotes.Scene.OnClientEvent:Connect(function(kind, d)
+	for _, engName in ipairs({"VolcanoDungeon_Engine", "SavannaDungeon_Engine"}) do pcall(function()
+		RS[engName].Remotes.Scene.OnClientEvent:Connect(function(kind, d)
 			if not alive() or type(d) ~= "table" then return end
 			if kind == "wave" and type(d.spots) == "table" then
 				local sum, n = Vector3.zero, 0
@@ -5218,15 +5236,15 @@ end)()
 				log(("Dungeon: เก็บความโลภแล้ว (Greed %s)"):format(tostring(plr:GetAttribute("VDGreed"))))
 			end
 		end)
-	end)
+	end) end
 	st.dungeonLobby = function()
 		if not e.dungeonAuto then st.dungeonTrip = nil return false end
 		if srvNow() then return false end
-		if (tonumber(plr:GetAttribute("Level")) or 0) < 300 then return false end
+		if (tonumber(plr:GetAttribute("Level")) or 0) < DG.minLevel then return false end
 		local _, hrp = char()
 		if not hrp then return false end
-		local gate, seal = nil, SEAL
-		pcall(function() gate = workspace.Volcano.Assets.DungeonEntrance.DragonSeal; seal = gate.Seal.Position end)
+		local gate, seal = nil, DG.seal
+		pcall(function() gate = DG.gate(); seal = DG.sealPart(gate).Position end)
 		st.dungeonTrip = true
 		st.target, lookAt = nil, nil
 		st.bossActive = false
@@ -5234,7 +5252,7 @@ end)()
 		local d = flat(seal - hrp.Position).Magnitude
 		if d > 6 then
 			if st.tripMove then st.tripMove({pos = seal, kind = "Dungeon", d = d}) else moveTo(seal) end
-			st.status = ("Auto Dungeon: ไปแท่นประตู Dragon's Hoard · %.0f stud"):format(d)
+			st.status = ("Auto Dungeon: ไปแท่นประตู %s · %.0f stud"):format(DG.name, d)
 			return true
 		end
 		stopMove()
@@ -5491,7 +5509,7 @@ end)()
 	TL:Label({Text = "เปิดแล้ว Tower มาก่อน Farm/Boss: ระหว่างพัก (แพ้ติด) บอทกลับไปฟาร์ม/ตีบอสตามที่ตั้งไว้\nในหอคอยใช้ระบบตี/หลบ/กินยาเดียวกับ Farm แต่ไม่ถอยพักเลือด (ชั้นละ 180 วิ)\nชั้นที่ผ่านแล้วเล่นซ้ำไม่ได้ของ → เริ่มที่ชั้นสูงสุด + 1 เสมอ"})
 	local DgTab = TG:Tab({Name = "Dungeon", Image = "rbxassetid://10723346959"})
 	local DL = DgTab:Section({Side = "Left"})
-	DL:Header({Text = "Dragon's Hoard (ประตู Volcano · เลเวล 300+)"})
+	DL:Header({Text = DG.key == "Savanna" and "Iron Kraal (ประตู Savanna · เลเวล 340+ · บอส Steel Rhino)" or "Dragon's Hoard (ประตู Volcano · เลเวล 300+)"})
 	DL:Toggle({Name = "Auto Dungeon (ไปยืนแท่นประตูเอง · ตีทุกห้อง + บอส)", Default = e.dungeonAuto, Callback = function(v) e.dungeonAuto = v; sv() end}, "PLDungeonAuto")
 	DL:Toggle({Name = "└ จบรอบแล้วลงรอบใหม่ต่อเลย (ปิด = กลับโลกปกติ)", Default = e.dungeonAgain, Callback = function(v) e.dungeonAgain = v; sv() end}, "PLDungeonAgain")
 	DL:Toggle({Name = "└ เก็บความโลภ (Greed) ที่แท่นหลังเคลียร์ห้อง (+25% ดวง · มอนแรงขึ้น)", Default = e.dungeonGreed, Callback = function(v) e.dungeonGreed = v; sv() end}, "PLDungeonGreed")
@@ -5510,7 +5528,7 @@ end)()
 	task.spawn(function()
 		while alive() do
 			pcall(function()
-				local vd = plr:GetAttribute("VDRun")
+				local vd = dungeonRun()
 				dgLbl:UpdateName(("%s\nวาร์ปหลบ %d ครั้ง · วาร์ปเข้าหา %d ครั้ง"):format(
 					vd and ("ในดันเจี้ยน (run " .. tostring(vd) .. ")") or (e.dungeonAuto and "อยู่ข้างนอก · จะไปแท่นประตูเอง" or "Auto Dungeon ปิดอยู่"),
 					T.tps or 0, T.hops or 0))
@@ -6977,7 +6995,7 @@ end)()
 		moveTo(trip.pos)
 	end
 	st.bossTrip = function(hrp)
-		if not e.bossHunt or st.tw then return nil end
+		if not e.bossHunt or st.tw or game.PlaceId == 100269907687811 then return nil end
 		local best
 		for kind in pairs(e.bossPick) do
 			local bt = e.bossTimes and e.bossTimes[kind]
@@ -7064,7 +7082,7 @@ end)()
 	plr.CharacterAdded:Connect(hookHurt)
 	local LOCK = (tonumber(MapC.COMBAT_LOCK) or 8) + 0.7
 	st.tryWarp = function(goal, force)
-		if not e.warpOn or manual() or (st.towerSrvNow and st.towerSrvNow()) then return false end
+		if not e.warpOn or manual() or (st.towerSrvNow and st.towerSrvNow()) or game.PlaceId == 100269907687811 then return false end
 		-- in combat: no warp yet (the trip keeps riding away meanwhile; riding never swings)
 		if os.clock() - (st.combatAt or 0) < LOCK then st.warpWaiting = true return false end
 		st.warpWaiting = nil
