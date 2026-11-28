@@ -4189,19 +4189,27 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		local wb = workspace:FindFirstChild("WorldBits")
 		if wb then ex[#ex + 1] = wb end
 		hopRpG.FilterDescendantsInstances = ex
-		local top = math.max(hrp.Position.Y, ty) + 8
-		local hit = workspace:Raycast(Vector3.new(dest.X, top, dest.Z), Vector3.new(0, -(top - math.min(hrp.Position.Y, ty) + 14), 0), hopRpG)
+		local hit
+		for _, top in ipairs({ty + 5, math.max(hrp.Position.Y, ty) + 8}) do
+			local h = workspace:Raycast(Vector3.new(dest.X, top, dest.Z), Vector3.new(0, -(top - math.min(hrp.Position.Y, ty) + 14), 0), hopRpG)
+			if h and math.abs(h.Position.Y - ty) < 12 then hit = h break end
+		end
 		if not hit then return "fail" end
 		local land = Vector3.new(dest.X, hit.Position.Y + 3, dest.Z)
 		local d3 = (land - hrp.Position).Magnitude
 		if d3 > 28 then return used > 0 and "wait" or "fail" end
+		local seg = land - hrp.Position
+		if seg.Magnitude > 1 then
+			local wall = workspace:Raycast(hrp.Position + Vector3.new(0, 1, 0), seg, hopRpG)
+			if wall and (wall.Position - hrp.Position).Magnitude < seg.Magnitude - 2 then return "fail" end
+		end
 		stopMove()
 		local look = fd > 0.5 and (land + v.Unit) or (land + hrp.CFrame.LookVector)
 		c:PivotTo(CFrame.lookAt(land, Vector3.new(look.X, land.Y, look.Z)))
 		hopLog[#hopLog + 1] = {t = now, d = d3}
 		G.hops += 1
-		-- pulled back by the server? (it snaps us to where it thinks we are within ~0.5 s)
-		task.wait(0.45)
+		-- pulled back by the server? (it snaps us to where it thinks we are within ~0.5 s; seen at the next check too)
+		task.wait(0.2)
 		local _, h2 = char()
 		if h2 and (h2.Position - land).Magnitude > 9 then
 			G.tpFails += 1
@@ -4218,13 +4226,23 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 	-- teleport travel: hops until within tol; false = use walking for this one
 	local function tpTravel(pos, tol, timeout)
 		local t0 = os.clock()
+		local best, stale = math.huge, 0
 		while os.clock() - t0 < timeout do
 			if interrupted() then return false end
 			local _, hrp = char()
 			if not hrp then return false end
 			if flat(pos - hrp.Position).Magnitude <= tol and math.abs(hrp.Position.Y - pos.Y) < 8 then return true end
+			-- not getting closer (wrong floor / roof / wall in the way) for 3 hops -> walk this one
+			local d3 = (pos - hrp.Position).Magnitude
+			if d3 < best - 2 then best, stale = d3, 0 else stale += 1 end
+			if stale >= 3 then return false end
 			local r = hopToward(pos)
-			if r == "fail" then return false end
+			if r == "wait" then stale = math.max(0, stale - 1) end
+			if r == "fail" then
+				local _, h0 = char()
+				local mid = h0 and (h0.Position + (pos - h0.Position) * 0.5)
+				if not mid or (pos - h0.Position).Magnitude < 6 or hopToward(mid) ~= "hop" then return false end
+			end
 			if r == "wait" then task.wait(0.1) end
 		end
 		return false
@@ -4242,7 +4260,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 				if os.clock() - t0 > timeout then stopMove() return false end
 				local d3 = (hrp.Position - pos).Magnitude
 				if d3 < lastD - 1 then lastD, lastT = d3, os.clock() end
-				if os.clock() - lastT > 12 then stopMove() return false end
+				if os.clock() - lastT > (d > 60 and 25 or 12) then stopMove() return false end
 				moveTo(pos, d < 20 and dy < 6)
 				task.wait(0.15)
 			end
@@ -4250,6 +4268,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 	end
 
 	-- our own drops around a spot
+	local quickPick
 	local function pickup(at, radius)
 		if not e.gatherPick then return end
 		local wb = workspace:FindFirstChild("WorldBits")
@@ -4283,6 +4302,30 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		end
 	end
 
+	-- fire the prompts of our drops lying within reach of `at` (no walking, no waiting for each one)
+	function quickPick(at)
+		if not e.gatherPick then return end
+		local wb = workspace:FindFirstChild("WorldBits")
+		local _, hrp = char()
+		if not (wb and hrp) then return end
+		for _ = 1, 3 do
+			local n = 0
+			for _, m in ipairs(wb:GetChildren()) do
+				local fast = m:GetAttribute("wbFast")
+				local id = m:GetAttribute("wbId")
+				if id and id ~= "_skip" and (type(fast) ~= "string" or fast == "" or fast:find(myTag, 1, true)) then
+					local ok, p = pcall(function() return m:GetPivot().Position end)
+					if ok and (p - hrp.Position).Magnitude <= 11 then
+						local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+						if pr then n += 1 pcall(function() fireproximityprompt(pr) end) end
+					end
+				end
+			end
+			if n == 0 then return end
+			G.picked += n
+			task.wait(0.15)
+		end
+	end
 	local function treeKind(t) return t:GetAttribute("ChopKind") or t.Name end
 	local function trunkPos(t)
 		local tr
@@ -4292,6 +4335,20 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 	local function oreKind(o) return o:GetAttribute("OreType") or o:GetAttribute("Ore") or o.Name end
 	local function oreHp(n) return tonumber(MC and MC.ORE_SPECS[n] and MC.ORE_SPECS[n].Health) or 0 end
 	-- nearest picked tree / ore inside the gather circle (height counts double: a ledge above costs a detour)
+	local sightRp = RaycastParams.new()
+	sightRp.FilterType = Enum.RaycastFilterType.Exclude
+	-- rock between us and it? (an ore hidden behind a wall is a walk around, not a hop)
+	local function blocked(hrp, p, node)
+		local c = plr.Character
+		local ex = {c, AnimalLive, node}
+		local wb = workspace:FindFirstChild("WorldBits")
+		if wb then ex[#ex + 1] = wb end
+		sightRp.FilterDescendantsInstances = ex
+		local from = hrp.Position + Vector3.new(0, 1, 0)
+		local to = p + Vector3.new(0, 1.5, 0)
+		local hit = workspace:Raycast(from, to - from, sightRp)
+		return hit ~= nil and (hit.Position - to).Magnitude > 3
+	end
 	local function nextNode(at, anywhere)
 		local _, hrp = char()
 		if not hrp then return nil end
@@ -4316,6 +4373,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 					if ok and flat(p - at).Magnitude <= R then
 						local d = flat(p - hrp.Position).Magnitude + math.abs(p.Y - hrp.Position.Y) * 2
 						if e.gatherPrio[oreKind(o)] then d = d * 0.25 end   -- "go first" ore (Crystal: only 5 % of cave spawns)
+						if blocked(hrp, p, o) then d = d + 150 end
 						if not bd or d < bd then best, bd, kind = o, d, "ore" end
 					end
 				end
@@ -4525,8 +4583,8 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			return
 		end
 		G.mined += 1
-		task.wait(0.8)
-		pickup(op, 25)
+		task.wait(0.3)
+		quickPick(op)
 	end
 
 	-- ---------------- auto craft: picked recipes are crafted at the nearest crafting station once we can afford them
@@ -4576,10 +4634,36 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			elseif affordable(rid) then
 				local pos = station()
 				if not pos then return false end
+				if os.clock() < (G.craftOffUntil or 0) then return false end
 				local _, hrp = char()
 				if hrp and (pos - hrp.Position).Magnitude > 9 then
-					say(("ของครบ → เดินไปโต๊ะคราฟ (%s)"):format(r.Output))
-					walk(pos, 5, 120)
+					say(("ของครบ → ไปโต๊ะคราฟ (%s)"):format(r.Output))
+					if (pos - hrp.Position).Magnitude > 150 then
+						local warped = false
+						local tw0 = os.clock()
+						while st.tryWarp and os.clock() - tw0 < 12 and not interrupted() do
+							stopMove()
+							local ok, r2 = pcall(st.tryWarp, pos)
+							if ok and r2 then warped = true break end
+							say(("ของครบ → รอวาร์ปไปโต๊ะคราฟ (%s)"):format(r.Output))
+							task.wait(1)
+						end
+						local _, h2 = char()
+						if not warped or not h2 or (pos - h2.Position).Magnitude > 150 then
+							G.craftOffUntil = os.clock() + 300
+							log(("Gather: วาร์ปไปโต๊ะคราฟไม่ได้ (%s) → ขุดต่อ แล้วลองใหม่ใน 5 นาที"):format(r.Output))
+							return false
+						end
+					end
+					if not walk(pos, 5, 120) then
+						G.craftFails = (G.craftFails or 0) + 1
+						if G.craftFails >= 2 then
+							G.craftFails, G.craftOffUntil = 0, os.clock() + 300
+							log(("Gather: ไปโต๊ะคราฟไม่ถึง 2 รอบ (%s) → กลับไปขุดก่อน 5 นาที"):format(r.Output))
+						end
+					else
+						G.craftFails = 0
+					end
 					return true
 				end
 				local before = have(r.Output)
@@ -4625,7 +4709,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		local at = center()
 		if not at or interrupted() then return end
 		if next(e.craftGoals) and craftStep() then return end
-		if os.clock() - lastSweep > 30 then
+		if os.clock() - lastSweep > 15 then
 			lastSweep = os.clock()
 			local _, hrp = char()
 			if hrp then pickup(hrp.Position, 60) end
