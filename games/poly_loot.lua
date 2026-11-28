@@ -4274,6 +4274,61 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		end
 		return false
 	end
+	local function hopRoom(d3)
+		local now, used, oldest = os.clock(), 0, nil
+		for i = #hopLog, 1, -1 do
+			if now - hopLog[i].t > 1.05 then table.remove(hopLog, i) else used += hopLog[i].d; oldest = math.min(oldest or now, hopLog[i].t) end
+		end
+		if used + d3 <= 26 then return 0 end
+		return math.max(0.05, (oldest or now) + 1.07 - now)
+	end
+	-- one hop onto the floor at/under wp (a rock step above us)
+	G.cdbg = {}
+	st.gatherG = G
+	local function cdbg(t)
+		local _, h = char()
+		table.insert(G.cdbg, ("%s %s @%s"):format(os.date("%H:%M:%S"), t, h and ("%.0f,%.0f,%.0f"):format(h.Position.X, h.Position.Y, h.Position.Z) or "-"))
+		if #G.cdbg > 60 then table.remove(G.cdbg, 1) end
+	end
+	local function climbStep(wp)
+		local c, hrp = char()
+		if not hrp then return false end
+		hopRpG.FilterDescendantsInstances = {c, AnimalLive}
+		local hit = workspace:Raycast(wp + Vector3.new(0, 6, 0), Vector3.new(0, -14, 0), hopRpG)
+		if not hit then cdbg(("climb %.0f,%.0f,%.0f: no floor"):format(wp.X, wp.Y, wp.Z)) return false end
+		local land = hit.Position + Vector3.new(0, 3, 0)
+		local d3 = (land - hrp.Position).Magnitude
+		if d3 > 26 then cdbg(("climb %.0f,%.0f,%.0f: too far %.0f"):format(wp.X, wp.Y, wp.Z, d3)) return false end
+		for _ = 1, 25 do
+			local w = hopRoom(d3)
+			if w == 0 then break end
+			task.wait(w)
+		end
+		local _, h1 = char()
+		if not h1 then return false end
+		local up = Vector3.new(h1.Position.X, land.Y + 1, h1.Position.Z)
+		local blockA = workspace:Raycast(h1.Position, up - h1.Position, hopRpG)
+		local blockB = workspace:Raycast(up, land - up, hopRpG)
+		if blockA or blockB then
+			local seg = land - h1.Position
+			local direct = workspace:Raycast(h1.Position + Vector3.new(0, 1, 0), seg, hopRpG)
+			if direct and (direct.Position - h1.Position).Magnitude < seg.Magnitude - 2 then
+				cdbg(("climb %.0f,%.0f,%.0f: wall %s"):format(land.X, land.Y, land.Z, direct.Instance.Name))
+				return false
+			end
+		end
+		stopMove()
+		local fwd = flat(land - h1.Position)
+		fwd = fwd.Magnitude > 0.1 and fwd.Unit or h1.CFrame.LookVector
+		c:PivotTo(CFrame.lookAt(land, land + Vector3.new(fwd.X, 0, fwd.Z)))
+		hopLog[#hopLog + 1] = {t = os.clock(), d = d3}
+		G.hops += 1
+		task.wait(0.3)
+		local _, h2 = char()
+		local okL = h2 ~= nil and (h2.Position - land).Magnitude < 9
+		cdbg(("climb -> %.0f,%.0f,%.0f %s"):format(land.X, land.Y, land.Z, okL and "ok" or "PULLED BACK"))
+		return okL
+	end
 	local function walk(pos, tol, timeout)
 		if e.gatherTp and os.clock() > G.tpOffUntil and tpTravel(pos, tol, math.min(timeout, 30)) then stopMove() return true end
 		local t0, lastD, lastT = os.clock(), math.huge, os.clock()
@@ -4292,6 +4347,235 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 				task.wait(0.15)
 			end
 		end
+	end
+
+	-- follow a route (list of Vector3, ours first): short rises are hopped, the rest walked / hopped by walk()
+	local HSg = game:GetService("HttpService")
+	local CLIMB_FILE = "PolyLoot/gather_climb.json"
+	local trails = {}
+	pcall(function()
+		if isfile and isfile(CLIMB_FILE) then
+			for k, list in pairs(HSg:JSONDecode(readfile(CLIMB_FILE))) do
+				local t = {}
+				for _, q in ipairs(list) do t[#t + 1] = Vector3.new(q[1], q[2], q[3]) end
+				trails[k] = t
+			end
+		end
+	end)
+	local function saveTrails()
+		pcall(function()
+			local out = {}
+			for k, t in pairs(trails) do
+				local l = {}
+				for _, q in ipairs(t) do l[#l + 1] = {math.floor(q.X * 10) / 10, math.floor(q.Y * 10) / 10, math.floor(q.Z * 10) / 10} end
+				out[k] = l
+			end
+			writefile(CLIMB_FILE, HSg:JSONEncode(out))
+		end)
+	end
+	local function followRoute2(route, label, trail)
+		local _, hrp = char()
+		if not hrp then return false end
+		local i, bd = 1, math.huge
+		for k, q in ipairs(route) do
+			local d = (q - hrp.Position).Magnitude
+			if d < bd then i, bd = k, d end
+		end
+		local t0, fails = os.clock(), 0
+		while i <= #route and os.clock() - t0 < 300 do
+			if interrupted() then stopMove() return false end
+			local _, h = char()
+			if not h then return false end
+			local wp = route[i]
+			local fd = flat(wp - h.Position).Magnitude
+			local rise = wp.Y - h.Position.Y
+			if fd < 3.5 and math.abs(rise) < 4.5 then
+				i += 1
+				fails = 0
+			else
+				say(("%s · จุด %d/%d"):format(label, i, #route))
+				local ok
+				if rise > 4 and fd < 22 then
+					ok = climbStep(wp)
+				elseif rise > 4 then
+					ok = tpTravel(wp, 3, 20)
+					if ok then stopMove() end
+				else
+					ok = walk(wp, 3, math.clamp(fd / 8 + 8, 10, 45))
+					if not ok and not interrupted() then
+						local _, h3 = char()
+						if h3 and (wp - h3.Position).Magnitude < 26 then ok = climbStep(wp) end
+					end
+				end
+				if ok then
+					i += 1
+					fails = 0
+					local _, hp = char()
+					if trail and hp and (#trail == 0 or (trail[#trail] - hp.Position).Magnitude > 2) then trail[#trail + 1] = hp.Position end
+				else
+					fails += 1
+					cdbg(("leg %d -> %.0f,%.0f,%.0f fail %d (fd %.0f rise %.0f)"):format(i, wp.X, wp.Y, wp.Z, fails, fd, rise))
+					if fails >= 4 then return false, wp end
+					task.wait(0.3)
+				end
+			end
+		end
+		return i > #route
+	end
+	task.spawn(function()
+		local buf, away, lastKey = {}, false, nil
+		local downRp = RaycastParams.new()
+		downRp.FilterType = Enum.RaycastFilterType.Exclude
+		while alive() do
+			task.wait(0.3)
+			local c, hrp, hum = char()
+			local a = e.gatherAt
+			if hrp and hum and e.gather and type(a) == "table" and a[1] then
+				local at = Vector3.new(a[1], a[2], a[3])
+				local key = ("%d,%d,%d"):format(at.X, at.Y, at.Z)
+				if key ~= lastKey then buf, away, lastKey = {}, false, key end
+				local pos = hrp.Position
+				local isAway = flat(pos - at).Magnitude > e.gatherR + 30 or math.abs(pos.Y - at.Y) > 60
+				if isAway then
+					if not away then buf = {} end
+					away = true
+					-- only where we stand (not mid-jump); riding: ground within 9 studs under us
+					local grounded = hum.FloorMaterial ~= Enum.Material.Air
+					if not grounded and c:GetAttribute("Mounted") == true then
+						downRp.FilterDescendantsInstances = {c, AnimalLive}
+						grounded = workspace:Raycast(pos, Vector3.new(0, -9, 0), downRp) ~= nil
+					end
+					local lastP = buf[#buf]
+					if grounded and (not lastP or flat(lastP - pos).Magnitude > 8 or math.abs(lastP.Y - pos.Y) > 3) then
+						if lastP and (lastP - pos).Magnitude > 150 then buf = {} end   -- warped / respawned: start over
+						buf[#buf + 1] = pos
+						if #buf > 500 then table.remove(buf, 1) end
+					end
+				elseif away then
+					away = false
+					buf[#buf + 1] = pos
+					local lo = math.huge
+					for _, q in ipairs(buf) do lo = math.min(lo, q.Y) end
+					-- only a real climb is worth keeping (the ground part is planned fine): from the last time we
+					-- were down at the bottom
+					if #buf >= 4 and at.Y - lo > 40 then
+						local start = 1
+						for k = #buf, 1, -1 do if buf[k].Y <= lo + 6 then start = k break end end
+						local t = {}
+						for k = start, #buf do t[#t + 1] = buf[k] end
+						if #t >= 4 then
+							trails[key] = t
+							saveTrails()
+							log(("Gather: จำทางขึ้นจุดเก็บจากที่เดินขึ้นมาจริงแล้ว (%d จุด)"):format(#t))
+						end
+					end
+					buf = {}
+				end
+			end
+		end
+	end)
+	local function travelBack(at)
+		local _, hrp = char()
+		if not hrp then return false end
+		-- far: the World Map warp first (mining = combat: wait out the lock)
+		if (at - hrp.Position).Magnitude > 600 and st.tryWarp then
+			local t0 = os.clock()
+			while os.clock() - t0 < 12 and not interrupted() do
+				stopMove()
+				local ok, r2 = pcall(st.tryWarp, at)
+				if ok and r2 then break end
+				say("ไกลจากจุดเก็บ → รอวาร์ปกลับ")
+				task.wait(1)
+			end
+			task.wait(1)
+			_, hrp = char()
+			if not hrp then return false end
+		end
+		local m = getNav(at)
+		local y = function() task.wait() end
+		local key = ("%d,%d,%d"):format(at.X, at.Y, at.Z)
+		-- a climb that worked before: get to its start on the ground, then the same legs
+		local known = trails[key]
+		if known and #known > 1 and m then
+			local _, h0 = char()
+			local near = false
+			for _, q in ipairs(known) do if (q - h0.Position).Magnitude < 60 then near = true break end end
+			if not near then
+				local okP, pts = pcall(Nav.plan, m, h0.Position, known[1], false, y)
+				if okP and pts then
+					local r0 = {}
+					for _, q in ipairs(pts) do r0[#r0 + 1] = q.pos end
+					near = followRoute2(r0, "ไปจุดเริ่มปีน (ทางที่จำไว้)")
+				end
+			end
+			if near then
+				log(("Gather: กลับจุดเก็บตามทางปีนที่จำไว้ (%d จุด)"):format(#known))
+				local r1 = table.clone(known)
+				r1[#r1 + 1] = at
+				if followRoute2(r1, "ปีนกลับจุดเก็บ (ทางที่จำไว้)") then return true end
+				-- the remembered way broke (game update / something in the way): forget it, plan again
+				if interrupted() then return false end
+				trails[key] = nil
+				saveTrails()
+				log("Gather: ทางปีนที่จำไว้ใช้ไม่ได้แล้ว → วางแผนใหม่")
+				_, hrp = char()
+				if not hrp then return false end
+			end
+		end
+		if m then
+			local ok, pts = pcall(Nav.plan, m, hrp.Position, at, false, y)
+			if ok and pts then
+				local route = {}
+				for _, q in ipairs(pts) do route[#route + 1] = q.pos end
+				route[#route + 1] = at
+				return followRoute2(route, "เดินกลับจุดเก็บ")
+			end
+			-- no way up in the map: the spot's way down, backwards
+			local cl = G.climb
+			local near = false
+			if cl and cl.key == key then
+				for _, q in ipairs(cl.route) do if (q - hrp.Position).Magnitude < 80 then near = true break end end
+			end
+			if not near then
+				say("หาทางปีนกลับจุดเก็บ (วางแผนจากจุดเก็บลงมาหาเรา)")
+				local ok2, down = pcall(Nav.plan, m, at, hrp.Position, false, y)
+				if ok2 and down then
+					local route = {}
+					for k = #down, 1, -1 do route[#route + 1] = down[k].pos end
+					route[#route + 1] = at
+					cl = {key = key, route = route}
+					G.climb = cl
+					near = true
+				end
+			end
+			if near and cl then
+				log(("Gather: กลับจุดเก็บด้วยการปีนย้อนทางลง (%d จุด)"):format(#cl.route))
+				local trail = {}
+				local okR, failAt = followRoute2(cl.route, "ปีนกลับจุดเก็บ", trail)
+				if okR and #trail > 3 then
+					trails[key] = trail
+					saveTrails()
+					log(("Gather: จำทางปีนขึ้นจุดเก็บแล้ว (%d จุด) ครั้งหน้าใช้ทางนี้"):format(#trail))
+				end
+				if not okR then
+					G.climb = nil
+					if failAt then
+						-- that step doesn't go in the real world: keep the next plan off it (and its neighbours)
+						for dx = -1, 1 do
+							for dz = -1, 1 do
+								local c0 = failAt + Vector3.new(dx * 3, 0, dz * 3)
+								for _, d in ipairs({{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}}) do
+									pcall(Nav.markBad, m, c0, c0 + Vector3.new(d[1] * 3, 0, d[2] * 3))
+								end
+							end
+						end
+						log(("Gather: ปีนขั้น %.0f,%.0f,%.0f ไม่ผ่าน → วางแผนทางอื่น"):format(failAt.X, failAt.Y, failAt.Z))
+					end
+				end
+				return okR
+			end
+		end
+		return walk(at, 6, 90)
 	end
 
 	-- our own drops around a spot
@@ -4776,6 +5060,22 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			lastSweep = os.clock()
 			local _, hrp = char()
 			if hrp then pickup(hrp.Position, 60) end
+		end
+		do
+			local _, hrp = char()
+			if hrp and e.gatherAt and (flat(hrp.Position - at).Magnitude > e.gatherR + 30 or math.abs(hrp.Position.Y - at.Y) > 60)
+				and os.clock() > (G.backOffUntil or 0) then
+				local d0 = (hrp.Position - at).Magnitude
+				if travelBack(at) then
+					G.backFails = 0
+					log(("Gather: กลับถึงจุดเก็บแล้ว (จากระยะ %.0f stud)"):format(d0))
+				elseif not interrupted() then
+					G.backFails = (G.backFails or 0) + 1
+					log(("Gather: กลับจุดเก็บไม่ถึง (ครั้งที่ %d · ห่าง %.0f stud)"):format(G.backFails, d0))
+					if G.backFails >= 3 then G.backFails, G.backOffUntil = 0, os.clock() + 30 end
+				end
+				return
+			end
 		end
 		local node, kind = nextNode(at)
 		if not node and e.gatherReroll and next(e.gatherOres) then
