@@ -4060,6 +4060,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 	if type(e.gatherPrio) ~= "table" then e.gatherPrio = {} end
 	if type(e.craftGoals) ~= "table" then e.craftGoals = {} end
 	if type(e.gatherFarMax) ~= "number" then e.gatherFarMax = 400 end
+	if e.gatherTp == nil then e.gatherTp = true end
 	local myTag = "," .. plr.UserId .. ","
 	local bad = setmetatable({}, {__mode = "k"})
 	local badPlace = setmetatable({}, {__mode = "k"})
@@ -4164,7 +4165,72 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		return false
 	end
 
+	local hopRpG = RaycastParams.new()
+	hopRpG.FilterType = Enum.RaycastFilterType.Exclude
+	local hopLog = {}
+	G.tpFails, G.tpOffUntil, G.hops = 0, 0, 0
+	-- one straight-line hop toward pos within the server's budget; "hop" / "wait" (budget) / "fail"
+	local function hopToward(pos)
+		local c, hrp = char()
+		if not hrp then return "fail" end
+		local now = os.clock()
+		local used = 0
+		for i = #hopLog, 1, -1 do
+			if now - hopLog[i].t > 1.05 then table.remove(hopLog, i) else used += hopLog[i].d end
+		end
+		local v = flat(pos - hrp.Position)
+		local fd = v.Magnitude
+		local stepLen = math.min(fd, 26 - used)
+		if stepLen < math.min(4, fd) then return "wait" end
+		local frac = fd > 0.01 and stepLen / fd or 1
+		local dest = fd > 0.01 and (hrp.Position + v.Unit * stepLen) or hrp.Position
+		local ty = hrp.Position.Y + (pos.Y - hrp.Position.Y) * frac
+		local ex = {c, AnimalLive}
+		local wb = workspace:FindFirstChild("WorldBits")
+		if wb then ex[#ex + 1] = wb end
+		hopRpG.FilterDescendantsInstances = ex
+		local top = math.max(hrp.Position.Y, ty) + 8
+		local hit = workspace:Raycast(Vector3.new(dest.X, top, dest.Z), Vector3.new(0, -(top - math.min(hrp.Position.Y, ty) + 14), 0), hopRpG)
+		if not hit then return "fail" end
+		local land = Vector3.new(dest.X, hit.Position.Y + 3, dest.Z)
+		local d3 = (land - hrp.Position).Magnitude
+		if d3 > 28 then return used > 0 and "wait" or "fail" end
+		stopMove()
+		local look = fd > 0.5 and (land + v.Unit) or (land + hrp.CFrame.LookVector)
+		c:PivotTo(CFrame.lookAt(land, Vector3.new(look.X, land.Y, look.Z)))
+		hopLog[#hopLog + 1] = {t = now, d = d3}
+		G.hops += 1
+		-- pulled back by the server? (it snaps us to where it thinks we are within ~0.5 s)
+		task.wait(0.45)
+		local _, h2 = char()
+		if h2 and (h2.Position - land).Magnitude > 9 then
+			G.tpFails += 1
+			if G.tpFails >= 3 then
+				G.tpOffUntil = os.clock() + 60
+				G.tpFails = 0
+				log("Gather: เซิร์ฟดึงตัวกลับหลังวาร์ป 3 ครั้งติด → เดินแทน 60 วิ")
+			end
+			return "fail"
+		end
+		G.tpFails = 0
+		return "hop"
+	end
+	-- teleport travel: hops until within tol; false = use walking for this one
+	local function tpTravel(pos, tol, timeout)
+		local t0 = os.clock()
+		while os.clock() - t0 < timeout do
+			if interrupted() then return false end
+			local _, hrp = char()
+			if not hrp then return false end
+			if flat(pos - hrp.Position).Magnitude <= tol and math.abs(hrp.Position.Y - pos.Y) < 8 then return true end
+			local r = hopToward(pos)
+			if r == "fail" then return false end
+			if r == "wait" then task.wait(0.1) end
+		end
+		return false
+	end
 	local function walk(pos, tol, timeout)
+		if e.gatherTp and os.clock() > G.tpOffUntil and tpTravel(pos, tol, math.min(timeout, 30)) then stopMove() return true end
 		local t0, lastD, lastT = os.clock(), math.huge, os.clock()
 		while true do
 			if interrupted() then stopMove() return false end
@@ -4718,6 +4784,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		Callback = function(v) e.gatherFarMax = v; sv() end}, "PLGatherFarMax")
 	GL:Toggle({Name = "ระหว่างรอแร่ที่เลือก ขุดแร่ก้อนเล็กให้จุดเกิดสุ่มใหม่", Default = e.gatherReroll, Callback = function(v) e.gatherReroll = v; sv() end}, "PLGatherReroll")
 	GL:Toggle({Name = "เก็บของที่ดรอป (ไม้ · แร่ · ผลไม้)", Default = e.gatherPick, Callback = function(v) e.gatherPick = v; sv() end}, "PLGatherPick")
+	GL:Toggle({Name = "Teleport ไปหาแร่/ต้นไม้ (วาร์ปตรงทีละ ≤26 stud ตามที่เซิร์ฟยอม · โดนดึงกลับ = เดินแทน)", Default = e.gatherTp, Callback = function(v) e.gatherTp = v; sv() end}, "PLGatherTp")
 	GL:Toggle({Name = "สู้กลับมอนที่เข้ามาตีระหว่างเก็บ", Default = e.gatherDefend, Callback = function(v) e.gatherDefend = v; sv() end}, "PLGatherDefend")
 
 	local GR = GatherTab:Section({Side = "Right"})
