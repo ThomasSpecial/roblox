@@ -3316,6 +3316,11 @@ task.spawn(function()
 				local tpr = st.tprog
 				if not tpr or tpr.t ~= t or dist < tpr.best - 10 or (tpr.p and (hrp.Position - tpr.p).Magnitude > 40) then
 					st.tprog = {t = t, best = math.min(dist, tpr and tpr.t == t and tpr.best or math.huge), at = os.clock(), p = hrp.Position}
+				elseif os.clock() - tpr.at > 25 and st.tw then
+					st.tprog = nil
+					path.wps = nil
+					if e.towerTp and st.hopTo then pcall(st.hopTo, tp) end
+					log(("ไปหา %s ไม่คืบหน้า 25 วิ (ในดันเจี้ยน/หอคอย) → หาทางใหม่ + วาร์ปสั้นเข้าหา ไม่ข้าม"):format(tostring(t:GetAttribute("Animal"))))
 				elseif os.clock() - tpr.at > 25 then
 					st.tprog = nil
 					skipUntil[t] = os.clock() + 120
@@ -4844,7 +4849,7 @@ end)()
 				if not (T.res and T.res.session == d.session) then
 					T.res = {session = d.session, outcome = d.outcome, at = os.clock(), floor = tonumber(plr:GetAttribute("TowerFloor")) or 0}
 				end
-			elseif kind == "state" and d.key == "Volcano" and d.state == "open" and d.session then
+			elseif kind == "state" and (d.key == "Volcano" or d.key == "Savanna") and d.state == "open" and d.session then
 				if not (T.vres and T.vres.session == d.session) then
 					T.vres = {session = d.session, outcome = d.outcome, at = os.clock()}
 					log(("Dungeon: จบรอบ (%s)"):format(tostring(d.outcome)))
