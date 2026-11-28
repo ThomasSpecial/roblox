@@ -4118,6 +4118,33 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		end
 		return false
 	end
+	-- pickaxe in OUR hand and in the server's: Equipped.Weapon = it, no other item "held", weapon damage known
+	local handAt = 0
+	local function handOk(t)
+		local h = holding()
+		if not h or h.Name ~= t.id then
+			if not equipTool(t) then return false end
+			handAt = 0
+		end
+		if os.clock() - handAt > 1 then
+			handAt = os.clock()
+			local d = invData()
+			local eq = d and d.Equipped
+			if eq then
+				if eq.Held and eq.Held ~= t.serial then
+					pcall(function() InvRemotes.UnequipRequest:FireServer(eq.Held) end)
+					task.wait(0.3)
+				end
+				if (eq.Weapon ~= t.serial or plr:GetAttribute("_EquippedWeaponDamage") == nil) and os.clock() - (G.reEquipAt or 0) > 4 then
+					G.reEquipAt = os.clock()
+					pcall(function() InvRemotes.EquipRequest:FireServer(t.serial) end)
+					task.wait(0.4)
+				end
+			end
+		end
+		local h2 = holding()
+		return h2 ~= nil and h2.Name == t.id
+	end
 	local function giveBack()
 		local s = G.saved
 		if not s then return end
@@ -4269,62 +4296,78 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 
 	-- our own drops around a spot
 	local quickPick
+	local PICK_REACH = 6   -- the drop prompt's MaxActivationDistance is 8.6; the server ignores fires from further
+	local pickFails = setmetatable({}, {__mode = "k"})   -- drop -> fires that didn't take while standing next to it
+	local function ownDrops(at, radius)
+		local wb = workspace:FindFirstChild("WorldBits")
+		local out = {}
+		for _, m in ipairs(wb and wb:GetChildren() or {}) do
+			local fast = m:GetAttribute("wbFast")
+			if m:GetAttribute("wbId") and (pickFails[m] or 0) < 3 and (type(fast) ~= "string" or fast == "" or fast:find(myTag, 1, true)) then
+				local ok, p = pcall(function() return m:GetPivot().Position end)
+				if ok and (p - at).Magnitude <= radius then out[#out + 1] = {m = m, p = p} end
+			end
+		end
+		return out
+	end
+	-- fire one drop's prompt and wait for the server to take it
+	local function firePick(m)
+		local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not pr then pickFails[m] = 3 return false end
+		pcall(function() pr.HoldDuration = 0; fireproximityprompt(pr) end)
+		for _ = 1, 8 do
+			if not m.Parent then G.picked += 1 return true end
+			task.wait(0.1)
+		end
+		pickFails[m] = (pickFails[m] or 0) + 1
+		return false
+	end
 	local function pickup(at, radius)
 		if not e.gatherPick then return end
-		local wb = workspace:FindFirstChild("WorldBits")
-		if not wb then return end
 		for _ = 1, 40 do
 			if interrupted() then return end
 			local _, hrp = char()
 			if not hrp then return end
-			local best, bd, bp
-			for _, m in ipairs(wb:GetChildren()) do
-				local fast = m:GetAttribute("wbFast")
-				local id = m:GetAttribute("wbId")
-				if id and id ~= "_skip" and (type(fast) ~= "string" or fast == "" or fast:find(myTag, 1, true)) then
-					local ok, p = pcall(function() return m:GetPivot().Position end)
-					if ok and flat(p - at).Magnitude <= radius then
-						local d = (p - hrp.Position).Magnitude
-						if not bd or d < bd then best, bd, bp = m, d, p end
-					end
-				end
+			local best, bd
+			for _, r in ipairs(ownDrops(at, radius)) do
+				local d = (r.p - hrp.Position).Magnitude
+				if not bd or d < bd then best, bd = r, d end
 			end
 			if not best then return end
-			say(("เก็บของที่ดรอป · %s"):format(tostring(best:GetAttribute("wbId"))))
-			if bd > 4.5 then walk(bp, 3, 15) end
-			local pr = best:FindFirstChildWhichIsA("ProximityPrompt", true)
-			if pr then pcall(function() fireproximityprompt(pr) end) end
+			-- still bouncing out of the ore: let it land first
 			for _ = 1, 10 do
-				if not best.Parent then break end
-				task.wait(0.1)
+				if best.m:GetAttribute("ServerDropResting") ~= false then break end
+				task.wait(0.15)
 			end
-			if best.Parent then best:SetAttribute("wbId", "_skip") else G.picked += 1 end
+			if not best.m.Parent then G.picked += 1 else
+				local ok, p = pcall(function() return best.m:GetPivot().Position end)
+				p = ok and p or best.p
+				say(("เก็บของที่ดรอป · %s"):format(tostring(best.m:GetAttribute("wbId"))))
+				if (p - hrp.Position).Magnitude > PICK_REACH and not walk(p, 2.5, 12) then
+					pickFails[best.m] = (pickFails[best.m] or 0) + 1
+				else
+					firePick(best.m)
+				end
+			end
 		end
 	end
 
-	-- fire the prompts of our drops lying within reach of `at` (no walking, no waiting for each one)
+	-- right after a break: whatever already lies within reach in one go, then walk to the ones that bounced further
 	function quickPick(at)
 		if not e.gatherPick then return end
-		local wb = workspace:FindFirstChild("WorldBits")
 		local _, hrp = char()
-		if not (wb and hrp) then return end
-		for _ = 1, 3 do
-			local n = 0
-			for _, m in ipairs(wb:GetChildren()) do
-				local fast = m:GetAttribute("wbFast")
-				local id = m:GetAttribute("wbId")
-				if id and id ~= "_skip" and (type(fast) ~= "string" or fast == "" or fast:find(myTag, 1, true)) then
-					local ok, p = pcall(function() return m:GetPivot().Position end)
-					if ok and (p - hrp.Position).Magnitude <= 11 then
-						local pr = m:FindFirstChildWhichIsA("ProximityPrompt", true)
-						if pr then n += 1 pcall(function() fireproximityprompt(pr) end) end
-					end
-				end
-			end
-			if n == 0 then return end
-			G.picked += n
-			task.wait(0.15)
+		if not hrp then return end
+		-- the drops pop out a moment after the ore breaks
+		local t0 = os.clock()
+		while #ownDrops(at, 22) == 0 and os.clock() - t0 < 1.2 do task.wait(0.1) end
+		local near = ownDrops(hrp.Position, PICK_REACH)
+		for _, r in ipairs(near) do
+			local pr = r.m:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if pr then pcall(function() pr.HoldDuration = 0; fireproximityprompt(pr) end) end
 		end
+		if #near > 0 then task.wait(0.3) end
+		for _, r in ipairs(near) do if not r.m.Parent then G.picked += 1 end end
+		pickup(at, 22)
 	end
 	local function treeKind(t) return t:GetAttribute("ChopKind") or t.Name end
 	local function trunkPos(t)
@@ -4483,7 +4526,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			if not paused() and not (st.defend and mobAlive(st.defend)) then bad[t] = true end
 			return
 		end
-		if not equipTool(tool) then return end
+		if not handOk(tool) then return end
 		local before, t0 = t:GetAttribute("_ChopsLeft"), os.clock()
 		say(("ตัด %s ด้วย %s"):format(treeKind(t), tool.id))
 		while not t:GetAttribute("_Felled") and t.Parent and os.clock() - t0 < 12 do
@@ -4491,8 +4534,9 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			local _, h = char()
 			if h and flat(p - h.Position).Magnitude > 12 then return end
 			if h then face(h, p) end
+			if not handOk(tool) then return end
 			local held = holding()
-			if held then pcall(function() held:Activate() end) end
+			pcall(function() held:Activate() end)
 			task.wait(0.35)
 		end
 		if not t:GetAttribute("_Felled") then
@@ -4540,7 +4584,7 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 				if surf() > 2.9 and (cf.Position - hh.Position).Magnitude < 6 then pcall(function() c2:PivotTo(cf) end) end
 			end
 		end
-		if not equipTool(tool) then return end
+		if not handOk(tool) then say("ถืออีเต้อไม่ได้ → ลองใหม่"); task.wait(0.5) return end
 		settle()   -- once: a PivotTo every swing (old loop) restarted the swing before it landed
 		local h0, t0 = o:GetAttribute("Health"), os.clock()
 		local lastHp, lastHit, nudged = h0, os.clock(), false
@@ -4565,8 +4609,10 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 				if h.CFrame.LookVector:Dot(want.Unit) < 0.95 then h.CFrame = CFrame.lookAt(h.Position, h.Position + want) end
 				face(h, contact)
 			end
+			-- never Activate() anything but the pickaxe (the dragon summon item would call the mount)
+			if not handOk(tool) then return end
 			local held = holding()
-			if held then pcall(function() held:Activate() end) end
+			pcall(function() held:Activate() end)
 			task.wait(0.35)
 			local hp = o:GetAttribute("Health")
 			if hp ~= lastHp then lastHp, lastHit = hp, os.clock() end
@@ -4578,10 +4624,24 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			end
 		end
 		if o.Parent and not o:GetAttribute(MC.BROKEN_ATTR) then
-			if o:GetAttribute("Health") == h0 or os.clock() - lastHit > 5 then bad[o] = true end
-			log(("Gather: ขุด %s ไม่เข้า (เลือด %s → %s) ข้ามก้อนนี้"):format(oreKind(o), tostring(h0), tostring(o:GetAttribute("Health"))))
+			G.noDent = (G.noDent or 0) + 1
+			if G.noDent >= 2 then
+				-- two ores in a row without a dent: re-draw the pickaxe the server way before blaming the ores
+				G.noDent = 0
+				local d = invData()
+				local hs = d and d.Equipped and d.Equipped.Held
+				if hs then pcall(function() InvRemotes.UnequipRequest:FireServer(hs) end) task.wait(0.3) end
+				pcall(function() InvRemotes.EquipRequest:FireServer(tool.serial) end)
+				task.wait(0.5)
+				handAt = 0
+				log(("Gather: ขุดไม่เข้า 2 ก้อนติด → ใส่อีเต้อใหม่ผ่านเซิร์ฟเวอร์ (held=%s)"):format(tostring(hs)))
+			elseif o:GetAttribute("Health") == h0 or os.clock() - lastHit > 5 then
+				bad[o] = true
+			end
+			log(("Gather: ขุด %s ไม่เข้า (เลือด %s → %s)"):format(oreKind(o), tostring(h0), tostring(o:GetAttribute("Health"))))
 			return
 		end
+		G.noDent = 0
 		G.mined += 1
 		task.wait(0.3)
 		quickPick(op)
