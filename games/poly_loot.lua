@@ -3661,7 +3661,23 @@ do
 				if not up then shownAt = nil return end
 				shownAt = shownAt or os.clock()
 				-- the screen ignores clicks until its reveal has played (~1-2 s)
-				if not (e.farm or st.tw or st.towerSrv) or os.clock() - shownAt < 2 then return end
+				-- Auto Gather too: a "+125 XP Rare" card stayed up 2+ min on the volcano ledge, every pickaxe swing was
+				-- refused (Uranium 1800 -> 1800, "re-equip" did nothing)
+				if not (e.farm or st.tw or st.towerSrv or e.gather) or os.clock() - shownAt < 2 then return end
+				-- the tap the fishing bot uses (verified), then a click on the footer
+				local hit = gui:FindFirstChild("Hit")
+				if hit and getconnections then
+					local tap = {UserInputType = Enum.UserInputType.Touch, Position = Vector3.new(8, 8, 0), KeyCode = Enum.KeyCode.Unknown}
+					for _, cn in ipairs(getconnections(hit.InputBegan)) do
+						if cn.Function then pcall(cn.Function, tap) end
+					end
+					task.wait(0.3)
+					if not (gui.Enabled and (not RewardScreenMod or RewardScreenMod.IsActive())) then
+						st.popups = (st.popups or 0) + 1
+						shownAt = nil
+						return
+					end
+				end
 				local foot = gui:FindFirstChild("Main") and gui.Main:FindFirstChild("Footer")
 				local cam = workspace.CurrentCamera
 				local p = foot and (foot.AbsolutePosition + foot.AbsoluteSize / 2)
@@ -4075,6 +4091,12 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 	local function setCenter(p) e.gatherAt = {math.floor(p.X), math.floor(p.Y), math.floor(p.Z)}; sv() end
 	local function holding() local c = plr.Character return c and c:FindFirstChildOfClass("Tool") end
 	local function say(s) G.status = s; st.extStatus = "Auto Gather: " .. s end
+	local RwMod
+	pcall(function() RwMod = require(RS.Reward_Engine.Modules.RewardScreen) end)
+	local function popupUp()
+		local ok, a = pcall(function() return RwMod and RwMod.IsActive() end)
+		return ok and a == true
+	end
 
 	-- best tool of a kind in the bag: axe (Axe / GreatAxe / TwinbladeAxe, one GreatAxe swing = 2 chops) or pickaxe
 	local function bestTool(kind)
@@ -4901,6 +4923,12 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			if want.Magnitude > 0.1 then
 				if h.CFrame.LookVector:Dot(want.Unit) < 0.95 then h.CFrame = CFrame.lookAt(h.Position, h.Position + want) end
 				face(h, contact)
+			end
+			if popupUp() then
+				lastHit = os.clock()
+				say("รอปิดหน้ารางวัล (กดตีไม่ได้ตอนหน้านี้ขึ้น)")
+				task.wait(0.5)
+				continue
 			end
 			-- never Activate() anything but the pickaxe (the dragon summon item would call the mount)
 			if not handOk(tool) then return end
