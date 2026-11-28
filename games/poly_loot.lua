@@ -4330,8 +4330,8 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 		return okL
 	end
 	local function walk(pos, tol, timeout)
-		if e.gatherTp and os.clock() > G.tpOffUntil and tpTravel(pos, tol, math.min(timeout, 30)) then stopMove() return true end
 		local t0, lastD, lastT = os.clock(), math.huge, os.clock()
+		local movedAt, movedPos, tpTries = os.clock(), nil, 0
 		while true do
 			if interrupted() then stopMove() return false end
 			local _, hrp = char()
@@ -4342,6 +4342,15 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 				if os.clock() - t0 > timeout then stopMove() return false end
 				local d3 = (hrp.Position - pos).Magnitude
 				if d3 < lastD - 1 then lastD, lastT = d3, os.clock() end
+				if not movedPos or (hrp.Position - movedPos).Magnitude > 2 then movedPos, movedAt = hrp.Position, os.clock() end
+				-- stuck on foot -> hop past it (Teleport on), then keep walking
+				if e.gatherTp and tpTries < 2 and os.clock() > G.tpOffUntil
+					and (os.clock() - movedAt > 2 or os.clock() - lastT > 8) then
+					tpTries += 1
+					stopMove()
+					if tpTravel(pos, tol, 15) then stopMove() return true end
+					lastD, lastT, movedPos, movedAt = math.huge, os.clock(), nil, os.clock()
+				end
 				if os.clock() - lastT > (d > 60 and 25 or 12) then stopMove() return false end
 				moveTo(pos, d < 20 and dy < 6)
 				task.wait(0.15)
@@ -4395,9 +4404,9 @@ BR:Toggle({Name = "└ ซ่อนบอสที่ยังไม่รู้
 			else
 				say(("%s · จุด %d/%d"):format(label, i, #route))
 				local ok
-				if rise > 4 and fd < 22 then
+				if rise > 6.5 and fd < 22 then
 					ok = climbStep(wp)
-				elseif rise > 4 then
+				elseif rise > 6.5 then
 					ok = tpTravel(wp, 3, 20)
 					if ok then stopMove() end
 				else
