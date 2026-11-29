@@ -1210,6 +1210,9 @@ local NAVR = {
 		-- (z <= -2300) map cut off, so plans ended against the mountain wall at (11, -2366)
 		{name = "volcano2", bounds = {x0 = -800, z0 = -3650, x1 = 1000, z1 = -1900, top = 420, bot = 30}},
 		{name = "beach", bounds = {x0 = 1850, z0 = -3350, x1 = 3550, z1 = -1250, top = 420, bot = 30}},
+		-- the Savanna world (Savanna Town 23972, -7; Iron Kraal gate 24514, 525): without a map the walk to the gate ran
+		-- straight into the canyon wall at (24633, 191, 451) and stayed there
+		{name = "savanna", bounds = {x0 = 23300, z0 = -900, x1 = 25300, z1 = 1300, top = 520, bot = 30}},
 	},
 	tried = {},
 }
@@ -5890,6 +5893,35 @@ end)()
 		st.bossActive = false
 		endCombo()
 		local d = flat(seal - hrp.Position).Magnitude
+		-- the Iron Kraal gate sits on a ledge ~10 studs above the canyon path (202 -> 213 at 24546, 483): the map has no
+		-- walkable way up and the walker paced below it. Close to the gate, below its level and not getting closer for
+		-- 4 s -> hop up toward the seal (up first, then across; <= 26 studs a hop, like the gather climb)
+		if d > 6 and d < 90 then
+			if not T.gateProg or d < T.gateProg.best - 3 then T.gateProg = {best = d, at = os.clock()} end
+			if hrp.Position.Y < seal.Y - 4 and os.clock() - T.gateProg.at > 4 and os.clock() - (T.gateHopAt or 0) > 1.2 then
+				T.gateHopAt = os.clock()
+				local c = plr.Character
+				local v = flat(seal - hrp.Position)
+				local dest = hrp.Position + v.Unit * math.min(v.Magnitude, 22)
+				local rpG = RaycastParams.new()
+				rpG.FilterType = Enum.RaycastFilterType.Exclude
+				rpG.FilterDescendantsInstances = {c, AnimalLive}
+				local hit = workspace:Raycast(Vector3.new(dest.X, seal.Y + 10, dest.Z), Vector3.new(0, -40, 0), rpG)
+				local land = hit and hit.Position + Vector3.new(0, 3, 0)
+				if land and land.Y > hrp.Position.Y + 2 and (land - hrp.Position).Magnitude <= 26 then
+					local up = Vector3.new(hrp.Position.X, land.Y + 1, hrp.Position.Z)
+					if not workspace:Raycast(hrp.Position, up - hrp.Position, rpG) and not workspace:Raycast(up, land - up, rpG) then
+						stopMove()
+						c:PivotTo(CFrame.lookAt(land, land + v.Unit))
+						T.gateProg = {best = flat(seal - land).Magnitude, at = os.clock()}
+						log(("Auto Dungeon: ขึ้นขั้นหน้าประตู %s (วาร์ปกระโดด %.0f stud)"):format(DG.name, land.Y - hrp.Position.Y))
+						return true
+					end
+				end
+			end
+		else
+			T.gateProg = nil
+		end
 		if d > 6 then
 			if st.tripMove then st.tripMove({pos = seal, kind = "Dungeon", d = d}) else moveTo(seal) end
 			st.status = ("Auto Dungeon: ไปแท่นประตู %s · %.0f stud"):format(DG.name, d)
