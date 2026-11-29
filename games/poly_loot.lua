@@ -3939,7 +3939,10 @@ task.spawn(function()
 					end)
 				end
 				for _, v in ipairs(lm:GetChildren()) do
-					if v:GetAttribute("Boss") == true and v:IsA("Vector3Value") then
+					-- a landmark of another world carries no state here (BossAlive / BossRespawnAt nil: seen from the Savanna for
+					-- every main-island boss) -> it says nothing, don't turn it into "dead, time unknown"
+					if v:GetAttribute("Boss") == true and v:IsA("Vector3Value")
+						and (v:GetAttribute("BossAlive") ~= nil or v:GetAttribute("BossRespawnAt") ~= nil) then
 						local id = tostring(v:GetAttribute("Id") or v.Name:gsub("_%d+$", ""))
 						local kind = st.bossIdMap[id] or st.bossIdMap[(tostring(v:GetAttribute("Name") or ""):gsub("%s", ""))]
 						if kind then
@@ -7644,7 +7647,7 @@ end)()
 		moveTo(trip.pos)
 	end
 	st.bossDue = function()
-		if not e.bossHunt or game.PlaceId == 100269907687811 then return nil end
+		if not e.bossHunt then return nil end
 		for kind in pairs(e.bossPick) do
 			local bt = e.bossTimes and e.bossTimes[kind]
 			local due = bt and (bt.alive or ((tonumber(bt.at) or 0) > 0 and bt.at <= workspace:GetServerTimeNow()))
@@ -7663,7 +7666,10 @@ end)()
 		return nil
 	end
 	st.bossUnknown = function()
-		if not e.bossHunt or game.PlaceId == 100269907687811 then return nil end
+		if not e.bossHunt then return nil end
+		-- going out of a Savanna dungeon lands in the Savanna, whose map knows nothing about main-island bosses
+		local wk = workspace:GetAttribute("World")
+		if wk ~= nil and wk ~= "Main" then return nil end
 		if os.time() - (tonumber(e.bossUnknownAt) or 0) < 1800 then return nil end
 		for kind in pairs(e.bossPick) do
 			local bt = e.bossTimes and e.bossTimes[kind]
@@ -7672,7 +7678,8 @@ end)()
 		return nil
 	end
 	st.bossTrip = function(hrp)
-		if not e.bossHunt or st.tw or game.PlaceId == 100269907687811 then return nil end
+		-- also from the Savanna world: the warp to a main-island town is a far-world teleport (st.tryWarp)
+		if not e.bossHunt or st.tw then return nil end
 		local best
 		for kind in pairs(e.bossPick) do
 			local bt = e.bossTimes and e.bossTimes[kind]
@@ -7759,7 +7766,7 @@ end)()
 	plr.CharacterAdded:Connect(hookHurt)
 	local LOCK = (tonumber(MapC.COMBAT_LOCK) or 8) + 0.7
 	st.tryWarp = function(goal, force)
-		if not e.warpOn or manual() or (st.towerSrvNow and st.towerSrvNow()) or game.PlaceId == 100269907687811 then return false end
+		if not e.warpOn or manual() or (st.towerSrvNow and st.towerSrvNow()) then return false end
 		-- in combat: no warp yet (the trip keeps riding away meanwhile; riding never swings)
 		if os.clock() - (st.combatAt or 0) < LOCK then st.warpWaiting = true return false end
 		st.warpWaiting = nil
@@ -7805,6 +7812,27 @@ end)()
 				if c:GetAttribute("Mounted") ~= true then break end
 			end
 			task.wait(0.3)
+		end
+		local far = false
+		pcall(function() far = MapC.IsFarStop(best) == true end)
+		if far then
+			local voy = RS:FindFirstChild("Voyage_Engine") and RS.Voyage_Engine:FindFirstChild("Remotes") and RS.Voyage_Engine.Remotes:FindFirstChild("Voyage")
+			if not voy then quietUntil = now + 60 return false end
+			st.warpedTo = {id = best, at = os.clock()}
+			log(("วาร์ปข้ามโลก → %s (เดินเองไกล %.0f stud)"):format(NAMES[best], d))
+			st.status = ("วาร์ปข้ามโลกไป %s"):format(NAMES[best])
+			pcall(function() voy:FireServer("Teleport", best) end)
+			-- the other world is another server: this copy of the script ends with the teleport
+			local p0 = hrp.Position
+			local t0 = os.clock()
+			while os.clock() - t0 < 12 and alive() do
+				task.wait(0.5)
+				local _, h = char()
+				if h and (h.Position - p0).Magnitude > 200 then return true end
+			end
+			log(("วาร์ปข้ามโลกไป %s ไม่สำเร็จ"):format(NAMES[best]))
+			quietUntil = os.clock() + 30
+			return false
 		end
 		if travelStone() then
 			local p0 = hrp.Position
