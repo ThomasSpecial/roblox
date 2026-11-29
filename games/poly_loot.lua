@@ -3900,7 +3900,8 @@ task.spawn(function()
 		local okLoop, errLoop = pcall(function()
 			local now = workspace:GetServerTimeNow()
 			local changed = false
-			for _, s in ipairs(CS:GetTagged("BossSign")) do
+			local inInst = st.towerSrvNow and st.towerSrvNow()
+			for _, s in ipairs(inInst and {} or CS:GetTagged("BossSign")) do
 				local kind = s:GetAttribute("Boss")
 				if type(kind) == "string" then
 					local at = tonumber(s:GetAttribute("BossRespawnAt")) or 0
@@ -3921,6 +3922,7 @@ task.spawn(function()
 			-- the World Map knows every boss everywhere: Map_Engine.Landmarks = Vector3Values (position) with Boss=true,
 			-- BossAlive, BossRespawnAt (server epoch); Id = the boss name without spaces ("InfernoRex")
 			pcall(function()
+				if inInst then return end
 				local lm = RS.Map_Engine:FindFirstChild("Landmarks")
 				if not lm then return end
 				if not st.bossIdMap then
@@ -5505,9 +5507,15 @@ end)()
 						if not choice then
 							choice = e.dungeonAgain and "again" or "home"
 							local bk = choice == "again" and st.bossDue and st.bossDue()
+							local unk = choice == "again" and not bk and st.bossUnknown and st.bossUnknown()
 							if bk then
 								choice = "home"
 								log(("Dungeon: จบรอบ · บอส %s เกิดอยู่ → ออกไปตีบอสก่อน แล้วค่อยกลับมาลงดัน"):format(bk))
+							elseif unk then
+								choice = "home"
+								e.bossUnknownAt = os.time()
+								sv()
+								log(("Dungeon: จบรอบ · ไม่รู้เวลาเกิดบอส %s → ออกไปเช็คบอสก่อน แล้วค่อยกลับมาลงดัน"):format(unk))
 							end
 						end
 						T.sent[vr.session] = {choice = choice, at = os.clock()}
@@ -7623,6 +7631,15 @@ end)()
 				local pp = Vector3.new(bt.pos[1], bt.pos[2], bt.pos[3])
 				if not lethal and (st.warpReach and st.warpReach(pp) or math.huge) <= e.bossTrip then return kind end
 			end
+		end
+		return nil
+	end
+	st.bossUnknown = function()
+		if not e.bossHunt or game.PlaceId == 100269907687811 then return nil end
+		if os.time() - (tonumber(e.bossUnknownAt) or 0) < 1800 then return nil end
+		for kind in pairs(e.bossPick) do
+			local bt = e.bossTimes and e.bossTimes[kind]
+			if not bt or (not bt.alive and (tonumber(bt.at) or 0) <= 0) then return kind end
 		end
 		return nil
 	end
