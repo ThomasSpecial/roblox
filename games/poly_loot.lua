@@ -2797,7 +2797,7 @@ task.spawn(function()
 				end
 			end
 			-- Auto Gather: a mob came at us while gathering -> fight it here (st.defend), gathering waits
-			local defend = (e.gather or e.fishAuto) and not farmOn and st.defend and mobAlive(st.defend) and st.defend or nil
+			local defend = (e.gather or e.fishAuto or e.dungeonAuto or e.towerAuto) and not farmOn and st.defend and mobAlive(st.defend) and st.defend or nil
 			if defend then st.blocker = defend; if st.target ~= defend then st.target = defend end end
 			local holding = st.lootHold and os.clock() < st.lootHold.untilT   -- boss loot pick-up (also Auto Boss alone)
 			if not farmOn and not bossNow and not defend and not holding then
@@ -5842,6 +5842,30 @@ end)()
 		if srvNow() then return false end
 		if st.lootHold and os.clock() < st.lootHold.untilT then st.dungeonTrip = nil return false end
 		do
+			local _, hd = char()
+			if hd and os.clock() - (st.hurtAt or 0) < 4 and not (st.defend and mobAlive(st.defend)) then
+				local best, bd
+				local folder = AnimalLive:FindFirstChild("Aggressors")
+				for _, m in ipairs(folder and folder:GetChildren() or {}) do
+					if mobAlive(m) then
+						local okp, pm = pcall(mobPos, m)
+						local d = okp and (pm - hd.Position).Magnitude
+						if d and d < 30 and (not bd or d < bd) then best, bd = m, d end
+					end
+				end
+				if best then
+					st.defend, T.defendAt = best, os.clock()
+					log(("Dungeon: โดน %s ตีระหว่างไปประตู → ตีมันก่อน"):format(tostring(best:GetAttribute("Animal"))))
+				end
+			end
+			if st.defend and mobAlive(st.defend) and os.clock() - (T.defendAt or 0) < 25 then
+				st.dungeonTrip = nil
+				st.status = ("Auto Dungeon: ตี %s ที่เข้ามาตีก่อน แล้วค่อยไปแท่นประตู"):format(tostring(st.defend:GetAttribute("Animal")))
+				return false
+			end
+			if st.defend and T.defendAt then st.defend, T.defendAt = nil, nil end
+		end
+		do
 			local _, hb = char()
 			if hb and e.bossHunt and next(e.bossPick) ~= nil and (bossTarget(hb) or (st.bossTrip and st.bossTrip(hb))) then
 				if not T.bossFirst then
@@ -7727,7 +7751,7 @@ end)()
 		if not hum then return end
 		local last = hum.Health
 		hum.HealthChanged:Connect(function(h)
-			if h < last - 1 then st.combatAt = os.clock() end
+			if h < last - 1 then st.combatAt = os.clock(); st.hurtAt = os.clock() end
 			last = h
 		end)
 	end
