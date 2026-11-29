@@ -5348,18 +5348,37 @@ end)()
 	local DOOR = Vector3.new(1307.5, 186.3, -85)
 	local function towerNow() return plr:GetAttribute("TowerRun") ~= nil or plr:GetAttribute("TowerState") ~= nil end
 	local SAVANNA_PLACE = 100269907687811
-	local DG
-	if game.PlaceId == SAVANNA_PLACE or (workspace:FindFirstChild("Worlds") and workspace.Worlds:FindFirstChild("Savanna")) then
-		DG = {key = "Savanna", name = "Iron Kraal", engine = "SavannaDungeon_Engine", chain = "SavannaDungeon_Chain",
+	local DG_PROFILES = {
+		Savanna = {key = "Savanna", name = "Iron Kraal", engine = "SavannaDungeon_Engine", chain = "SavannaDungeon_Chain",
 			markers = "SD_Markers", minLevel = 340, seal = Vector3.new(24513.9, 213.5, 525),
 			gate = function() return workspace.Worlds.Savanna.IronKraalGate end,
-			sealPart = function(g) return g:FindFirstChild("Seal") end}
-	else
-		DG = {key = "Volcano", name = "Dragon's Hoard", engine = "VolcanoDungeon_Engine", chain = "VolcanoDungeon_Chain",
+			sealPart = function(g) return g:FindFirstChild("Seal") end},
+		Volcano = {key = "Volcano", name = "Dragon's Hoard", engine = "VolcanoDungeon_Engine", chain = "VolcanoDungeon_Chain",
 			markers = "VD_Markers", minLevel = 300, seal = Vector3.new(195.2, 168.8, -3672.7),
 			gate = function() return workspace.Volcano.Assets.DungeonEntrance.DragonSeal end,
-			sealPart = function(g) return g:FindFirstChild("Seal") end}
+			sealPart = function(g) return g:FindFirstChild("Seal") end},
+	}
+	-- by the dungeon's engine in ReplicatedStorage: the gate models stream out when we're far away (Worlds.Savanna sits
+	-- at x 24000 - checked from the volcano it "wasn't there" and the auto pick fell back to Dragon's Hoard)
+	local function hasDG(key)
+		if key == "Savanna" then
+			return game.PlaceId == SAVANNA_PLACE or RS:FindFirstChild("SavannaDungeon_Engine") ~= nil
+		end
+		return game.PlaceId ~= SAVANNA_PLACE and RS:FindFirstChild("VolcanoDungeon_Engine") ~= nil
 	end
+	if type(e.dungeonPick) ~= "string" then e.dungeonPick = "auto" end
+	local function pickDG()
+		local pk = e.dungeonPick
+		if (pk == "Volcano" or pk == "Savanna") and hasDG(pk) then return pk end
+		return hasDG("Savanna") and "Savanna" or "Volcano"
+	end
+	local DG = {}
+	local function applyDG(key)
+		if DG.key == key then return end
+		table.clear(DG)
+		for k, v in pairs(DG_PROFILES[key]) do DG[k] = v end
+	end
+	applyDG(pickDG())
 	st.dungeonProfile = DG
 	local function dungeonRun() return plr:GetAttribute("VDRun") or plr:GetAttribute("SDRun") end
 	local function srvNow() return towerNow() or dungeonRun() ~= nil or workspace:GetAttribute("DungeonServer") ~= nil end
@@ -5444,6 +5463,7 @@ end)()
 			pcall(function()
 				local run = plr:GetAttribute("TowerRun")
 				local ts = plr:GetAttribute("TowerState")
+				applyDG(plr:GetAttribute("VDRun") and "Volcano" or plr:GetAttribute("SDRun") and "Savanna" or pickDG())
 				st.towerSrv = srvNow() or nil
 				local fighting = e.towerAuto and run and (ts == "intro" or ts == "fight")
 				if fighting then
@@ -5477,7 +5497,15 @@ end)()
 				if e.dungeonAuto and vr and os.clock() - vr.at > 4 then
 					local sent = T.sent[vr.session]
 					if not sent or os.clock() - sent.at > 6 then
-						local choice = sent and sent.choice or (e.dungeonAgain and "again" or "home")
+						local choice = sent and sent.choice
+						if not choice then
+							choice = e.dungeonAgain and "again" or "home"
+							local bk = choice == "again" and st.bossDue and st.bossDue()
+							if bk then
+								choice = "home"
+								log(("Dungeon: จบรอบ · บอส %s เกิดอยู่ → ออกไปตีบอสก่อน แล้วค่อยกลับมาลงดัน"):format(bk))
+							end
+						end
 						T.sent[vr.session] = {choice = choice, at = os.clock()}
 						if not sent then log(("Dungeon: %s"):format(choice == "again" and "ลงรอบใหม่" or "กลับโลกปกติ")) end
 						pcall(function() Choice:FireServer(choice, vr.session) end)
@@ -5796,6 +5824,18 @@ end)()
 	st.dungeonLobby = function()
 		if not e.dungeonAuto then st.dungeonTrip = nil return false end
 		if srvNow() then return false end
+		do
+			local _, hb = char()
+			if hb and e.bossHunt and next(e.bossPick) ~= nil and (bossTarget(hb) or (st.bossTrip and st.bossTrip(hb))) then
+				if not T.bossFirst then
+					T.bossFirst = true
+					log("Dungeon: บอสที่เลือกเกิดอยู่ → ไปตีบอสก่อน แล้วค่อยกลับมาลงดัน")
+				end
+				st.dungeonTrip = nil
+				return false
+			end
+			T.bossFirst = nil
+		end
 		if (tonumber(plr:GetAttribute("Level")) or 0) < DG.minLevel then return false end
 		local _, hrp = char()
 		if not hrp then return false end
@@ -6065,8 +6105,19 @@ end)()
 	TL:Label({Text = "เปิดแล้ว Tower มาก่อน Farm/Boss: ระหว่างพัก (แพ้ติด) บอทกลับไปฟาร์ม/ตีบอสตามที่ตั้งไว้\nในหอคอยใช้ระบบตี/หลบ/กินยาเดียวกับ Farm แต่ไม่ถอยพักเลือด (ชั้นละ 180 วิ)\nชั้นที่ผ่านแล้วเล่นซ้ำไม่ได้ของ → เริ่มที่ชั้นสูงสุด + 1 เสมอ"})
 	local DgTab = TG:Tab({Name = "Dungeon", Image = "rbxassetid://10723346959"})
 	local DL = DgTab:Section({Side = "Left"})
-	DL:Header({Text = DG.key == "Savanna" and "Iron Kraal (ประตู Savanna · เลเวล 340+ · บอส Steel Rhino)" or "Dragon's Hoard (ประตู Volcano · เลเวล 300+)"})
+	DL:Header({Text = "Auto Dungeon"})
+	local DG_OPTS = {"อัตโนมัติ (ตามเซิร์ฟที่อยู่)", "Dragon's Hoard (ประตู Volcano · เลเวล 300+)", "Iron Kraal (ประตู Savanna · เลเวล 340+ · บอส Steel Rhino)"}
+	local DG_KEYS = {"auto", "Volcano", "Savanna"}
+	DL:Dropdown({Name = "ดันเจี้ยนที่จะลง", Multi = false, Required = true, Options = DG_OPTS,
+		Default = table.find(DG_KEYS, e.dungeonPick) or 1,
+		Callback = function(v)
+			local k = DG_KEYS[table.find(DG_OPTS, v) or 1]
+			e.dungeonPick = k
+			sv()
+			if k ~= "auto" and not hasDG(k) then log(("Dungeon: เซิร์ฟนี้ไม่มี %s → ใช้ %s แทน"):format(DG_PROFILES[k].name, DG_PROFILES[pickDG()].name)) end
+		end}, "PLDungeonPick")
 	DL:Toggle({Name = "Auto Dungeon (ไปยืนแท่นประตูเอง · ตีทุกห้อง + บอส)", Default = e.dungeonAuto, Callback = function(v) e.dungeonAuto = v; sv() end}, "PLDungeonAuto")
+	DL:Label({Text = "เปิด Auto Boss คู่กัน: จบรอบแล้วมีบอสที่เลือกเกิดอยู่ → ออกไปตีบอสก่อน แล้วค่อยกลับมาลงดันต่อ"})
 	DL:Toggle({Name = "└ จบรอบแล้วลงรอบใหม่ต่อเลย (ปิด = กลับโลกปกติ)", Default = e.dungeonAgain, Callback = function(v) e.dungeonAgain = v; sv() end}, "PLDungeonAgain")
 	DL:Toggle({Name = "└ เก็บความโลภ (Greed) ที่แท่นหลังเคลียร์ห้อง (+25% ดวง · มอนแรงขึ้น)", Default = e.dungeonGreed, Callback = function(v) e.dungeonGreed = v; sv() end}, "PLDungeonGreed")
 	DL:Slider({Name = "└ เก็บความโลภไม่เกิน (ชั้น) · แต่ละชั้นเกราะเราเหลือ 10%", Default = e.dungeonGreedMax, Minimum = 1, Maximum = 4, DisplayMethod = "Round", Precision = 0,
@@ -6086,7 +6137,7 @@ end)()
 			pcall(function()
 				local vd = dungeonRun()
 				dgLbl:UpdateName(("%s\nวาร์ปหลบ %d ครั้ง · วาร์ปเข้าหา %d ครั้ง"):format(
-					vd and ("ในดันเจี้ยน (run " .. tostring(vd) .. ")") or (e.dungeonAuto and "อยู่ข้างนอก · จะไปแท่นประตูเอง" or "Auto Dungeon ปิดอยู่"),
+					vd and ("ในดันเจี้ยน %s (run %s)"):format(tostring(DG.name), tostring(vd)) or (e.dungeonAuto and ("อยู่ข้างนอก · จะไปแท่นประตู %s"):format(tostring(DG.name)) or "Auto Dungeon ปิดอยู่"),
 					T.tps or 0, T.hops or 0))
 			end)
 			task.wait(1)
@@ -7549,6 +7600,25 @@ end)()
 			end
 		end
 		moveTo(trip.pos)
+	end
+	st.bossDue = function()
+		if not e.bossHunt or game.PlaceId == 100269907687811 then return nil end
+		for kind in pairs(e.bossPick) do
+			local bt = e.bossTimes and e.bossTimes[kind]
+			local due = bt and (bt.alive or ((tonumber(bt.at) or 0) > 0 and bt.at <= workspace:GetServerTimeNow()))
+			if due and type(bt.pos) == "table" and os.clock() > (failed[kind] or 0) then
+				local lethal = false
+				if e.bossSafe and AC then
+					pcall(function()
+						local _, _, hum = char()
+						lethal = (tonumber(AC.Get(kind).Damage) or 0) >= (hum and hum.MaxHealth or 1) * 0.9
+					end)
+				end
+				local pp = Vector3.new(bt.pos[1], bt.pos[2], bt.pos[3])
+				if not lethal and (st.warpReach and st.warpReach(pp) or math.huge) <= e.bossTrip then return kind end
+			end
+		end
+		return nil
 	end
 	st.bossTrip = function(hrp)
 		if not e.bossHunt or st.tw or game.PlaceId == 100269907687811 then return nil end
