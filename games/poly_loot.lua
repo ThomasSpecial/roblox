@@ -3897,7 +3897,7 @@ end
 task.spawn(function()
 	local lastSave = 0
 	while alive() do
-		pcall(function()
+		local okLoop, errLoop = pcall(function()
 			local now = workspace:GetServerTimeNow()
 			local changed = false
 			for _, s in ipairs(CS:GetTagged("BossSign")) do
@@ -4008,6 +4008,7 @@ task.spawn(function()
 			for _, k in ipairs(rest) do add(k) end
 			local lines, hud = {}, {}
 			for _, k in ipairs(names) do
+			local okK, errK = pcall(function()
 				local m, bt = liveNow[k], e.bossTimes[k]
 				local mark = e.bossPick[k] and "★ " or ""
 				local txt, short, col
@@ -4031,10 +4032,13 @@ task.spawn(function()
 				lines[#lines + 1] = ("%s%s: %s"):format(mark, k, txt)
 				local show = (next(e.bossHudShow) == nil or e.bossHudShow[k]) and not (e.bossHudHideUnknown and short == "?")
 				if show then hud[#hud + 1] = ('%s%s  <font color="%s">%s</font>'):format(mark, k, col, short) end
+			end)
+			if not okK then st.hudErr = ("%s %s: %s"):format(os.date("%H:%M:%S"), tostring(k), tostring(errK)) end
 			end
 			pcall(function() bossHud(e.bossHud and #hud > 0 and table.concat(hud, "\n") or nil) end)
-			bossLbl:UpdateName(#lines > 0 and table.concat(lines, "\n") or "ยังไม่มีข้อมูล · เดินผ่านป้ายบอสครั้งเดียวก็จำเวลาได้")
+			pcall(function() bossLbl:UpdateName(#lines > 0 and table.concat(lines, "\n") or "ยังไม่มีข้อมูล · เดินผ่านป้ายบอสครั้งเดียวก็จำเวลาได้") end)
 		end)
+		if not okLoop then st.hudErr = ("%s loop: %s"):format(os.date("%H:%M:%S"), tostring(errLoop)) end
 		task.wait(1)
 	end
 end)
