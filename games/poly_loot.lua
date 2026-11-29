@@ -5824,6 +5824,7 @@ end)()
 	st.dungeonLobby = function()
 		if not e.dungeonAuto then st.dungeonTrip = nil return false end
 		if srvNow() then return false end
+		if st.lootHold and os.clock() < st.lootHold.untilT then st.dungeonTrip = nil return false end
 		do
 			local _, hb = char()
 			if hb and e.bossHunt and next(e.bossPick) ~= nil and (bossTarget(hb) or (st.bossTrip and st.bossTrip(hb))) then
@@ -6035,6 +6036,7 @@ end)()
 	-- main-loop hook. true = the tower has the character this tick
 	st.towerLobby = function()
 		if not e.towerAuto then st.towerTrip = nil return false end
+		if st.lootHold and os.clock() < st.lootHold.untilT and not srvNow() then st.towerTrip = nil return false end
 		local _, hrp = char()
 		st.towerSrv = srvNow() or nil
 		if st.towerSrv then
