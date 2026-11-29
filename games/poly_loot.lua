@@ -3900,7 +3900,11 @@ task.spawn(function()
 		local okLoop, errLoop = pcall(function()
 			local now = workspace:GetServerTimeNow()
 			local changed = false
-			local inInst = st.towerSrvNow and st.towerSrvNow()
+			-- straight from the server / player attributes: st.towerSrvNow only exists once the Tower section has loaded,
+			-- and the first passes after joining a dungeon server wiped the timers again
+			local inInst = workspace:GetAttribute("DungeonServer") ~= nil or plr:GetAttribute("VDRun") ~= nil
+				or plr:GetAttribute("SDRun") ~= nil or plr:GetAttribute("TowerRun") ~= nil or plr:GetAttribute("TowerState") ~= nil
+				or (st.towerSrvNow and st.towerSrvNow())
 			for _, s in ipairs(inInst and {} or CS:GetTagged("BossSign")) do
 				local kind = s:GetAttribute("Boss")
 				if type(kind) == "string" then
