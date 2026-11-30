@@ -5853,6 +5853,30 @@ end)()
 		if not e.dungeonAuto then st.dungeonTrip = nil return false end
 		if srvNow() then return false end
 		if st.lootHold and os.clock() < st.lootHold.untilT then st.dungeonTrip = nil return false end
+		-- "home" after a run lands us on the gate's seal, and the gate pulls everyone within SealRadius 11 into a new run
+		-- once its ReturnGrace 10 s + GatherSeconds 15 are up. Boss trips normally warp away in ~20 s; a warp refused for
+		-- combat (02:53, a Molten Bull at the gate) left us standing there and we were pulled in without fighting Skullcrab.
+		-- So with a boss due: walk off the seal first, then let the boss trip / gate defence take over
+		do
+			local _, hs = char()
+			if hs and e.bossHunt and next(e.bossPick) ~= nil then
+				local sealAt = DG.seal
+				pcall(function() sealAt = DG.sealPart(DG.gate()).Position end)
+				if flat(sealAt - hs.Position).Magnitude < 16 and math.abs(sealAt.Y - hs.Position.Y) < 14
+					and (bossTarget(hs) or (st.bossTrip and st.bossTrip(hs))) then
+					local away = flat(hs.Position - sealAt)
+					away = away.Magnitude > 1 and away.Unit or Vector3.new(1, 0, 0)
+					moveTo(sealAt + away * 24)
+					st.dungeonTrip = nil
+					st.status = "Auto Dungeon: บอสเกิดอยู่ → ลงจากแท่นประตูก่อน ไม่ให้ประตูดึงเข้าดัน"
+					if os.clock() - (T.offSealLogAt or 0) > 30 then
+						T.offSealLogAt = os.clock()
+						log("Dungeon: ยืนบนแท่นประตูแต่บอสเกิดอยู่ → ลงจากแท่นก่อน ไม่ให้ประตูดึงเข้าดัน")
+					end
+					return true
+				end
+			end
+		end
 		do
 			local _, hd = char()
 			if hd and os.clock() - (st.hurtAt or 0) < 4 and not (st.defend and mobAlive(st.defend)) then
