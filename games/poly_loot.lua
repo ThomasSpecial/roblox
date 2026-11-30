@@ -3669,7 +3669,10 @@ do
 				-- the screen ignores clicks until its reveal has played (~1-2 s)
 				-- Auto Gather too: a "+125 XP Rare" card stayed up 2+ min on the volcano ledge, every pickaxe swing was
 				-- refused (Uranium 1800 -> 1800, "re-equip" did nothing)
-				if not (e.farm or st.tw or st.towerSrv or e.gather) or os.clock() - shownAt < 2 then return end
+				-- Auto Dungeon / Auto Boss too (farm + gather off): the 00:00 Daily claim's card stayed up through a boss trip,
+				-- Skullcrab took 80 s instead of ~25 and a Gorilla at the gate was "unhittable" for 2 min
+				if not (e.farm or st.tw or st.towerSrv or e.gather or e.dungeonAuto or e.towerAuto or e.bossHunt
+					or st.bossActive or st.defend) or os.clock() - shownAt < 2 then return end
 				-- the tap the fishing bot uses (verified), then a click on the footer
 				local hit = gui:FindFirstChild("Hit")
 				if hit and getconnections then
