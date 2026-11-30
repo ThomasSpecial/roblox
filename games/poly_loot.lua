@@ -7848,6 +7848,8 @@ end)()
 			end
 			task.wait(0.3)
 		end
+		-- a refused warp (combat / no answer) puts this back, so the same town is tried again, not the next-best one
+		local prevTo = st.warpedTo
 		local far = false
 		pcall(function() far = MapC.IsFarStop(best) == true end)
 		if far then
@@ -7866,6 +7868,7 @@ end)()
 				if h and (h.Position - p0).Magnitude > 200 then return true end
 			end
 			log(("วาร์ปข้ามโลกไป %s ไม่สำเร็จ"):format(NAMES[best]))
+			st.warpedTo = prevTo
 			quietUntil = os.clock() + 30
 			return false
 		end
@@ -7890,6 +7893,7 @@ end)()
 			if not moved then
 				local why = type(lastRes) == "table" and tostring(lastRes.reason) or "ไม่มีคำตอบ"
 				log(("วาร์ปไม่สำเร็จ (%s)"):format(why))
+				st.warpedTo = prevTo
 				if why == "combat" then st.combatAt = os.clock() else quietUntil = os.clock() + 30 end
 				return false
 			end
@@ -7949,6 +7953,7 @@ end)()
 		if not moved then
 			local why = type(lastRes) == "table" and tostring(lastRes.reason) or "ไม่มีคำตอบ"
 			log(("วาร์ปไม่สำเร็จ (%s)"):format(why))
+			st.warpedTo = prevTo
 			if why == "combat" then st.combatAt = os.clock() else quietUntil = os.clock() + 30 end
 			return false
 		end
