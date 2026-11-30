@@ -3494,7 +3494,8 @@ local function useHeal()
 		while os.clock() - t1 < 0.8 and not isWeaponTool(c:FindFirstChildOfClass("Tool")) do task.wait(0.1) end
 		if isWeaponTool(c:FindFirstChildOfClass("Tool")) then break end
 	end
-	if (regen or 0) > 0 then regenUntil = os.clock() + math.min(regen, 30) end
+	-- the whole regeneration (GoldenApple: 60 s): eating again after 30 s threw half of it away
+	if (regen or 0) > 0 then regenUntil = os.clock() + regen end
 	busyUntil = 0
 	if not isWeaponTool(c:FindFirstChildOfClass("Tool")) then pcall(ensureWeapon) end
 	st.heals = (st.heals or 0) + 1
@@ -3504,7 +3505,9 @@ task.spawn(function()
 	while alive() do
 		task.wait(0.25)
 		-- while a regeneration item works, eat again only in an emergency
-		local at = st.tw and math.max(e.healItemAt, tonumber(e.instHealAt) or 60, (tonumber(plr:GetAttribute("VDGreed")) or 0) >= 2 and 70 or 0) or e.healItemAt
+		-- in a tower / dungeon: the Dungeon tab's slider as set ("too many golden apples" (user): a hidden 70 % at Greed 2+
+		-- overrode the 60 % they picked, ~70 apples an hour)
+		local at = st.tw and (tonumber(e.instHealAt) or 60) or e.healItemAt
 		if (e.farm or st.bossActive or st.defend or st.tw) and (e.usePotion or e.useFood) and hpPct() > 0 and hpPct() <= at
 			and os.clock() - lastHeal > e.healItemGap and (os.clock() > regenUntil or hpPct() <= (st.tw and 35 or 25)) then
 			pcall(useHeal)
