@@ -2806,6 +2806,22 @@ task.spawn(function()
 			if not farmOn and not bossNow and not defend and not holding then
 				-- a helper script (quest runner) is driving the character through st.api: hands off
 				if st.extBusy then st.status = st.extStatus or "สคริปต์เควสกำลังทำงาน"; return end
+				-- Auto Boss alone and nothing up: wait at the boss's spawn like a player would. Waiting where the last one
+				-- died left us 100-160 studs off behind the Savanna rocks, and every other Ancient Elephant spawn the walk
+				-- there got stuck (backtrack / warp to Savanna Town, 20-35 s late) -> make that walk in the quiet time
+				if bossOnly then
+					local _, hw = char()
+					local spot, wk, wd
+					if hw and st.bossWaitSpot then spot, wk, wd = st.bossWaitSpot(hw) end
+					if spot then
+						st.bossActive = false
+						if st.target then st.target = nil; lookAt = nil; endCombo() end
+						if (e.lootAlways or e.loot) and lootStep(hw) then return end
+						moveTo(spot)
+						st.status = ("Auto Boss: ไปรอที่จุดเกิด %s · %.0f stud"):format(tostring(wk), wd or 0)
+						return
+					end
+				end
 				st.bossActive = false
 				if bossOnly and st.target and not mobAlive(st.target) then
 					st.kills += 1
@@ -7738,6 +7754,26 @@ end)()
 			if not bt or (not bt.alive and (tonumber(bt.at) or 0) <= 0) then return kind end
 		end
 		return nil
+	end
+	-- Auto Boss alone, nothing up: the spot to wait at = next to the sign of the picked boss that respawns first, if it is
+	-- within bossRange (same area). nil once we are within 20 studs of it.
+	st.bossWaitSpot = function(hrp)
+		if not e.bossHunt or st.tw then return nil end
+		local best, bestAt, bestKind
+		for kind in pairs(e.bossPick) do
+			local bt = e.bossTimes and e.bossTimes[kind]
+			if bt and type(bt.pos) == "table" and not bt.alive then
+				local p = Vector3.new(bt.pos[1], bt.pos[2], bt.pos[3])
+				local at = tonumber(bt.at) or math.huge
+				if flat(p - hrp.Position).Magnitude <= (tonumber(e.bossRange) or 500) and (not bestAt or at < bestAt) then
+					best, bestAt, bestKind = p, at, kind
+				end
+			end
+		end
+		if not best then return nil end
+		local v = flat(hrp.Position - best)
+		if v.Magnitude <= 20 then return nil end
+		return best + v.Unit * 15, bestKind, v.Magnitude
 	end
 	st.bossTrip = function(hrp)
 		-- also from the Savanna world: the warp to a main-island town is a far-world teleport (st.tryWarp)
