@@ -3531,6 +3531,37 @@ task.spawn(function()
 	end
 end)
 
+-- wedged in a get-up / fall state: an Iron Kraal run sat 20+ min on a broken pillar (Crossing.PillarBroken) in
+-- GettingUp with zero velocity while the walker kept pushing MoveDirection; one jump freed it. No watchdog runs inside
+-- dungeons, so nothing else would have.
+task.spawn(function()
+	local since
+	while alive() do
+		task.wait(1)
+		pcall(function()
+			local _, hrp, hum = char()
+			if not (hrp and hum) or hum.Health <= 0 or manual() then since = nil return end
+			local s = hum:GetState()
+			local wedged = s == Enum.HumanoidStateType.GettingUp or s == Enum.HumanoidStateType.FallingDown
+				or s == Enum.HumanoidStateType.Ragdoll
+			if wedged and hrp.AssemblyLinearVelocity.Magnitude < 1 then
+				since = since or os.clock()
+				if os.clock() - since > 4 then
+					since = nil
+					hum:ChangeState(Enum.HumanoidStateType.Jumping)
+					hum.Jump = true
+					if os.clock() - (st.wedgeLogAt or 0) > 30 then
+						st.wedgeLogAt = os.clock()
+						log(("ตัวละครค้างท่า %s ไม่ขยับ → กระโดดให้หลุด"):format(s.Name))
+					end
+				end
+			else
+				since = nil
+			end
+		end)
+	end
+end)
+
 -- death log: what we were fighting, who was around, who landed the last hit
 local function bindDeath(c)
 	st.spawnAt = os.clock()
