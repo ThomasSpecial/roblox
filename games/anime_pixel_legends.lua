@@ -28,6 +28,11 @@
 --     level"); losing sends you to the lobby back at wave 1 (best wave kept) or out of the story stage.
 --   World boss (Shared.WorldBoss): up for Stay=3600 s every Every=21600 s; WorldBoss.Up(Tavern.Now()).
 --     Net.Func("WorldBoss"):InvokeServer("view") -> {up, dead, mine, top, nextIn}; ("fight") -> {ok} joins the fight.
+--   Boss Rush (Shared.BossRush, Client.BossRushUI): Net.Func("Rush"):InvokeServer("start", rushId) when
+--     BossRush.RestLeft(data.rushClearAt, ServerNow) == 0 (1 h rest only after a full clear). After each beast the
+--     server sends RushWin {idx, of, gems, rec, lose, nextKey, timeout=45} -> ("continue") or ("quit") (bank the pile;
+--     falling in the next fight keeps LoseKeep=50%). RushEnd {rush, result clear|quit|lose, reached, of} -> ("leave").
+--     Menus.BagCheck only warns when the gear bag is near Meta.BagCap.
 --   Battle state arrives on Net.Event("Battle") ("state", {wave, raid|dg|story|rush|erush|gboss|arena|duel|secret...}).
 
 getgenv().__APL = (getgenv().__APL or 0) + 1
@@ -54,6 +59,8 @@ local Pets = require(RS.Shared.Pets)
 local WorldBoss = require(RS.Shared.WorldBoss)
 local Tavern = require(RS.Shared.Tavern)
 local SecretUI = require(RS.Client.SecretUI)
+local BossRush = require(RS.Shared.BossRush)
+local BossRushUI = require(RS.Client.BossRushUI)
 
 -- ------------------------------------------------------------------ settings
 local SF = ("AnimePixel/state_%d.json"):format(plr.UserId)
@@ -61,7 +68,7 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
-	secret = true, secretStory = true, worldBoss = true}
+	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always"}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -76,7 +83,8 @@ end
 local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0, refund = 0, newCount = 0, free = 0,
 	byRarity = {}, notable = {}, err = "-", wd = "-",
 	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0,
-	sbStatus = "-", sbFights = 0, sbWins = 0, sbLoses = 0, sbLog = {}, wbStatus = "-", wbFights = 0, mode = "-"}
+	sbStatus = "-", sbFights = 0, sbWins = 0, sbLoses = 0, sbLog = {}, wbStatus = "-", wbFights = 0, mode = "-",
+	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {}}
 getgenv().__APLDBG = {e = e, st = st}
 
 -- ------------------------------------------------------------------ helpers
@@ -464,11 +472,133 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ boss rush
+local POLICIES = {
+	{id = "always", label = "ไปต่อเสมอ (เหมือน Auto ในเกม)"},
+	{id = "rec", label = "ไปต่อถ้าพลังทีม ≥ แนะนำ ไม่งั้นเก็บเพชร"},
+	{id = "rec70", label = "ไปต่อถ้าพลังทีม ≥ 70% ของแนะนำ"},
+	{id = "quit", label = "เก็บเพชรทันทีหลังชนะตัวแรก"},
+}
+local function rushCall(...)
+	local args = table.pack(...)
+	local ok, res = pcall(function() return Net.Func("Rush"):InvokeServer(table.unpack(args, 1, args.n)) end)
+	if ok and type(res) == "table" then return res end
+	return {ok = false, msg = tostring(res)}
+end
+local rushBusyUntil, rushRetryAt, rushChoiceTok = 0, 0, 0
+
+local function onRushWin(a)
+	if not e.rush or type(a) ~= "table" then return end
+	rushChoiceTok += 1
+	local tok = rushChoiceTok
+	local power = 0
+	pcall(function() power = Meta.TeamPower(D()) end)
+	local rec = tonumber(a.rec) or 0
+	local go = e.rushPolicy == "always"
+		or (e.rushPolicy == "rec" and power >= rec)
+		or (e.rushPolicy == "rec70" and power >= rec * 0.7)
+	if not a.nextKey then go = false end
+	st.rushGems = tonumber(a.gems) or st.rushGems
+	st.rushStatus = ("ชนะตัวที่ %s/%s · กองเพชร %s · ตัวถัดไปแนะนำ %s (เรา %s) → %s"):format(tostring(a.idx), tostring(a.of),
+		short(a.gems), short(rec), short(power), go and "ไปต่อ" or "เก็บเพชร")
+	task.delay(1.5, function()   -- let the result screen show first
+		if tok ~= rushChoiceTok or not alive() or not e.rush then return end
+		local r = rushCall(go and "continue" or "quit")
+		if r.ok then
+			pcall(function() UI.CloseAll() end)
+		else
+			st.rushStatus = "เลือกไม่ผ่าน: " .. tostring(r.msg)
+		end
+	end)
+end
+
+local function onRushEnd(a)
+	if type(a) ~= "table" then return end
+	rushChoiceTok += 1
+	local res = a.result or "?"
+	local txt = res == "clear" and "เคลียร์ครบ!" or res == "quit" and "เก็บเพชรออกมา" or "แพ้"
+	bossLog(st.rushLog, ("Boss Rush %s · ชนะ %s/%s"):format(txt, tostring(a.reached or "?"), tostring(a.of or "?")))
+	if res == "clear" then st.rushClears += 1 end
+	if res ~= "clear" then rushRetryAt = os.clock() + 300 end   -- don't hammer a rush we just lost/banked
+	st.rushStatus = "จบรอบ: " .. txt
+	if not e.rush then return end
+	task.delay(3, function()
+		if not alive() then return end
+		local r = rushCall("leave")
+		if r.ok then pcall(function() UI.CloseAll() end) end
+	end)
+end
+
+if BossRushUI.__aplOrigOnWin == nil then BossRushUI.__aplOrigOnWin = BossRushUI.OnWin end
+if BossRushUI.__aplOrigOnEnd == nil then BossRushUI.__aplOrigOnEnd = BossRushUI.OnEnd end
+local origRushWin, origRushEnd = BossRushUI.__aplOrigOnWin, BossRushUI.__aplOrigOnEnd
+local function wrapRushWin(a1, ...)
+	local r = table.pack(origRushWin(a1, ...))
+	if alive() then pcall(onRushWin, a1) end
+	return table.unpack(r, 1, r.n)
+end
+local function wrapRushEnd(a1, ...)
+	local r = table.pack(origRushEnd(a1, ...))
+	if alive() then pcall(onRushEnd, a1) end
+	return table.unpack(r, 1, r.n)
+end
+BossRushUI.OnWin, BossRushUI.OnEnd = wrapRushWin, wrapRushEnd
+
+local function rushTick()
+	local d = D()
+	local rest = BossRush.RestLeft(d.rushClearAt, Defs.ServerNow())
+	if rest > 0 then
+		local n = math.ceil(rest)
+		st.rushStatus = ("บอสพักอยู่ · กลับมาอีก %d:%02d"):format(n // 60, n % 60)
+		return
+	end
+	if st.mode == "rush" then return end
+	if os.clock() < rushBusyUntil then return end
+	if os.clock() < rushRetryAt then
+		st.rushStatus = ("เพิ่งจบรอบ (ไม่ครบ) · เริ่มใหม่อีก %d วิ"):format(math.ceil(rushRetryAt - os.clock()))
+		return
+	end
+	if st.mode ~= "wave" and st.mode ~= "-" then
+		st.rushStatus = "Boss Rush พร้อม · รอคุณออกจาก " .. st.mode .. " ก่อน"
+		return
+	end
+	local gearN = 0
+	for _ in pairs(d.gear or {}) do gearN += 1 end
+	if gearN >= Meta.BagCap(d) then
+		st.rushStatus = ("กระเป๋าของเต็ม (%d/%d) · ไม่เริ่ม Boss Rush"):format(gearN, Meta.BagCap(d))
+		rushBusyUntil = os.clock() + 60
+		return
+	end
+	local r = rushCall("start", e.rushId)
+	rushBusyUntil = os.clock() + 20
+	if r.ok then
+		st.rushRuns += 1
+		st.rushStatus = "เริ่ม Boss Rush แล้ว"
+		pcall(function() UI.CloseAll() end)
+	else
+		st.rushStatus = "เริ่มไม่ได้: " .. tostring(r.msg)
+		rushBusyUntil = os.clock() + 60
+	end
+end
+
+task.spawn(function()
+	task.wait(6)
+	while alive() do
+		if e.rush then
+			local ok, err = pcall(rushTick)
+			if not ok then st.rushStatus = "Error: " .. tostring(err) end
+		end
+		task.wait(5)
+	end
+end)
+
 task.spawn(function()
 	while alive() do task.wait(1) end
 	if battleConn then pcall(function() battleConn:Disconnect() end) end
 	if SecretUI.OnEvent == wrapOnEvent then SecretUI.OnEvent = origOnEvent end
 	if SecretUI.OnEnd == wrapOnEnd then SecretUI.OnEnd = origOnEnd end
+	if BossRushUI.OnWin == wrapRushWin then BossRushUI.OnWin = origRushWin end
+	if BossRushUI.OnEnd == wrapRushEnd then BossRushUI.OnEnd = origRushEnd end
 end)
 
 -- anti-AFK (Roblox kicks idle players after 20 min) + auto reconnect
@@ -655,12 +785,31 @@ BL:Label({Text = "บอสลับปรับพลังตามทีม�
 BL:Header({Text = "World Boss"})
 BL:Toggle({Name = "Auto World Boss (เกิด → เข้าไปตีเอง ตีซ้ำจนบอสตาย/หนี)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "APLWorldBoss")
 BL:Label({Text = "บอสโลกเกิดทุก 6 ชม. อยู่ 1 ชม. · ดาเมจรวมยิ่งเยอะยิ่งได้ถุงเยอะ\nถ้าคุณอยู่ใน Raid / Dungeon / Story / Rush อยู่ จะรอให้ออกก่อน ไม่ดึงออกกลางทาง"})
+BL:Header({Text = "Boss Rush"})
+BL:Toggle({Name = "Auto Boss Rush (พร้อม → กด START เอง)", Default = e.rush, Callback = function(v) e.rush = v; sv() end}, "APLRush")
+do
+	local rOpts, rIdOf, cur = {}, {}, 1
+	for i, r in ipairs(BossRush.Rushes) do rOpts[i] = r.name; rIdOf[r.name] = r.id; if r.id == e.rushId then cur = i end end
+	restoreCaps()
+	BL:Dropdown({Name = "Rush ที่จะตี", Options = rOpts, Default = cur, Callback = function(v)
+		local id = rIdOf[firstPick(v)]; if id then e.rushId = id; sv() end
+	end}, "APLRushId")
+	local pOpts, pIdOf, pcur = {}, {}, 1
+	for i, p in ipairs(POLICIES) do pOpts[i] = p.label; pIdOf[p.label] = p.id; if p.id == e.rushPolicy then pcur = i end end
+	restoreCaps()
+	BL:Dropdown({Name = "ชนะแต่ละตัวแล้ว", Options = pOpts, Default = pcur, Callback = function(v)
+		local id = pIdOf[firstPick(v)]; if id then e.rushPolicy = id; sv() end
+	end}, "APLRushPolicy")
+end
+BL:Label({Text = "เคลียร์ครบ 10 ตัว = บอสพัก 1 ชม. (ได้ไข่ Beast) · เก็บเพชรออก = ได้เพชรครบ\nแพ้ = เหลือเพชร 50% ของกอง · ไม่ครบรอบ สคริปต์รอ 5 นาทีแล้วเริ่มใหม่\nไม่เริ่มถ้ากระเป๋าของเต็ม / คุณอยู่ในโหมดอื่นอยู่"})
 
 local BR = Tabs.Boss:Section({Side = "Right"})
 BR:Header({Text = "สถานะ"})
 local bossLbl = BR:Label({Text = "-"})
 BR:Header({Text = "บอสลับล่าสุด"})
 local sbLogLbl = BR:Label({Text = "-"})
+BR:Header({Text = "Boss Rush ล่าสุด"})
+local rushLogLbl = BR:Label({Text = "-"})
 
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
@@ -717,8 +866,11 @@ task.spawn(function()
 					("ตีไป %d · ชนะ %d · แพ้ %d (รวมทั้งบัญชีชนะ %s)"):format(st.sbFights, st.sbWins, st.sbLoses, tostring(d.secretWins or 0)),
 					("บอสโลก: %s"):format(st.wbStatus),
 					("เข้าตีไป %d ครั้ง · ดาเมจรอบนี้ %s · ถุงบอสโลก %d"):format(st.wbFights, short(wb.dmg), Pets.Eggs(d, "wbbag")),
+					("Boss Rush: %s"):format(st.rushStatus),
+					("เริ่มไป %d รอบ · เคลียร์ครบ %d · ไกลสุด %s/10"):format(st.rushRuns, st.rushClears, tostring((d.rush or {})[e.rushId] or 0)),
 				}, "\n"))
 				setText(sbLogLbl, #st.sbLog > 0 and table.concat(st.sbLog, "\n") or "-")
+				setText(rushLogLbl, #st.rushLog > 0 and table.concat(st.rushLog, "\n") or "-")
 			end)
 		end)
 		st.uiErr = okUi and "-" or tostring(errUi)
