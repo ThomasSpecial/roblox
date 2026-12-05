@@ -30,7 +30,7 @@ local BannerUI = require(RS.Client.BannerUI)
 -- ------------------------------------------------------------------ settings
 local SF = ("AnimePixel/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, maxRolls = 0, keepGems = 0,
-	stopOn = {}, stopNew = false, freeDaily = true}
+	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -43,7 +43,7 @@ local function sv()
 end
 
 local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0, refund = 0, newCount = 0, free = 0,
-	byRarity = {}, notable = {}, err = "-"}
+	byRarity = {}, notable = {}, err = "-", wd = "-"}
 getgenv().__APLDBG = {e = e, st = st}
 
 -- ------------------------------------------------------------------ helpers
@@ -211,6 +211,37 @@ task.spawn(function()
 	end
 end)
 
+-- anti-AFK (Roblox kicks idle players after 20 min) + auto reconnect
+local VirtualUser = game:GetService("VirtualUser")
+local idleConn = plr.Idled:Connect(function()
+	if not alive() or not e.antiAfk then return end
+	pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end)
+	st.wd = "anti-AFK · " .. os.date("%H:%M:%S")
+end)
+local GuiService = game:GetService("GuiService")
+local TeleportService = game:GetService("TeleportService")
+local rejoining = false
+local errConn = GuiService.ErrorMessageChanged:Connect(function()
+	task.defer(function()
+		if rejoining or not e.reconnect or not alive() then return end
+		local ok, code = pcall(function() return GuiService:GetErrorCode().Value end)
+		if not ok or type(code) ~= "number" or code < 256 or code >= 512 or code == 273 or code == 274 then return end
+		rejoining = true
+		st.wd = ("หลุด (code %d) → เข้าเกมใหม่ · %s"):format(code, os.date("%H:%M:%S"))
+		task.wait(5)
+		for _ = 1, 20 do
+			if not e.reconnect or not alive() then break end
+			pcall(function() TeleportService:Teleport(game.PlaceId, plr) end)
+			task.wait(15)
+		end
+		rejoining = false
+	end)
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	for _, c in ipairs({idleConn, errConn}) do pcall(function() c:Disconnect() end) end
+end)
+
 -- ---------------------------------------------------------------------- UI
 local okL, Lib = pcall(function()
 	return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
@@ -304,6 +335,10 @@ end})
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "APLToggleUI")
+S:Header({Text = "กันหลุด"})
+S:Toggle({Name = "Anti-AFK (Roblox เตะคนยืนนิ่ง 20 นาที)", Default = e.antiAfk, Callback = function(v) e.antiAfk = v; sv() end}, "APLAntiAfk")
+S:Toggle({Name = "Auto Reconnect (หลุด / โดนเตะ → เข้าเกมใหม่เอง)", Default = e.reconnect, Callback = function(v) e.reconnect = v; sv() end}, "APLReconnect")
+local wdLbl = S:Label({Text = "-"})
 S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
 
 task.spawn(function()
@@ -326,6 +361,7 @@ task.spawn(function()
 			end
 			rarLbl:UpdateName((#parts > 0 and table.concat(parts, " · ") or "ยังไม่ได้สุ่ม") .. ("\nตัวใหม่ %d"):format(st.newCount))
 			noteLbl:UpdateName(#st.notable > 0 and table.concat(st.notable, "\n") or "-")
+			wdLbl:UpdateName("ล่าสุด: " .. st.wd)
 		end)
 		task.wait(0.5)
 	end
