@@ -387,7 +387,8 @@ local function applyDupesOnce()
 			st.dupeApplied += 1
 			bossLog(st.dupeLog, ("%s → +%s"):format(dupeName(key, d), tostring(res.stars)))
 			st.dupeStatus = "ใส่ตัวซ้ำแล้ว"
-			task.wait(0.3)
+			pcall(UI.RefreshDetail)   -- the open fighter page redraws (APPLY count / grade badge), like the real button
+			task.wait(0.1)
 		else
 			dupeBlocked[key] = os.clock() + 600
 			st.dupeStatus = ("%s ใส่ไม่ได้: %s"):format(dupeName(key, d), tostring(ok and type(res) == "table" and res.msg or res))
