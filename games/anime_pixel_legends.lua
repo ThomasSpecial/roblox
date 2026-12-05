@@ -70,7 +70,7 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
-	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true}
+	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -231,10 +231,17 @@ task.spawn(function()
 				local d = D()
 				local cost, cur = costNow(d)
 				local have = tonumber(d[cur]) or 0
-				if cur == "gems" and have - cost < e.keepGems then
-					return stop(("เพชรเหลือ %s (กันไว้ %s, ครั้งละ %s)"):format(short(have), short(e.keepGems), short(cost)))
+				local need = cost + (cur == "gems" and e.keepGems or 0)
+				if have < need then
+					local why = cur == "gems" and e.keepGems > 0
+						and ("เพชรเหลือ %s (กันไว้ %s, ครั้งละ %s)"):format(short(have), short(e.keepGems), short(cost))
+						or ("%s ไม่พอ (%s / %s)"):format(cur == "paidGems" and "Paid Gems" or "เพชร", short(have), short(cost))
+					if not e.waitGems then return stop(why) end
+					-- stay on: wait for gems to come back (waves, quests, bosses) and carry on by itself
+					st.status = ("รอเพชร · %s · ขาดอีก %s"):format(why, short(need - have))
+					task.wait(3)
+					return
 				end
-				if have < cost then return stop(("%s ไม่พอ (%s / %s)"):format(cur == "paidGems" and "Paid Gems" or "เพชร", short(have), short(cost))) end
 				local count = pullCount(e.size)
 				local banner = e.banner ~= "standard" and e.banner or nil
 				local paid = e.size == "paid" or nil
@@ -244,6 +251,12 @@ task.spawn(function()
 				local res, msg = invoke(count, banner, paid, tierId)
 				if not res then
 					if msg:lower():find("too fast", 1, true) then task.wait(0.05) return end
+					if e.waitGems and (msg:lower():find("enough", 1, true) or msg:lower():find("gem", 1, true)) then
+						st.err = msg
+						st.status = "รอเพชร · เกมตอบ: " .. msg
+						task.wait(3)
+						return
+					end
 					st.err = msg
 					return stop("เกมตอบ: " .. msg)
 				end
@@ -783,6 +796,7 @@ presetDropdown("5. กันเพชรไว้อย่างน้อย", {
 		return v >= 1e6 and (tostring(v / 1e6) .. "M เพชร") or (tostring(v / 1e3) .. "K เพชร")
 	end,
 	e.keepGems, "APLKeep", function(n) e.keepGems = n end)
+L:Toggle({Name = "เพชรไม่พอ → รอเพชรแล้วสุ่มต่อเอง (ไม่ปิด)", Default = e.waitGems, Callback = function(v) e.waitGems = v; sv() end}, "APLWaitGems")
 
 L:Header({Text = "หยุดเองเมื่อ"})
 local rDef = {}
