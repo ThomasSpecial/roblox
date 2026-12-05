@@ -1,4 +1,4 @@
--- [UPD3] Anime Pixel Legends (placeId 127888232241302) -- Auto Summon + Auto Claim. Auto Summon: pick the banner, the luck tier, x1/x10/x50 and
+-- [UPD3] Anime Pixel Legends (placeId 127888232241302) -- Auto Summon + Auto Claim + Secret/World Boss. Auto Summon: pick the banner, the luck tier, x1/x10/x50 and
 -- how many times, with stop rules (rarity hit, new fighter, gems floor). MacLib window, RightShift toggles it,
 -- settings persist (AnimePixel/state_<userId>.json).
 --
@@ -21,11 +21,24 @@
 --   Net.Func("Claim"):InvokeServer("group")               Defs.Group joined, not data.groupGift (paid gems)
 --   Net.Func("Guild"):InvokeServer("openbag") / Net.Func("WorldBoss"):InvokeServer("openbag")
 --                                                         Pets.Eggs(data, "lootbag" / "wbbag") > 0 (tradeable -> opt-in)
+--
+-- Bosses:
+--   Secret boss: the server offers one mid-wave (SecretUI.OnEvent {op="offer", rec, wave|story, timeout}); FIGHT =
+--     Net.Func("Secret"):InvokeServer("fight"), the wave is put on hold. rec is always your power x1.05 ("hard at any
+--     level"); losing sends you to the lobby back at wave 1 (best wave kept) or out of the story stage.
+--   World boss (Shared.WorldBoss): up for Stay=3600 s every Every=21600 s; WorldBoss.Up(Tavern.Now()).
+--     Net.Func("WorldBoss"):InvokeServer("view") -> {up, dead, mine, top, nextIn}; ("fight") -> {ok} joins the fight.
+--   Battle state arrives on Net.Event("Battle") ("state", {wave, raid|dg|story|rush|erush|gboss|arena|duel|secret...}).
 
 getgenv().__APL = (getgenv().__APL or 0) + 1
 local G = getgenv().__APL
 pcall(function() if getgenv().__APLW then getgenv().__APLW:Unload() end end)
 local function alive() return getgenv().__APL == G end
+
+-- Under Real, a thread that calls into the game's own module functions (Net.Event, Defs.*, UI.Data ...) loses the
+-- capabilities it needs to touch our GUI / connect protected signals ("cannot access 'Instance' (lacking capability
+-- Plugin)") -- that's what broke MacLib Input/Slider and the window. setthreadidentity(8) restores them.
+local function restoreCaps() pcall(function() if setthreadidentity then setthreadidentity(8) end end) end
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -38,13 +51,17 @@ local UI = require(RS:WaitForChild("Client"):WaitForChild("UI"))
 local BannerUI = require(RS.Client.BannerUI)
 local Meta = require(RS.Shared.Meta)
 local Pets = require(RS.Shared.Pets)
+local WorldBoss = require(RS.Shared.WorldBoss)
+local Tavern = require(RS.Shared.Tavern)
+local SecretUI = require(RS.Client.SecretUI)
 
 -- ------------------------------------------------------------------ settings
 local SF = ("AnimePixel/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, maxRolls = 0, keepGems = 0,
 	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
-	openGuildBag = false, openWbBag = false}
+	openGuildBag = false, openWbBag = false,
+	secret = true, secretStory = true, worldBoss = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -58,7 +75,8 @@ end
 
 local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0, refund = 0, newCount = 0, free = 0,
 	byRarity = {}, notable = {}, err = "-", wd = "-",
-	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0}
+	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0,
+	sbStatus = "-", sbFights = 0, sbWins = 0, sbLoses = 0, sbLog = {}, wbStatus = "-", wbFights = 0, mode = "-"}
 getgenv().__APLDBG = {e = e, st = st}
 
 -- ------------------------------------------------------------------ helpers
@@ -135,7 +153,7 @@ local function stop(why)
 	e.on = false
 	st.status = "หยุด: " .. why
 	sv()
-	if stopUI then pcall(function() stopUI:UpdateState(false) end) end
+	if stopUI then restoreCaps(); pcall(function() stopUI:UpdateState(false) end) end
 end
 
 local function record(results, paidWith)
@@ -330,17 +348,144 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ bosses
+local SPECIAL_MODES = {"raid", "dg", "story", "rush", "erush", "gboss", "arena", "duel", "secret"}
+local lastState, lastStateAt = nil, 0
+local function modeOf(stt)
+	if type(stt) ~= "table" then return "?" end
+	for _, k in ipairs(SPECIAL_MODES) do if stt[k] then return k end end
+	return "wave"
+end
+local function bossLog(list, line)
+	table.insert(list, 1, os.date("%H:%M ") .. line)
+	while #list > 6 do table.remove(list) end
+end
+
+local lastOffer = 0
+local function onSecretOffer(offer)
+	if not e.secret or not alive() or type(offer) ~= "table" or offer.op ~= "offer" then return end
+	if os.clock() - lastOffer < 5 then return end
+	lastOffer = os.clock()
+	if offer.story and not e.secretStory then
+		st.sbStatus = "บอสลับมาตอนอยู่ใน Story → ข้าม (ตั้งไว้ไม่ตีใน Story)"
+		return
+	end
+	task.delay(1.2, function()   -- let the game draw the offer first, like a player reading it
+		if not e.secret or not alive() then return end
+		local ok, res = pcall(function() return Net.Func("Secret"):InvokeServer("fight") end)
+		if ok and type(res) == "table" and res.ok then
+			st.sbFights += 1
+			st.sbStatus = ("กำลังตีบอสลับ (แนะนำ %s)"):format(short(offer.rec))
+			pcall(function() UI.CloseAll() end)
+		else
+			st.sbStatus = "กดตีบอสลับไม่ผ่าน: " .. tostring(ok and type(res) == "table" and res.msg or res)
+		end
+	end)
+end
+
+local function onSecretEnd(r)
+	if type(r) ~= "table" then return end
+	if r.win then
+		st.sbWins += 1
+		bossLog(st.sbLog, ("ชนะบอสลับ +%s เพชร%s"):format(short(r.gems), r.item and " + ได้สมบัติ!" or ""))
+	else
+		st.sbLoses += 1
+		bossLog(st.sbLog, "แพ้บอสลับ → กลับ Wave " .. tostring(r.restart or "?"))
+	end
+	st.sbStatus = r.win and "ชนะล่าสุด" or "แพ้ล่าสุด"
+end
+
+-- wrap the game's own secret-boss handlers (they're looked up on the module table at call time). The untouched
+-- originals are parked on the module table itself, which outlives our getgenv across re-injects and reloads, so a
+-- reload never wraps a wrapper; on unload we put the originals back only if our wrapper is still the one installed.
+if SecretUI.__aplOrigOnEvent == nil then SecretUI.__aplOrigOnEvent = SecretUI.OnEvent end
+if SecretUI.__aplOrigOnEnd == nil then SecretUI.__aplOrigOnEnd = SecretUI.OnEnd end
+local origOnEvent, origOnEnd = SecretUI.__aplOrigOnEvent, SecretUI.__aplOrigOnEnd
+local function wrapOnEvent(a1, ...)
+	local r = table.pack(origOnEvent(a1, ...))
+	if alive() then task.spawn(onSecretOffer, a1) end
+	return table.unpack(r, 1, r.n)
+end
+local function wrapOnEnd(a1, ...)
+	local r = table.pack(origOnEnd(a1, ...))
+	if alive() then pcall(onSecretEnd, a1) end
+	return table.unpack(r, 1, r.n)
+end
+SecretUI.OnEvent, SecretUI.OnEnd = wrapOnEvent, wrapOnEnd
+
+local battleConn
+pcall(function() battleConn = Net.Event("Battle").OnClientEvent:Connect(function(kind, data)
+	if kind == "state" and type(data) == "table" then
+		lastState, lastStateAt = data, os.clock()
+		st.mode = modeOf(data)
+	end
+end) end)
+
+local wbBusyUntil, wbFightAt = 0, 0
+local function worldBossTick()
+	local now_ = Tavern.Now()
+	if not WorldBoss.Up(now_) then
+		local n = WorldBoss.NextIn(now_)
+		st.wbStatus = ("ยังไม่เกิด · มาอีก %d:%02d:%02d"):format(n // 3600, n % 3600 // 60, n % 60)
+		return
+	end
+	if os.clock() < wbBusyUntil then return end
+	local mode = st.mode
+	if mode ~= "wave" and mode ~= "-" then
+		st.wbStatus = "บอสโลกเกิดอยู่ · รอคุณออกจาก " .. mode .. " ก่อน"
+		return
+	end
+	if os.clock() - wbFightAt < 20 then return end
+	local ok, view = pcall(function() return Net.Func("WorldBoss"):InvokeServer("view") end)
+	if not ok or type(view) ~= "table" or not view.ok then st.wbStatus = "ดูบอสโลกไม่ได้"; wbBusyUntil = os.clock() + 30; return end
+	if view.dead then st.wbStatus = "บอสโลกตายแล้ว · รอรอบหน้า"; wbBusyUntil = os.clock() + 60; return end
+	if not view.up then st.wbStatus = "บอสโลกไม่อยู่"; wbBusyUntil = os.clock() + 60; return end
+	local ok2, res = pcall(function() return Net.Func("WorldBoss"):InvokeServer("fight") end)
+	if ok2 and type(res) == "table" and res.ok then
+		st.wbFights += 1
+		wbFightAt = os.clock()
+		wbBusyUntil = os.clock() + 25   -- give the fight time to start and the state to change
+		st.wbStatus = ("กำลังตีบอสโลก (ครั้งที่ %d · ดาเมจรวม %s)"):format(st.wbFights, short(view.mine))
+		pcall(function() UI.CloseAll() end)
+	else
+		st.wbStatus = "เข้าตีบอสโลกไม่ได้: " .. tostring(ok2 and type(res) == "table" and res.msg or res)
+		wbBusyUntil = os.clock() + 60
+	end
+end
+
+task.spawn(function()
+	task.wait(4)
+	while alive() do
+		if e.worldBoss then
+			local ok, err = pcall(worldBossTick)
+			if not ok then st.wbStatus = "Error: " .. tostring(err) end
+		end
+		task.wait(5)
+	end
+end)
+
+task.spawn(function()
+	while alive() do task.wait(1) end
+	if battleConn then pcall(function() battleConn:Disconnect() end) end
+	if SecretUI.OnEvent == wrapOnEvent then SecretUI.OnEvent = origOnEvent end
+	if SecretUI.OnEnd == wrapOnEnd then SecretUI.OnEnd = origOnEnd end
+end)
+
 -- anti-AFK (Roblox kicks idle players after 20 min) + auto reconnect
+restoreCaps()
 local VirtualUser = game:GetService("VirtualUser")
-local idleConn = plr.Idled:Connect(function()
+-- connections wrapped in pcall: some executor threads lack the capability to connect these signals, and an error
+-- here used to abort the whole script before the window was built
+local idleConn, errConn
+pcall(function() idleConn = plr.Idled:Connect(function()
 	if not alive() or not e.antiAfk then return end
 	pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end)
 	st.wd = "anti-AFK · " .. os.date("%H:%M:%S")
-end)
+end) end)
 local GuiService = game:GetService("GuiService")
 local TeleportService = game:GetService("TeleportService")
 local rejoining = false
-local errConn = GuiService.ErrorMessageChanged:Connect(function()
+pcall(function() errConn = GuiService.ErrorMessageChanged:Connect(function()
 	task.defer(function()
 		if rejoining or not e.reconnect or not alive() then return end
 		local ok, code = pcall(function() return GuiService:GetErrorCode().Value end)
@@ -355,13 +500,16 @@ local errConn = GuiService.ErrorMessageChanged:Connect(function()
 		end
 		rejoining = false
 	end)
-end)
+end) end)
+if not idleConn then st.wd = "Anti-AFK ใช้ไม่ได้ใน executor นี้" end
+if not errConn then st.wd = st.wd .. " · Auto Reconnect ใช้ไม่ได้ใน executor นี้" end
 task.spawn(function()
 	while alive() do task.wait(1) end
-	for _, c in ipairs({idleConn, errConn}) do pcall(function() c:Disconnect() end) end
+	for _, c in ipairs({idleConn, errConn}) do if c then pcall(function() c:Disconnect() end) end end
 end)
 
 -- ---------------------------------------------------------------------- UI
+restoreCaps()
 local okL, Lib = pcall(function()
 	return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
 end)
@@ -373,9 +521,11 @@ local TG = Win:TabGroup()
 local Tabs = {
 	Summon = TG:Tab({Name = "Summon", Image = "rbxassetid://10723346959"}),
 	Claim = TG:Tab({Name = "Auto Claim", Image = "rbxassetid://10709769841"}),
+	Boss = TG:Tab({Name = "Boss", Image = "rbxassetid://10723346959"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 -- MacLib: a single-select Default is the option's INDEX (it compares Default == i), a multi-select Default is a list of labels
+local function setText(lbl, txt) restoreCaps(); lbl:UpdateName(txt) end
 local function firstPick(v)
 	if type(v) == "string" then return v end
 	for k, on in pairs(type(v) == "table" and v or {}) do
@@ -407,6 +557,7 @@ end}, "APLOn")
 getgenv().__APLDBG.onToggle = stopUI
 
 local bOpts, bByLabel, bLabelOf = bannerOptions()
+restoreCaps()
 if not bLabelOf[e.banner] then e.banner = "standard"; sv() end   -- the saved banner has ended since
 L:Dropdown({Name = "1. ตู้ที่จะสุ่ม", Multi = false, Required = true, Options = bOpts,
 	Default = table.find(bOpts, bLabelOf[e.banner]) or 1,
@@ -419,6 +570,7 @@ for _, t in ipairs(Defs.SummonTiers) do
 	tByLabel[label] = t.id
 	if t.id == e.tier then tDef = label end
 end
+restoreCaps()
 L:Dropdown({Name = "2. Luck (ระดับตู้)", Multi = false, Required = true, Options = tOpts, Default = table.find(tOpts, tDef) or 1,
 	Callback = function(v) local id = tByLabel[firstPick(v)]; if id then e.tier = id; sv() end end}, "APLTier")
 
@@ -495,6 +647,21 @@ local claimLbl = CR:Label({Text = "-"})
 CR:Header({Text = "เคลมล่าสุด"})
 local claimLogLbl = CR:Label({Text = "-"})
 
+local BL = Tabs.Boss:Section({Side = "Left"})
+BL:Header({Text = "Secret Boss"})
+BL:Toggle({Name = "Auto Fight Secret Boss (โผล่มา → กด FIGHT ให้เอง)", Default = e.secret, Callback = function(v) e.secret = v; sv() end}, "APLSecret")
+BL:Toggle({Name = "└ ตีด้วยตอนอยู่ในด่าน Story", Default = e.secretStory, Callback = function(v) e.secretStory = v; sv() end}, "APLSecretStory")
+BL:Label({Text = "บอสลับปรับพลังตามทีมเรา (แนะนำ = พลังเรา x1.05) ตีหนักทุกเลเวล\nแพ้ = กลับล็อบบี้เริ่ม Wave 1 ใหม่ (Best Wave ไม่หาย) · ใน Story แพ้ = หลุดออกจากด่าน\nชนะ = 500 เพชร + มีลุ้นของ Secret"})
+BL:Header({Text = "World Boss"})
+BL:Toggle({Name = "Auto World Boss (เกิด → เข้าไปตีเอง ตีซ้ำจนบอสตาย/หนี)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "APLWorldBoss")
+BL:Label({Text = "บอสโลกเกิดทุก 6 ชม. อยู่ 1 ชม. · ดาเมจรวมยิ่งเยอะยิ่งได้ถุงเยอะ\nถ้าคุณอยู่ใน Raid / Dungeon / Story / Rush อยู่ จะรอให้ออกก่อน ไม่ดึงออกกลางทาง"})
+
+local BR = Tabs.Boss:Section({Side = "Right"})
+BR:Header({Text = "สถานะ"})
+local bossLbl = BR:Label({Text = "-"})
+BR:Header({Text = "บอสลับล่าสุด"})
+local sbLogLbl = BR:Label({Text = "-"})
+
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "APLToggleUI")
@@ -506,11 +673,11 @@ S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
 
 task.spawn(function()
 	while alive() do
-		pcall(function()
+		local okUi, errUi = pcall(function()
 			local d = D()
 			local cost, cur = costNow(d)
 			local freeLeft = Defs.FreeLeft(d, now())
-			stLbl:UpdateName(table.concat({
+			setText(stLbl, table.concat({
 				st.status,
 				("เพชร %s · Paid Gems %s · ครั้งละ %s %s"):format(short(d.gems), short(d.paidGems), short(cost), cur == "paidGems" and "Paid Gems" or "เพชร"),
 				("กดไป %d ครั้ง · สุ่มได้ %d ตัว · ใช้เพชร %s (ได้คืน %s)"):format(st.presses, st.pulls, short(st.spent), short(st.refund)),
@@ -522,16 +689,16 @@ task.spawn(function()
 			for _, rn in ipairs(RARITY_ORDER) do
 				if (st.byRarity[rn] or 0) > 0 then parts[#parts + 1] = ("%s %d"):format(rn, st.byRarity[rn]) end
 			end
-			rarLbl:UpdateName((#parts > 0 and table.concat(parts, " · ") or "ยังไม่ได้สุ่ม") .. ("\nตัวใหม่ %d"):format(st.newCount))
-			noteLbl:UpdateName(#st.notable > 0 and table.concat(st.notable, "\n") or "-")
-			wdLbl:UpdateName("ล่าสุด: " .. st.wd)
+			setText(rarLbl, (#parts > 0 and table.concat(parts, " · ") or "ยังไม่ได้สุ่ม") .. ("\nตัวใหม่ %d"):format(st.newCount))
+			setText(noteLbl, #st.notable > 0 and table.concat(st.notable, "\n") or "-")
+			setText(wdLbl, "ล่าสุด: " .. st.wd)
 			pcall(function()
 				local c = Meta.Claimable(d)
 				local q = d.quest or {}
 				local doneN = 0
 				for _, m in ipairs(Meta.Missions) do if q.done and q.done[m.id] then doneN += 1 end end
 				local left = 86400 - math.floor(Defs.ServerNow()) % 86400
-				claimLbl:UpdateName(table.concat({
+				setText(claimLbl, table.concat({
 					("Daily: %s · ภารกิจ %d/%d%s · มีให้เคลม: %s"):format((d.daily or {}).claimed and "เคลมแล้ว" or (c.daily and "พร้อม" or "-"),
 						doneN, #Meta.Missions, q.bonus and " (โบนัสแล้ว)" or "",
 						(c.daily or c.missions or c.milestones or c.index) and "มี" or "ไม่มี"),
@@ -540,9 +707,21 @@ task.spawn(function()
 					("กลุ่ม: %s"):format(d.groupGift and "เคลมแล้ว" or "ยังไม่ได้เคลม (ต้องเข้ากลุ่มเกมก่อน)"),
 					("เคลมไปแล้ว %d ครั้ง · Error: %s"):format(st.claims, st.claimErr),
 				}, "\n"))
-				claimLogLbl:UpdateName(#st.claimLog > 0 and table.concat(st.claimLog, "\n") or "-")
+				setText(claimLogLbl, #st.claimLog > 0 and table.concat(st.claimLog, "\n") or "-")
+			end)
+			pcall(function()
+				local wb = d.wb or {}
+				setText(bossLbl, table.concat({
+					"โหมดตอนนี้: " .. tostring(st.mode),
+					("บอสลับ: %s"):format(st.sbStatus),
+					("ตีไป %d · ชนะ %d · แพ้ %d (รวมทั้งบัญชีชนะ %s)"):format(st.sbFights, st.sbWins, st.sbLoses, tostring(d.secretWins or 0)),
+					("บอสโลก: %s"):format(st.wbStatus),
+					("เข้าตีไป %d ครั้ง · ดาเมจรอบนี้ %s · ถุงบอสโลก %d"):format(st.wbFights, short(wb.dmg), Pets.Eggs(d, "wbbag")),
+				}, "\n"))
+				setText(sbLogLbl, #st.sbLog > 0 and table.concat(st.sbLog, "\n") or "-")
 			end)
 		end)
+		st.uiErr = okUi and "-" or tostring(errUi)
 		task.wait(0.5)
 	end
 end)
