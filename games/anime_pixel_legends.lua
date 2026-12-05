@@ -1,0 +1,336 @@
+-- [UPD3] Anime Pixel Legends (placeId 127888232241302) -- Auto Summon: pick the banner, the luck tier, x1/x10/x50 and
+-- how many times, with stop rules (rarity hit, new fighter, gems floor). MacLib window, RightShift toggles it,
+-- settings persist (AnimePixel/state_<userId>.json).
+--
+-- How the game summons (verified 2026-12-06):
+--   Net.Func("Roll"):InvokeServer(count, bannerId, paid, featured, tierId)
+--     count    1 / 10 / 50 (Defs.BigPulls)          bannerId  nil = standard, else Defs.BannerById key (limited)
+--     paid     nil = gems, true = PAID x10 (paidGems, Defs.PaidCost), "free" = daily free x10 (Defs.FreeLeft)
+--     featured BannerUI.FeaturedNow() on standard (the Mythic of the hour), nil on a limited banner
+--     tierId   Defs.SummonTiers id: "normal" (send nil) / "gold" / "diamond" -- the luck tier; paid/free send nil
+--   -> {ok=true, results={{key, stars, refund, new, evo}, ...}} or {ok=false, msg=...}; "too fast" = wait the gap.
+--   Cost = Defs.SummonCost(data, count, paid, Defs.Tier(tierId)); gap between rolls = Defs.SummonWait(count).
+--   Calling the remote directly skips the reveal animation, the result still lands in the account.
+
+getgenv().__APL = (getgenv().__APL or 0) + 1
+local G = getgenv().__APL
+pcall(function() if getgenv().__APLW then getgenv().__APLW:Unload() end end)
+local function alive() return getgenv().__APL == G end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HS = game:GetService("HttpService")
+local plr = Players.LocalPlayer
+
+local Net = require(RS:WaitForChild("Shared"):WaitForChild("Net"))
+local Defs = require(RS.Shared.Defs)
+local UI = require(RS:WaitForChild("Client"):WaitForChild("UI"))
+local BannerUI = require(RS.Client.BannerUI)
+
+-- ------------------------------------------------------------------ settings
+local SF = ("AnimePixel/state_%d.json"):format(plr.UserId)
+local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, maxRolls = 0, keepGems = 0,
+	stopOn = {}, stopNew = false, freeDaily = true}
+local e = {}
+pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
+for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
+e.on = false   -- never resume spending gems on load; the user turns it on
+local function sv()
+	pcall(function()
+		if makefolder and not isfolder("AnimePixel") then makefolder("AnimePixel") end
+		writefile(SF, HS:JSONEncode(e))
+	end)
+end
+
+local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0, refund = 0, newCount = 0, free = 0,
+	byRarity = {}, notable = {}, err = "-"}
+getgenv().__APLDBG = {e = e, st = st}
+
+-- ------------------------------------------------------------------ helpers
+local function D() local ok, d = pcall(UI.Data); return ok and type(d) == "table" and d or {} end
+local function short(n)
+	n = tonumber(n) or 0
+	local a = math.abs(n)
+	if a >= 1e9 then return ("%.2fB"):format(n / 1e9) end
+	if a >= 1e6 then return ("%.2fM"):format(n / 1e6) end
+	if a >= 1e4 then return ("%.1fK"):format(n / 1e3) end
+	return tostring(math.floor(n))
+end
+local function now() local ok, t = pcall(BannerUI.Now); return ok and t or Defs.ServerNow() end
+
+local RARITY_ORDER = {"Rare", "Epic", "Legendary", "Mythic", "Secret", "Divine"}
+local function rarityName(key)
+	local ok, r = pcall(Defs.RarityOf, key)
+	return ok and r and tostring(r.name) or "?"
+end
+local function fighterName(key)
+	local ok, f = pcall(Defs.Form, key, false)
+	return ok and f and f.name or tostring(key)
+end
+
+local SIZES = {
+	{id = 1, label = "x1"},
+	{id = 10, label = "x10"},
+	{id = 50, label = "x50"},
+	{id = "paid", label = "PAID x10 (ใช้ Paid Gems)"},
+}
+local function sizeOf(id) for _, s in ipairs(SIZES) do if s.id == id then return s end end return SIZES[2] end
+local function pullCount(size) return size == "paid" and 10 or size end
+
+local function tierCfg(id) return Defs.TierById[id] end
+local function tierLabel(t)
+	if not t.cost then
+		local ok, c = pcall(Defs.SummonCost, {}, 1)
+		return ("%s (ราคาปกติ %s/ครั้ง)"):format(t.name, ok and short(c) or "100")
+	end
+	return ("%s (%s/ครั้ง · pity %s)"):format(t.name, short(t.cost), tostring(t.pity or "-"))
+end
+
+local function bannerLive(id)
+	if id == "standard" then return true end
+	local b = Defs.BannerById[id]
+	return b ~= nil and Defs.BannerLive(b, now())
+end
+local function bannerOptions()
+	local opts, byLabel, labelOf = {"Standard (ตู้ปกติ)"}, {["Standard (ตู้ปกติ)"] = "standard"}, {standard = "Standard (ตู้ปกติ)"}
+	local ids = {}
+	for id in pairs(Defs.BannerById) do ids[#ids + 1] = id end
+	table.sort(ids)
+	for _, id in ipairs(ids) do
+		local b = Defs.BannerById[id]
+		local label = ("%s%s"):format(tostring(b.name or id), Defs.BannerLive(b, now()) and " (Limited)" or " (หมดเวลา)")
+		opts[#opts + 1] = label
+		byLabel[label] = id
+		labelOf[id] = label
+	end
+	return opts, byLabel, labelOf
+end
+
+local function costNow(d)
+	local size = e.size
+	if size == "paid" then return Defs.SummonCost(d, 10, true), "paidGems" end
+	return Defs.SummonCost(d, size, nil, Defs.Tier(e.tier)), "gems"
+end
+
+-- ------------------------------------------------------------------ roll
+local stopUI   -- set once the toggle exists
+local function stop(why)
+	e.on = false
+	st.status = "หยุด: " .. why
+	sv()
+	if stopUI then pcall(function() stopUI:UpdateState(false) end) end
+end
+
+local function record(results, paidWith)
+	local hit
+	for _, r in ipairs(type(results) == "table" and results or {}) do
+		st.pulls += 1
+		local rn = rarityName(r.key)
+		st.byRarity[rn] = (st.byRarity[rn] or 0) + 1
+		st.refund += tonumber(r.refund) or 0
+		if r.new then st.newCount += 1 end
+		local rank = table.find(RARITY_ORDER, rn) or 0
+		if rank >= 3 or r.new then
+			table.insert(st.notable, 1, ("%s %s [%s]%s"):format(os.date("%H:%M:%S"), fighterName(r.key), rn, r.new and " ใหม่!" or ""))
+			while #st.notable > 10 do table.remove(st.notable) end
+		end
+		if table.find(e.stopOn, rn) then hit = hit or ("ได้ " .. rn .. ": " .. fighterName(r.key)) end
+		if e.stopNew and r.new then hit = hit or ("ได้ตัวใหม่: " .. fighterName(r.key)) end
+	end
+	return hit
+end
+
+local lastSent = 0
+local function invoke(count, banner, paid, tierId)
+	local featured
+	if banner == nil then local ok, f = pcall(BannerUI.FeaturedNow); featured = ok and f or nil end
+	local wait = Defs.SummonWait(count) + 0.15 - (os.clock() - lastSent)
+	if wait > 0 then task.wait(wait) end
+	lastSent = os.clock()
+	local ok, res = pcall(function()
+		return Net.Func("Roll"):InvokeServer(count, banner, paid, featured, tierId)
+	end)
+	if not ok then return nil, tostring(res) end
+	if type(res) ~= "table" then return nil, "ไม่มีคำตอบจากเซิร์ฟเวอร์" end
+	if not res.ok then return nil, tostring(res.msg or "summon ไม่ผ่าน") end
+	return res
+end
+
+local function tryFree()
+	if not e.freeDaily then return end
+	local d = D()
+	if Defs.FreeLeft(d, now()) > 0 then return end
+	local banner = e.banner ~= "standard" and bannerLive(e.banner) and e.banner or nil
+	local res, err = invoke(10, banner, "free", nil)
+	if res then
+		st.free += 1
+		local hit = record(res.results)
+		st.status = "เคลม Free x10 แล้ว"
+		if hit and e.on then stop(hit) end
+	else
+		st.err = "Free x10: " .. err
+	end
+end
+
+task.spawn(function()
+	while alive() do
+		pcall(tryFree)
+		if e.on then
+			local ok, err = pcall(function()
+				if e.maxRolls > 0 and st.presses >= e.maxRolls then return stop(("ครบ %d ครั้งแล้ว"):format(e.maxRolls)) end
+				if not bannerLive(e.banner) then return stop("ตู้ที่เลือกหมดเวลาแล้ว") end
+				local d = D()
+				local cost, cur = costNow(d)
+				local have = tonumber(d[cur]) or 0
+				if cur == "gems" and have - cost < e.keepGems then
+					return stop(("เพชรเหลือ %s (กันไว้ %s, ครั้งละ %s)"):format(short(have), short(e.keepGems), short(cost)))
+				end
+				if have < cost then return stop(("%s ไม่พอ (%s / %s)"):format(cur == "paidGems" and "Paid Gems" or "เพชร", short(have), short(cost))) end
+				local count = pullCount(e.size)
+				local banner = e.banner ~= "standard" and e.banner or nil
+				local paid = e.size == "paid" or nil
+				local tierId = (not paid and tierCfg(e.tier) and tierCfg(e.tier).cost) and e.tier or nil
+				st.status = ("กำลังสุ่ม %s · %s · ครั้งที่ %d%s"):format(sizeOf(e.size).label, tierCfg(e.tier) and tierCfg(e.tier).name or "NORMAL",
+					st.presses + 1, e.maxRolls > 0 and ("/" .. e.maxRolls) or "")
+				local res, msg = invoke(count, banner, paid, tierId)
+				if not res then
+					if msg:lower():find("too fast", 1, true) then task.wait(0.5) return end
+					st.err = msg
+					return stop("เกมตอบ: " .. msg)
+				end
+				st.presses += 1
+				st.spent += cost
+				local hit = record(res.results)
+				if hit then stop(hit) end
+			end)
+			if not ok then st.err = tostring(err); task.wait(2) end
+			task.wait()
+		else
+			task.wait(1)
+		end
+	end
+end)
+
+-- ---------------------------------------------------------------------- UI
+local okL, Lib = pcall(function()
+	return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+end)
+if not okL or not Lib then warn("[APL] MacLib failed: " .. tostring(Lib)) return end
+if not alive() then return end
+local Win = Lib:Window({Title = "Anime Pixel Legends", Subtitle = "Auto Summon", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
+getgenv().__APLW = Win
+local TG = Win:TabGroup()
+local Tabs = {
+	Summon = TG:Tab({Name = "Summon", Image = "rbxassetid://10723346959"}),
+	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
+}
+local function firstPick(v)
+	if type(v) == "string" then return v end
+	for k, on in pairs(type(v) == "table" and v or {}) do
+		if type(k) == "number" and type(on) == "string" then return on end
+		if on == true then return k end
+	end
+end
+local function picked(v)
+	local out = {}
+	for k, on in pairs(type(v) == "table" and v or {}) do
+		local label = type(k) == "number" and on or (on and k)
+		if type(label) == "string" then out[#out + 1] = label end
+	end
+	return out
+end
+
+local L = Tabs.Summon:Section({Side = "Left"})
+L:Header({Text = "Auto Summon"})
+stopUI = L:Toggle({Name = "Auto Summon (เปิด = เริ่มสุ่มตามที่ตั้งไว้)", Default = false, Callback = function(v)
+	if v and not e.on then
+		st.presses = 0
+		st.status = "เริ่มสุ่ม"
+	elseif not v and e.on then
+		st.status = "ปิดเอง"
+	end
+	e.on = v
+	sv()
+end}, "APLOn")
+
+local bOpts, bByLabel, bLabelOf = bannerOptions()
+L:Dropdown({Name = "1. ตู้ที่จะสุ่ม", Multi = false, Required = true, Options = bOpts,
+	Default = bLabelOf[e.banner] or bOpts[1],
+	Callback = function(v) local id = bByLabel[firstPick(v)]; if id then e.banner = id; sv() end end}, "APLBanner")
+
+local tOpts, tByLabel, tDef = {}, {}, nil
+for _, t in ipairs(Defs.SummonTiers) do
+	local label = tierLabel(t)
+	tOpts[#tOpts + 1] = label
+	tByLabel[label] = t.id
+	if t.id == e.tier then tDef = label end
+end
+L:Dropdown({Name = "2. Luck (ระดับตู้)", Multi = false, Required = true, Options = tOpts, Default = tDef or tOpts[1],
+	Callback = function(v) local id = tByLabel[firstPick(v)]; if id then e.tier = id; sv() end end}, "APLTier")
+
+local sOpts, sByLabel = {}, {}
+for _, s in ipairs(SIZES) do sOpts[#sOpts + 1] = s.label; sByLabel[s.label] = s.id end
+L:Dropdown({Name = "3. สุ่มครั้งละ", Multi = false, Required = true, Options = sOpts, Default = sizeOf(e.size).label,
+	Callback = function(v) local id = sByLabel[firstPick(v)]; if id then e.size = id; sv() end end}, "APLSize")
+
+L:Input({Name = "4. จำนวนครั้งที่กด (0 = ไม่จำกัด)", Placeholder = "0", AcceptedCharacters = "Numeric", Default = tostring(e.maxRolls),
+	Callback = function(t) e.maxRolls = math.max(0, math.floor(tonumber(t) or 0)); sv() end}, "APLMax")
+L:Input({Name = "5. กันเพชรไว้อย่างน้อย (0 = ใช้หมด)", Placeholder = "0", AcceptedCharacters = "Numeric", Default = tostring(e.keepGems),
+	Callback = function(t) e.keepGems = math.max(0, math.floor(tonumber(t) or 0)); sv() end}, "APLKeep")
+
+L:Header({Text = "หยุดเองเมื่อ"})
+local rDef = {}
+for _, r in ipairs(e.stopOn) do rDef[#rDef + 1] = r end
+L:Dropdown({Name = "ได้ระดับนี้ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = {"Legendary", "Mythic", "Secret", "Divine"}, Default = rDef,
+	Callback = function(v) e.stopOn = picked(v); sv() end}, "APLStopOn")
+L:Toggle({Name = "ได้ตัวละครใหม่ที่ยังไม่มี", Default = e.stopNew, Callback = function(v) e.stopNew = v; sv() end}, "APLStopNew")
+
+L:Header({Text = "ฟรี"})
+L:Toggle({Name = "Auto Free x10 (เคลมสุ่มฟรีรายวันเอง)", Default = e.freeDaily, Callback = function(v) e.freeDaily = v; sv() end}, "APLFree")
+L:Label({Text = "สุ่มตรงกับเซิร์ฟเวอร์ ไม่เล่นแอนิเมชัน · ตัวละครเข้าบัญชีทันที\nตัวซ้ำเกินเกรดสูงสุด เกมขายคืนเป็นเพชรเอง (เหมือนกดเอง)"})
+
+local R = Tabs.Summon:Section({Side = "Right"})
+R:Header({Text = "สถานะ"})
+local stLbl = R:Label({Text = "-"})
+R:Header({Text = "ได้อะไรบ้าง"})
+local rarLbl = R:Label({Text = "-"})
+R:Header({Text = "Legendary ขึ้นไป / ตัวใหม่ ล่าสุด"})
+local noteLbl = R:Label({Text = "-"})
+R:Button({Name = "ล้างสถิติ", Callback = function()
+	st.pulls, st.spent, st.refund, st.newCount, st.free, st.presses = 0, 0, 0, 0, 0, 0
+	st.byRarity, st.notable = {}, {}
+end})
+
+local S = Tabs.Settings:Section({Side = "Left"})
+S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
+	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "APLToggleUI")
+S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
+
+task.spawn(function()
+	while alive() do
+		pcall(function()
+			local d = D()
+			local cost, cur = costNow(d)
+			local freeLeft = Defs.FreeLeft(d, now())
+			stLbl:UpdateName(table.concat({
+				st.status,
+				("เพชร %s · Paid Gems %s · ครั้งละ %s %s"):format(short(d.gems), short(d.paidGems), short(cost), cur == "paidGems" and "Paid Gems" or "เพชร"),
+				("กดไป %d ครั้ง · สุ่มได้ %d ตัว · ใช้เพชร %s (ได้คืน %s)"):format(st.presses, st.pulls, short(st.spent), short(st.refund)),
+				("Free x10: %s · เคลมไป %d"):format(freeLeft > 0 and ("อีก %d:%02d:%02d"):format(freeLeft // 3600, freeLeft % 3600 // 60, freeLeft % 60) or "พร้อมแล้ว", st.free),
+				("Pity Mythic: %s · สุ่มรวมทั้งบัญชี %s"):format(tostring((d.pity or {}).mythic or "-"), short(d.rolls)),
+				"Error: " .. st.err,
+			}, "\n"))
+			local parts = {}
+			for _, rn in ipairs(RARITY_ORDER) do
+				if (st.byRarity[rn] or 0) > 0 then parts[#parts + 1] = ("%s %d"):format(rn, st.byRarity[rn]) end
+			end
+			rarLbl:UpdateName((#parts > 0 and table.concat(parts, " · ") or "ยังไม่ได้สุ่ม") .. ("\nตัวใหม่ %d"):format(st.newCount))
+			noteLbl:UpdateName(#st.notable > 0 and table.concat(st.notable, "\n") or "-")
+		end)
+		task.wait(0.5)
+	end
+end)
+
+pcall(function()
+	Win.onUnloaded(function() if getgenv().__APL == G then getgenv().__APL = G + 1 end end)
+end)

@@ -105,6 +105,7 @@ local PLACE_SCRIPTS = {
     -- Battle Royale universe: the match server and the Killstreak mode share one script
     [108448382032231] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/battle_royale.lua",   -- Battle Royale (chest + player ESP)
     [104856666707760] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/battle_royale.lua",   -- Killstreak Battle Royale
+    [127888232241302] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/anime_pixel_legends.lua", -- [UPD3] Anime Pixel Legends (Auto Summon)
 }
 
 local url = PLACE_SCRIPTS[game.PlaceId]
