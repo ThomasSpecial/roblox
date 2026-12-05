@@ -474,7 +474,7 @@ end)
 
 -- ------------------------------------------------------------------ boss rush
 local POLICIES = {
-	{id = "always", label = "ไปต่อเสมอ (เหมือน Auto ในเกม)"},
+	{id = "always", label = "ไปต่อเสมอ (ทันที)"},
 	{id = "rec", label = "ไปต่อถ้าพลังทีม ≥ แนะนำ ไม่งั้นเก็บเพชร"},
 	{id = "rec70", label = "ไปต่อถ้าพลังทีม ≥ 70% ของแนะนำ"},
 	{id = "quit", label = "เก็บเพชรทันทีหลังชนะตัวแรก"},
@@ -501,13 +501,16 @@ local function onRushWin(a)
 	st.rushGems = tonumber(a.gems) or st.rushGems
 	st.rushStatus = ("ชนะตัวที่ %s/%s · กองเพชร %s · ตัวถัดไปแนะนำ %s (เรา %s) → %s"):format(tostring(a.idx), tostring(a.of),
 		short(a.gems), short(rec), short(power), go and "ไปต่อ" or "เก็บเพชร")
-	task.delay(1.5, function()   -- let the result screen show first
-		if tok ~= rushChoiceTok or not alive() or not e.rush then return end
-		local r = rushCall(go and "continue" or "quit")
-		if r.ok then
-			pcall(function() UI.CloseAll() end)
-		else
-			st.rushStatus = "เลือกไม่ผ่าน: " .. tostring(r.msg)
+	task.spawn(function()   -- answer at once; the game's own auto only picks when its 45 s timer runs out
+		for try = 1, 5 do
+			if tok ~= rushChoiceTok or not alive() or not e.rush then return end
+			local r = rushCall(go and "continue" or "quit")
+			if r.ok then
+				pcall(function() UI.CloseAll() end)
+				return
+			end
+			st.rushStatus = ("เลือกไม่ผ่าน (ครั้งที่ %d): %s"):format(try, tostring(r.msg))
+			task.wait(0.3)
 		end
 	end)
 end
@@ -522,7 +525,7 @@ local function onRushEnd(a)
 	if res ~= "clear" then rushRetryAt = os.clock() + 300 end   -- don't hammer a rush we just lost/banked
 	st.rushStatus = "จบรอบ: " .. txt
 	if not e.rush then return end
-	task.delay(3, function()
+	task.delay(1, function()
 		if not alive() then return end
 		local r = rushCall("leave")
 		if r.ok then pcall(function() UI.CloseAll() end) end
