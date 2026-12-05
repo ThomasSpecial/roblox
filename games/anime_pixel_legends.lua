@@ -98,10 +98,12 @@ local function bannerOptions()
 	table.sort(ids)
 	for _, id in ipairs(ids) do
 		local b = Defs.BannerById[id]
-		local label = ("%s%s"):format(tostring(b.name or id), Defs.BannerLive(b, now()) and " (Limited)" or " (หมดเวลา)")
-		opts[#opts + 1] = label
-		byLabel[label] = id
-		labelOf[id] = label
+		if Defs.BannerLive(b, now()) then   -- ended banners refuse every roll, so they aren't offered
+			local label = ("%s (Limited)"):format(tostring(b.name or id))
+			opts[#opts + 1] = label
+			byLabel[label] = id
+			labelOf[id] = label
+		end
 	end
 	return opts, byLabel, labelOf
 end
@@ -255,6 +257,7 @@ local Tabs = {
 	Summon = TG:Tab({Name = "Summon", Image = "rbxassetid://10723346959"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
+-- MacLib: a single-select Default is the option's INDEX (it compares Default == i), a multi-select Default is a list of labels
 local function firstPick(v)
 	if type(v) == "string" then return v end
 	for k, on in pairs(type(v) == "table" and v or {}) do
@@ -285,8 +288,9 @@ stopUI = L:Toggle({Name = "Auto Summon (เปิด = เริ่มสุ่�
 end}, "APLOn")
 
 local bOpts, bByLabel, bLabelOf = bannerOptions()
+if not bLabelOf[e.banner] then e.banner = "standard"; sv() end   -- the saved banner has ended since
 L:Dropdown({Name = "1. ตู้ที่จะสุ่ม", Multi = false, Required = true, Options = bOpts,
-	Default = bLabelOf[e.banner] or bOpts[1],
+	Default = table.find(bOpts, bLabelOf[e.banner]) or 1,
 	Callback = function(v) local id = bByLabel[firstPick(v)]; if id then e.banner = id; sv() end end}, "APLBanner")
 
 local tOpts, tByLabel, tDef = {}, {}, nil
@@ -296,18 +300,39 @@ for _, t in ipairs(Defs.SummonTiers) do
 	tByLabel[label] = t.id
 	if t.id == e.tier then tDef = label end
 end
-L:Dropdown({Name = "2. Luck (ระดับตู้)", Multi = false, Required = true, Options = tOpts, Default = tDef or tOpts[1],
+L:Dropdown({Name = "2. Luck (ระดับตู้)", Multi = false, Required = true, Options = tOpts, Default = table.find(tOpts, tDef) or 1,
 	Callback = function(v) local id = tByLabel[firstPick(v)]; if id then e.tier = id; sv() end end}, "APLTier")
 
 local sOpts, sByLabel = {}, {}
 for _, s in ipairs(SIZES) do sOpts[#sOpts + 1] = s.label; sByLabel[s.label] = s.id end
-L:Dropdown({Name = "3. สุ่มครั้งละ", Multi = false, Required = true, Options = sOpts, Default = sizeOf(e.size).label,
+L:Dropdown({Name = "3. สุ่มครั้งละ", Multi = false, Required = true, Options = sOpts, Default = table.find(sOpts, sizeOf(e.size).label) or 2,
 	Callback = function(v) local id = sByLabel[firstPick(v)]; if id then e.size = id; sv() end end}, "APLSize")
 
-L:Input({Name = "4. จำนวนครั้งที่กด (0 = ไม่จำกัด)", Placeholder = "0", AcceptedCharacters = "Numeric", Default = tostring(e.maxRolls),
-	Callback = function(t) e.maxRolls = math.max(0, math.floor(tonumber(t) or 0)); sv() end}, "APLMax")
-L:Input({Name = "5. กันเพชรไว้อย่างน้อย (0 = ใช้หมด)", Placeholder = "0", AcceptedCharacters = "Numeric", Default = tostring(e.keepGems),
-	Callback = function(t) e.keepGems = math.max(0, math.floor(tonumber(t) or 0)); sv() end}, "APLKeep")
+-- Preset dropdowns, not Input/Slider: in this script MacLib's Input and Slider both throw "cannot access 'Instance'
+-- (lacking capability Plugin)" while sizing themselves under Real, and the error aborted the rest of the window
+-- (the Settings tab came up empty). Dropdowns/toggles/keybinds build fine.
+local function presetDropdown(name, values, fmt, current, flag, set)
+	local opts, byLabel, def = {}, {}, nil
+	local list = table.clone(values)
+	if not table.find(list, current) then list[#list + 1] = current; table.sort(list) end
+	for i, v in ipairs(list) do
+		local label = fmt(v)
+		opts[i] = label
+		byLabel[label] = v
+		if v == current then def = i end
+	end
+	L:Dropdown({Name = name, Multi = false, Required = true, Options = opts, Default = def or 1,
+		Callback = function(v) local n = byLabel[firstPick(v)]; if n then set(n); sv() end end}, flag)
+end
+presetDropdown("4. จำนวนครั้งที่กด", {0, 1, 3, 5, 10, 20, 30, 50, 100, 200, 500, 1000},
+	function(v) return v == 0 and "ไม่จำกัด" or (tostring(v) .. " ครั้ง") end,
+	e.maxRolls, "APLMax", function(n) e.maxRolls = n end)
+presetDropdown("5. กันเพชรไว้อย่างน้อย", {0, 100000, 250000, 500000, 1000000, 2000000, 3000000, 5000000, 7500000, 10000000, 20000000},
+	function(v)
+		if v == 0 then return "ไม่กัน (ใช้หมด)" end
+		return v >= 1e6 and (tostring(v / 1e6) .. "M เพชร") or (tostring(v / 1e3) .. "K เพชร")
+	end,
+	e.keepGems, "APLKeep", function(n) e.keepGems = n end)
 
 L:Header({Text = "หยุดเองเมื่อ"})
 local rDef = {}
