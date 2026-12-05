@@ -1,4 +1,4 @@
--- [UPD3] Anime Pixel Legends (placeId 127888232241302) -- Auto Summon: pick the banner, the luck tier, x1/x10/x50 and
+-- [UPD3] Anime Pixel Legends (placeId 127888232241302) -- Auto Summon + Auto Claim. Auto Summon: pick the banner, the luck tier, x1/x10/x50 and
 -- how many times, with stop rules (rarity hit, new fighter, gems floor). MacLib window, RightShift toggles it,
 -- settings persist (AnimePixel/state_<userId>.json).
 --
@@ -11,6 +11,16 @@
 --   -> {ok=true, results={{key, stars, refund, new, evo}, ...}} or {ok=false, msg=...}; "too fast" = wait the gap.
 --   Cost = Defs.SummonCost(data, count, paid, Defs.Tier(tierId)); gap between rolls = Defs.SummonWait(count).
 --   Calling the remote directly skips the reveal animation, the result still lands in the account.
+--
+-- Auto Claim (the same calls the Rewards / Daily / Index buttons make), driven by Meta.Claimable(data):
+--   Net.Func("Claim"):InvokeServer("daily")              daily.day == Meta.Day() and not daily.claimed
+--   Net.Func("Claim"):InvokeServer("mission", id)         Meta.Missions: quest.prog[stat] >= goal, not quest.done[id]
+--   Net.Func("Claim"):InvokeServer("bonus")               every mission done, not quest.bonus
+--   Net.Func("Claim"):InvokeServer("milestone", id)       Meta.Milestones (achievements + "index" collection rewards)
+--   Net.Func("Claim"):InvokeServer("offline")             data.offline present (welcome-back gems)
+--   Net.Func("Claim"):InvokeServer("group")               Defs.Group joined, not data.groupGift (paid gems)
+--   Net.Func("Guild"):InvokeServer("openbag") / Net.Func("WorldBoss"):InvokeServer("openbag")
+--                                                         Pets.Eggs(data, "lootbag" / "wbbag") > 0 (tradeable -> opt-in)
 
 getgenv().__APL = (getgenv().__APL or 0) + 1
 local G = getgenv().__APL
@@ -26,11 +36,15 @@ local Net = require(RS:WaitForChild("Shared"):WaitForChild("Net"))
 local Defs = require(RS.Shared.Defs)
 local UI = require(RS:WaitForChild("Client"):WaitForChild("UI"))
 local BannerUI = require(RS.Client.BannerUI)
+local Meta = require(RS.Shared.Meta)
+local Pets = require(RS.Shared.Pets)
 
 -- ------------------------------------------------------------------ settings
 local SF = ("AnimePixel/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, maxRolls = 0, keepGems = 0,
-	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true}
+	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
+	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
+	openGuildBag = false, openWbBag = false}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -43,7 +57,8 @@ local function sv()
 end
 
 local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0, refund = 0, newCount = 0, free = 0,
-	byRarity = {}, notable = {}, err = "-", wd = "-"}
+	byRarity = {}, notable = {}, err = "-", wd = "-",
+	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0}
 getgenv().__APLDBG = {e = e, st = st}
 
 -- ------------------------------------------------------------------ helpers
@@ -216,6 +231,105 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ auto claim
+local REWARD_NAMES = {gems = "เพชร", paid = "Paid Gems", ore = "แร่", xp = "XP", crestTokens = "Crest Token", eggs = "ไข่",
+	scrolls = "Scroll", mythicTokens = "Mythic Token", reviveTokens = "Revive", giftTokens = "Gift Token", frags = "Frag"}
+local function rewardText(r)
+	if type(r) ~= "table" then return "" end
+	local parts = {}
+	for k, v in pairs(r) do
+		if type(v) == "number" and k ~= "count" then
+			parts[#parts + 1] = ("+%s %s"):format(short(v), REWARD_NAMES[k] or k)
+		elseif type(v) == "table" then
+			local n = 0
+			for _, x in pairs(v) do n += tonumber(x) or 1 end
+			if n > 0 then parts[#parts + 1] = ("+%s %s"):format(short(n), REWARD_NAMES[k] or k) end
+		elseif type(v) == "string" then
+			parts[#parts + 1] = ("%s %s"):format(REWARD_NAMES[k] or k, v)
+		end
+	end
+	table.sort(parts)
+	return table.concat(parts, " ")
+end
+
+local function claimCall(remote, label, ...)
+	local args = table.pack(...)
+	local ok, res = pcall(function() return Net.Func(remote):InvokeServer(table.unpack(args, 1, args.n)) end)
+	if ok and type(res) == "table" and res.ok then
+		st.claims += 1
+		local txt = rewardText(res.reward)
+		table.insert(st.claimLog, 1, ("%s %s %s"):format(os.date("%H:%M"), label, txt))
+		while #st.claimLog > 8 do table.remove(st.claimLog) end
+		return true, res
+	end
+	local msg = ok and type(res) == "table" and tostring(res.msg or "ไม่ผ่าน") or tostring(res)
+	st.claimErr = ("%s: %s (%s)"):format(label, msg, os.date("%H:%M"))
+	return false, res
+end
+
+local function claimOnce()
+	local d = D()
+	local c = Meta.Claimable(d)
+	if e.cDaily and c.daily then claimCall("Claim", "รายวัน", "daily"); task.wait(0.4) end
+	if e.cMission and c.missions then
+		d = D()
+		local quest = d.quest or {}
+		if quest.day == Meta.Day() then
+			local allDone = true
+			for _, m in ipairs(Meta.Missions) do
+				local done = quest.done and quest.done[m.id]
+				if not done and m.goal <= ((quest.prog or {})[m.stat] or 0) then
+					done = claimCall("Claim", "ภารกิจ " .. tostring(m.text or m.id), "mission", m.id)
+					task.wait(0.4)
+				end
+				allDone = allDone and done == true
+			end
+			if allDone and not (D().quest or {}).bonus then claimCall("Claim", "โบนัสภารกิจครบ", "bonus"); task.wait(0.4) end
+		end
+	end
+	if e.cMilestone and (c.milestones or c.index) then
+		for _, m in ipairs(Meta.Milestones) do
+			d = D()
+			if not (d.ms and d.ms[m.id]) and m.goal <= Meta.MilestoneProgress(d, m) then
+				claimCall("Claim", (m.sec == "index" and "Index " or "Achievement ") .. tostring(m.text or m.id), "milestone", m.id)
+				task.wait(0.4)
+			end
+		end
+	end
+	d = D()
+	if e.cOffline and d.offline then claimCall("Claim", "รางวัลออฟไลน์", "offline"); task.wait(0.4) end
+	if e.cGroup and Defs.Group and Defs.Group.id ~= 0 and not d.groupGift and os.clock() >= st.nextGroup then
+		-- the server refuses until the account is in the game's group; retry every 30 min, not every tick
+		if not claimCall("Claim", "รางวัลกลุ่ม", "group") then st.nextGroup = os.clock() + 1800 end
+		task.wait(0.4)
+	end
+	if e.openGuildBag then
+		for _ = 1, 20 do
+			if Pets.Eggs(D(), "lootbag") <= 0 then break end
+			if not claimCall("Guild", "เปิดถุง Guild Boss", "openbag") then break end
+			task.wait(0.6)
+		end
+	end
+	if e.openWbBag then
+		for _ = 1, 20 do
+			if Pets.Eggs(D(), "wbbag") <= 0 then break end
+			if not claimCall("WorldBoss", "เปิดถุง World Boss", "openbag") then break end
+			task.wait(0.6)
+		end
+	end
+end
+
+task.spawn(function()
+	task.wait(3)
+	while alive() do
+		if e.claim then
+			local ok, err = pcall(claimOnce)
+			if not ok then st.claimErr = tostring(err) end
+		end
+		for _ = 1, 20 do if not alive() then break end task.wait(1) end
+	end
+end)
+
 -- anti-AFK (Roblox kicks idle players after 20 min) + auto reconnect
 local VirtualUser = game:GetService("VirtualUser")
 local idleConn = plr.Idled:Connect(function()
@@ -258,6 +372,7 @@ getgenv().__APLW = Win
 local TG = Win:TabGroup()
 local Tabs = {
 	Summon = TG:Tab({Name = "Summon", Image = "rbxassetid://10723346959"}),
+	Claim = TG:Tab({Name = "Auto Claim", Image = "rbxassetid://10709769841"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 -- MacLib: a single-select Default is the option's INDEX (it compares Default == i), a multi-select Default is a list of labels
@@ -361,6 +476,25 @@ R:Button({Name = "ล้างสถิติ", Callback = function()
 	st.byRarity, st.notable = {}, {}
 end})
 
+local CL = Tabs.Claim:Section({Side = "Left"})
+CL:Header({Text = "Auto Claim (เช็กทุก 20 วิ)"})
+CL:Toggle({Name = "Auto Claim (เปิด/ปิดทั้งหมด)", Default = e.claim, Callback = function(v) e.claim = v; sv() end}, "APLClaim")
+CL:Toggle({Name = "รางวัลรายวัน (Daily)", Default = e.cDaily, Callback = function(v) e.cDaily = v; sv() end}, "APLcDaily")
+CL:Toggle({Name = "ภารกิจรายวัน + โบนัสทำครบ", Default = e.cMission, Callback = function(v) e.cMission = v; sv() end}, "APLcMission")
+CL:Toggle({Name = "Achievement + รางวัลสะสม Index", Default = e.cMilestone, Callback = function(v) e.cMilestone = v; sv() end}, "APLcMilestone")
+CL:Toggle({Name = "รางวัลออฟไลน์ (เพชรตอนกลับมา)", Default = e.cOffline, Callback = function(v) e.cOffline = v; sv() end}, "APLcOffline")
+CL:Toggle({Name = "รางวัลเข้ากลุ่ม (Paid Gems)", Default = e.cGroup, Callback = function(v) e.cGroup = v; sv() end}, "APLcGroup")
+CL:Header({Text = "เปิดถุง (ถุงเทรดได้ ปิดไว้ก่อน)"})
+CL:Toggle({Name = "เปิดถุง Guild Boss เอง", Default = e.openGuildBag, Callback = function(v) e.openGuildBag = v; sv() end}, "APLGuildBag")
+CL:Toggle({Name = "เปิดถุง World Boss เอง", Default = e.openWbBag, Callback = function(v) e.openWbBag = v; sv() end}, "APLWbBag")
+CL:Button({Name = "เคลมตอนนี้เลย", Callback = function() task.spawn(function() pcall(claimOnce) end) end})
+
+local CR = Tabs.Claim:Section({Side = "Right"})
+CR:Header({Text = "สถานะ"})
+local claimLbl = CR:Label({Text = "-"})
+CR:Header({Text = "เคลมล่าสุด"})
+local claimLogLbl = CR:Label({Text = "-"})
+
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "APLToggleUI")
@@ -391,6 +525,23 @@ task.spawn(function()
 			rarLbl:UpdateName((#parts > 0 and table.concat(parts, " · ") or "ยังไม่ได้สุ่ม") .. ("\nตัวใหม่ %d"):format(st.newCount))
 			noteLbl:UpdateName(#st.notable > 0 and table.concat(st.notable, "\n") or "-")
 			wdLbl:UpdateName("ล่าสุด: " .. st.wd)
+			pcall(function()
+				local c = Meta.Claimable(d)
+				local q = d.quest or {}
+				local doneN = 0
+				for _, m in ipairs(Meta.Missions) do if q.done and q.done[m.id] then doneN += 1 end end
+				local left = 86400 - math.floor(Defs.ServerNow()) % 86400
+				claimLbl:UpdateName(table.concat({
+					("Daily: %s · ภารกิจ %d/%d%s · มีให้เคลม: %s"):format((d.daily or {}).claimed and "เคลมแล้ว" or (c.daily and "พร้อม" or "-"),
+						doneN, #Meta.Missions, q.bonus and " (โบนัสแล้ว)" or "",
+						(c.daily or c.missions or c.milestones or c.index) and "มี" or "ไม่มี"),
+					("ภารกิจใหม่ในอีก %d:%02d · ถุง Guild %d · ถุง World Boss %d"):format(left // 3600, left % 3600 // 60,
+						Pets.Eggs(d, "lootbag"), Pets.Eggs(d, "wbbag")),
+					("กลุ่ม: %s"):format(d.groupGift and "เคลมแล้ว" or "ยังไม่ได้เคลม (ต้องเข้ากลุ่มเกมก่อน)"),
+					("เคลมไปแล้ว %d ครั้ง · Error: %s"):format(st.claims, st.claimErr),
+				}, "\n"))
+				claimLogLbl:UpdateName(#st.claimLog > 0 and table.concat(st.claimLog, "\n") or "-")
+			end)
 		end)
 		task.wait(0.5)
 	end
