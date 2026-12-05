@@ -33,6 +33,8 @@
 --     server sends RushWin {idx, of, gems, rec, lose, nextKey, timeout=45} -> ("continue") or ("quit") (bank the pile;
 --     falling in the next fight keeps LoseKeep=50%). RushEnd {rush, result clear|quit|lose, reached, of} -> ("leave").
 --     Menus.BagCheck only warns when the gear bag is near Meta.BagCap.
+--   Duplicate fighters: data.dupes[key] = spare copies; Net.Func("Level"):InvokeServer("dupe", key) -> {ok, stars, left}
+--     spends one for +1 grade (data.owned[key] = stars). The client mirrors the result into data itself.
 --   Battle state arrives on Net.Event("Battle") ("state", {wave, raid|dg|story|rush|erush|gboss|arena|duel|secret...}).
 
 getgenv().__APL = (getgenv().__APL or 0) + 1
@@ -68,7 +70,7 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
-	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always"}
+	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -84,7 +86,8 @@ local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0,
 	byRarity = {}, notable = {}, err = "-", wd = "-",
 	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0,
 	sbStatus = "-", sbFights = 0, sbWins = 0, sbLoses = 0, sbLog = {}, wbStatus = "-", wbFights = 0, mode = "-",
-	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {}}
+	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {},
+	dupeApplied = 0, dupeLog = {}, dupeStatus = "-"}
 getgenv().__APLDBG = {e = e, st = st}
 
 -- ------------------------------------------------------------------ helpers
@@ -356,6 +359,52 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ auto apply duplicates
+local function bossLog(list, line)
+	table.insert(list, 1, os.date("%H:%M ") .. line)
+	while #list > 6 do table.remove(list) end
+end
+local dupeBlocked = {}   -- key -> os.clock() until which we skip it (server refused, e.g. max grade)
+local function dupeName(key, d)
+	local ok, f = pcall(function() return Defs.Form(key, (d.evo or {})[key] == true) end)
+	return ok and type(f) == "table" and f.name or key
+end
+local function applyDupesOnce()
+	local d = D()
+	local keys = {}
+	for key, n in pairs(d.dupes or {}) do
+		if (tonumber(n) or 0) > 0 and os.clock() >= (dupeBlocked[key] or 0) then keys[#keys + 1] = key end
+	end
+	for _, key in ipairs(keys) do
+		if not alive() or not e.applyDupe then return end
+		local ok, res = pcall(function() return Net.Func("Level"):InvokeServer("dupe", key) end)
+		if ok and type(res) == "table" and res.ok then
+			-- same bookkeeping the game's own APPLY button does
+			d.owned = d.owned or {}
+			d.owned[key] = res.stars
+			d.dupes = d.dupes or {}
+			d.dupes[key] = (tonumber(res.left) or 0) > 0 and res.left or nil
+			st.dupeApplied += 1
+			bossLog(st.dupeLog, ("%s → +%s"):format(dupeName(key, d), tostring(res.stars)))
+			st.dupeStatus = "ใส่ตัวซ้ำแล้ว"
+			task.wait(0.3)
+		else
+			dupeBlocked[key] = os.clock() + 600
+			st.dupeStatus = ("%s ใส่ไม่ได้: %s"):format(dupeName(key, d), tostring(ok and type(res) == "table" and res.msg or res))
+		end
+	end
+end
+task.spawn(function()
+	task.wait(3)
+	while alive() do
+		if e.applyDupe then
+			local ok, err = pcall(applyDupesOnce)
+			if not ok then st.dupeStatus = "Error: " .. tostring(err) end
+		end
+		task.wait(5)
+	end
+end)
+
 -- ------------------------------------------------------------------ bosses
 local SPECIAL_MODES = {"raid", "dg", "story", "rush", "erush", "gboss", "arena", "duel", "secret"}
 local lastState, lastStateAt = nil, 0
@@ -363,10 +412,6 @@ local function modeOf(stt)
 	if type(stt) ~= "table" then return "?" end
 	for _, k in ipairs(SPECIAL_MODES) do if stt[k] then return k end end
 	return "wave"
-end
-local function bossLog(list, line)
-	table.insert(list, 1, os.date("%H:%M ") .. line)
-	while #list > 6 do table.remove(list) end
 end
 
 local lastOffer = 0
@@ -769,6 +814,8 @@ CL:Toggle({Name = "ภารกิจรายวัน + โบนัสทำ�
 CL:Toggle({Name = "Achievement + รางวัลสะสม Index", Default = e.cMilestone, Callback = function(v) e.cMilestone = v; sv() end}, "APLcMilestone")
 CL:Toggle({Name = "รางวัลออฟไลน์ (เพชรตอนกลับมา)", Default = e.cOffline, Callback = function(v) e.cOffline = v; sv() end}, "APLcOffline")
 CL:Toggle({Name = "รางวัลเข้ากลุ่ม (Paid Gems)", Default = e.cGroup, Callback = function(v) e.cGroup = v; sv() end}, "APLcGroup")
+CL:Header({Text = "ตัวละครซ้ำ"})
+CL:Toggle({Name = "Auto Apply ตัวซ้ำ (APPLY +1 Grade ให้ทุกตัวเอง)", Default = e.applyDupe, Callback = function(v) e.applyDupe = v; sv() end}, "APLApplyDupe")
 CL:Header({Text = "เปิดถุง (ถุงเทรดได้ ปิดไว้ก่อน)"})
 CL:Toggle({Name = "เปิดถุง Guild Boss เอง", Default = e.openGuildBag, Callback = function(v) e.openGuildBag = v; sv() end}, "APLGuildBag")
 CL:Toggle({Name = "เปิดถุง World Boss เอง", Default = e.openWbBag, Callback = function(v) e.openWbBag = v; sv() end}, "APLWbBag")
@@ -779,6 +826,8 @@ CR:Header({Text = "สถานะ"})
 local claimLbl = CR:Label({Text = "-"})
 CR:Header({Text = "เคลมล่าสุด"})
 local claimLogLbl = CR:Label({Text = "-"})
+CR:Header({Text = "ตัวซ้ำ"})
+local dupeLbl = CR:Label({Text = "-"})
 
 local BL = Tabs.Boss:Section({Side = "Left"})
 BL:Header({Text = "Secret Boss"})
@@ -860,6 +909,10 @@ task.spawn(function()
 					("เคลมไปแล้ว %d ครั้ง · Error: %s"):format(st.claims, st.claimErr),
 				}, "\n"))
 				setText(claimLogLbl, #st.claimLog > 0 and table.concat(st.claimLog, "\n") or "-")
+				local waiting = 0
+				for _, n in pairs(d.dupes or {}) do waiting += tonumber(n) or 0 end
+				setText(dupeLbl, ("รอใส่ %d ตัว · ใส่ไปแล้ว %d · %s"):format(waiting, st.dupeApplied, st.dupeStatus)
+					.. (#st.dupeLog > 0 and "\n" .. table.concat(st.dupeLog, "\n") or ""))
 			end)
 			pcall(function()
 				local wb = d.wb or {}
