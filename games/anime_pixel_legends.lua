@@ -146,15 +146,18 @@ local lastSent = 0
 local function invoke(count, banner, paid, tierId)
 	local featured
 	if banner == nil then local ok, f = pcall(BannerUI.FeaturedNow); featured = ok and f or nil end
-	local wait = Defs.SummonWait(count) + 0.15 - (os.clock() - lastSent)
+	-- the server's own limiter (Defs.SummonTake, shared by every banner) allows one roll per 1 s, x50 per 2 s, timed
+	-- from when it accepted the last one; send right at the gap and retry fast on "too fast" instead of padding
+	local wait = Defs.SummonWait(count) + 0.03 - (os.clock() - lastSent)
 	if wait > 0 then task.wait(wait) end
-	lastSent = os.clock()
+	local sentAt = os.clock()
 	local ok, res = pcall(function()
 		return Net.Func("Roll"):InvokeServer(count, banner, paid, featured, tierId)
 	end)
 	if not ok then return nil, tostring(res) end
 	if type(res) ~= "table" then return nil, "ไม่มีคำตอบจากเซิร์ฟเวอร์" end
 	if not res.ok then return nil, tostring(res.msg or "summon ไม่ผ่าน") end
+	lastSent = sentAt   -- only an accepted roll restarts the server's gap
 	return res
 end
 
@@ -196,7 +199,7 @@ task.spawn(function()
 					st.presses + 1, e.maxRolls > 0 and ("/" .. e.maxRolls) or "")
 				local res, msg = invoke(count, banner, paid, tierId)
 				if not res then
-					if msg:lower():find("too fast", 1, true) then task.wait(0.5) return end
+					if msg:lower():find("too fast", 1, true) then task.wait(0.05) return end
 					st.err = msg
 					return stop("เกมตอบ: " .. msg)
 				end
@@ -286,6 +289,7 @@ stopUI = L:Toggle({Name = "Auto Summon (เปิด = เริ่มสุ่�
 	e.on = v
 	sv()
 end}, "APLOn")
+getgenv().__APLDBG.onToggle = stopUI
 
 local bOpts, bByLabel, bLabelOf = bannerOptions()
 if not bLabelOf[e.banner] then e.banner = "standard"; sv() end   -- the saved banner has ended since
