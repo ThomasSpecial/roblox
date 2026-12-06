@@ -69,7 +69,7 @@ local DEFAULTS = {
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
-	espMoney = true,
+	espDirty = true, espBank = true,
 	antiAfk = true,
 }
 local e = {}
@@ -565,7 +565,7 @@ local function tick()
 		m.hl.FillTransparency = e.fill and 0.8 or 1
 		m.hl.Enabled = e.outline and i <= MAX_OUTLINES
 		m.bb.Adornee = s.ch:FindFirstChild("Head") or s.root
-		m.bb.Enabled = e.names or e.info or e.espMoney
+		m.bb.Enabled = e.names or e.info or e.espDirty or e.espBank
 		m.name.Visible = e.names
 		m.name.Text = s.p.DisplayName
 		m.name.TextColor3 = col
@@ -580,7 +580,9 @@ local function tick()
 			m.info.Text = table.concat(bits, " · ")
 		end
 		local dirty, bank = tonumber(s.p:GetAttribute("RRDirtyCash")) or 0, tonumber(s.p:GetAttribute("RRCash")) or 0
-		m.money.Visible = e.espMoney and (dirty > 0 or bank > 0)
+		if not e.espDirty then dirty = 0 end
+		if not e.espBank then bank = 0 end
+		m.money.Visible = dirty > 0 or bank > 0
 		if m.money.Visible then
 			local y = (e.names and 15 or 0) + (e.info and 13 or 0)
 			m.money.Position = UDim2.fromOffset(0, y)
@@ -1134,7 +1136,8 @@ R:Toggle({Name = "เส้นขอบตัว", Default = e.outline, Callback
 R:Toggle({Name = "ทึบสีจางๆ ทั้งตัว", Default = e.fill, Callback = function(v) e.fill = v; sv() end}, "RRESPFill")
 R:Toggle({Name = "ชื่อ", Default = e.names, Callback = function(v) e.names = v; sv() end}, "RRESPNames")
 R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default = e.info, Callback = function(v) e.info = v; sv() end}, "RRESPInfo")
-R:Toggle({Name = "เงิน (ขาว = เงินสกปรก · เหลือง = ธนาคาร)", Default = e.espMoney, Callback = function(v) e.espMoney = v; sv() end}, "RRESPMoney")
+R:Toggle({Name = "เงินสกปรก (ขาว)", Default = e.espDirty, Callback = function(v) e.espDirty = v; sv() end}, "RRESPDirty")
+R:Toggle({Name = "เงินธนาคาร (เหลือง)", Default = e.espBank, Callback = function(v) e.espBank = v; sv() end}, "RRESPBank")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
 R:Toggle({Name = "กระเป๋าศพ (เหลือง · มีเวลาหาย)", Default = e.espDeathBag, Callback = function(v) e.espDeathBag = v; sv() end}, "RRESPDeathBag")
