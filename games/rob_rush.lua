@@ -956,8 +956,35 @@ local function shootFilter(args)
 	if changed then ff.blocked += 1 end
 	return changed
 end
-getgenv().__RRShootFilter = shootFilter
-if not getgenv().__RRShootHook and hookmetamethod and getnamecallmethod then
+-- Punches carry no target ("punch", comboIndex); the server hits whoever is in front within reach (Fists 5.2 studs).
+-- Drop the punch when the closest person in front of us is a party mate.
+getgenv().__RRShootFilterGen = G
+local function punchHitsMate()
+	local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not root then return false end
+	local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+	look = look.Magnitude > 0 and look.Unit or Vector3.new(0, 0, -1)
+	local best, bestD
+	for _, p in ipairs(Players:GetPlayers()) do
+		local r = p ~= plr and p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+		if r then
+			local off = r.Position - root.Position
+			local flat = off * Vector3.new(1, 0, 1)
+			if off.Magnitude <= 7.5 and math.abs(off.Y) < 5 and (flat.Magnitude < 1 or flat.Unit:Dot(look) > 0.2) then
+				if not bestD or off.Magnitude < bestD then best, bestD = p, off.Magnitude end
+			end
+		end
+	end
+	return best ~= nil and partyMateOf(best.Character) ~= nil
+end
+getgenv().__RRShootFilter = function(args)
+	if args[1] == "punch" then
+		if e.noFriendlyFire and punchHitsMate() then ff.blocked += 1; return "drop" end
+		return false
+	end
+	return shootFilter(args)
+end
+if not getgenv().__RRShootHook2 and hookmetamethod and getnamecallmethod then
 	local Combat = RS:WaitForChild("RobRunWeapons", 10)
 	Combat = Combat and Combat:WaitForChild("Combat", 10)
 	if Combat then
@@ -965,21 +992,24 @@ if not getgenv().__RRShootHook and hookmetamethod and getnamecallmethod then
 		old = hookmetamethod(game, "__namecall", function(self, ...)
 			if self == Combat and getnamecallmethod() == "FireServer" then
 				local filter = getgenv().__RRShootFilter
-				if filter and select(1, ...) == "shoot" then
+				local kind = select(1, ...)
+				if filter and (kind == "shoot" or kind == "punch") then
 					local n = select("#", ...)
 					local args = {...}
-					local ok, changed = pcall(filter, args)
-					if ok and changed then return old(self, table.unpack(args, 1, math.max(n, 5))) end
+					local ok, res = pcall(filter, args)
+					if ok and res == "drop" then return nil end
+					if ok and res then return old(self, table.unpack(args, 1, math.max(n, 5))) end
 				end
 			end
 			return old(self, ...)
 		end)
-		getgenv().__RRShootHook = true
+		getgenv().__RRShootHook2 = true
+		-- an older build's hook (v1) only knows "shoot" and calls the same filter -- harmless alongside this one
 	end
 end
 task.spawn(function()
 	while alive() do task.wait(1) end
-	if getgenv().__RRShootFilter == shootFilter then getgenv().__RRShootFilter = nil end
+	if getgenv().__RRShootFilterGen == G then getgenv().__RRShootFilter = nil end
 end)
 DBG.ff = ff
 
