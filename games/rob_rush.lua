@@ -28,6 +28,10 @@
 --   exitCar(): CarAction "door"(model,true), waits for the door attr >= 0.5 (<= 0.8 s) + a fixed 0.5 s, then
 --   CarAction "exit"(model) and pins the HRP to CarSpots.beside(...) for 0.12 s; "clear"(model) at the end.
 --   Above 30 km/h it sends ("exit", model, true) straight away. Passengers (F / RRGetOut on a seat) have no wait.
+-- Shooting (PlayerScripts.CombatClient): the client raycasts and reports the hits itself --
+--   RobRunWeapons.Combat:FireServer("shoot", origin, pos | {pos...}, hitInstance | {inst|false...}, carHit | {..})
+--   carHit = {carModel, localPos, localDir} when the pellet went into a car (server resolves who sat inside).
+--   Punches are ("punch", comboIndex) -- the server picks the target, nothing to filter on our side.
 -- Cargo: workspace.RRCargo.Cargo_<key> Models (attr Cargo = bank_cash_bag / weapon_box / equip_common / suitcase_3 ...),
 --   prompts "Take Cargo" / "Confiscate Cargo"; ObjectText is the display name ("Bank Money Bag").
 
@@ -59,6 +63,7 @@ local DEFAULTS = {
 	bagAuto = true, bagInstant = true,
 	stealAuto = false, stealInstant = true, stealWhat = "gold",
 	fastExit = true,
+	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
 	antiAfk = true,
 }
@@ -898,6 +903,75 @@ task.spawn(function()
 end)
 DBG.car = car
 
+-- ------------------------------------------------------------------ no friendly fire (our shots skip party mates)
+-- One __namecall hook per client, installed once and kept across reloads; each load swaps in its own filter.
+local ff = {blocked = 0}
+local function partyMateOf(inst)
+	if typeof(inst) ~= "Instance" then return nil end
+	local mine = plr:GetAttribute("RRParty")
+	if mine == nil or mine == "" then return nil end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= plr and p.Character and p:GetAttribute("RRParty") == mine and inst:IsDescendantOf(p.Character) then return p end
+	end
+	return nil
+end
+local function carHasMate(hit)
+	if type(hit) ~= "table" or typeof(hit[1]) ~= "Instance" then return false end
+	local mine = plr:GetAttribute("RRParty")
+	if mine == nil or mine == "" then return false end
+	for _, p in ipairs(Players:GetPlayers()) do
+		local hum = p ~= plr and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+		if hum and hum.SeatPart and hum.SeatPart:IsDescendantOf(hit[1]) and p:GetAttribute("RRParty") == mine then return true end
+	end
+	return false
+end
+local function shootFilter(args)
+	if not e.noFriendlyFire then return false end
+	local changed = false
+	if type(args[4]) == "table" or type(args[3]) == "table" then
+		local insts, cars = args[4], args[5]
+		for i in pairs(type(args[3]) == "table" and args[3] or {}) do
+			local inst = type(insts) == "table" and insts[i]
+			if partyMateOf(inst) or (type(cars) == "table" and carHasMate(cars[i])) then
+				if type(insts) == "table" then insts[i] = false end
+				if type(cars) == "table" then cars[i] = false end
+				changed = true
+			end
+		end
+	elseif partyMateOf(args[4]) or carHasMate(args[5]) then
+		args[4], args[5] = nil, nil
+		changed = true
+	end
+	if changed then ff.blocked += 1 end
+	return changed
+end
+getgenv().__RRShootFilter = shootFilter
+if not getgenv().__RRShootHook and hookmetamethod and getnamecallmethod then
+	local Combat = RS:WaitForChild("RobRunWeapons", 10)
+	Combat = Combat and Combat:WaitForChild("Combat", 10)
+	if Combat then
+		local old
+		old = hookmetamethod(game, "__namecall", function(self, ...)
+			if self == Combat and getnamecallmethod() == "FireServer" then
+				local filter = getgenv().__RRShootFilter
+				if filter and select(1, ...) == "shoot" then
+					local n = select("#", ...)
+					local args = {...}
+					local ok, changed = pcall(filter, args)
+					if ok and changed then return old(self, table.unpack(args, 1, math.max(n, 5))) end
+				end
+			end
+			return old(self, ...)
+		end)
+		getgenv().__RRShootHook = true
+	end
+end
+task.spawn(function()
+	while alive() do task.wait(1) end
+	if getgenv().__RRShootFilter == shootFilter then getgenv().__RRShootFilter = nil end
+end)
+DBG.ff = ff
+
 -- ------------------------------------------------------------------ noclip (client-side collision off, own character only)
 local noclip = {on = false, saved = {}}
 local function noclipRestore()
@@ -1022,6 +1096,9 @@ BL:Dropdown({Name = "ขโมยอะไร", Multi = false, Required = true, 
 		local pick = type(v) == "string" and v or (type(v) == "table" and (v[1] or next(v)))
 		e.stealWhat = pick == "ทุกอย่าง" and "all" or "gold"; sv()
 	end}, "RRStealWhat")
+BL:Header({Text = "ปาร์ตี้"})
+BL:Toggle({Name = "ยิงเพื่อนในตี้ไม่โดน", Default = e.noFriendlyFire, Callback = function(v) e.noFriendlyFire = v; sv() end}, "RRNoFF")
+BL:Label({Text = "กระสุนของเราที่โดนเพื่อนในตี้ (หรือรถที่เพื่อนนั่ง) จะไม่นับ\nเพื่อนต้องรันสคริปต์นี้ด้วย ถึงจะยิงเราไม่โดน · หมัด/ระเบิด กันไม่ได้"})
 BL:Header({Text = "การเคลื่อนที่"})
 BL:Toggle({Name = "ลงรถไว (ไม่รอประตูเปิด)", Default = e.fastExit, Callback = function(v) e.fastExit = v; sv() end}, "RRFastExit")
 local noclipToggle = BL:Toggle({Name = "วิ่งทะลุกำแพง (Noclip)", Default = false, Callback = function(v) noclip.on = v end}, "RRNoclip")
@@ -1039,6 +1116,8 @@ BR:Header({Text = "ขโมยล่าสุด"})
 local stealLogLbl = BR:Label({Text = "-"})
 BR:Header({Text = "รถ"})
 local carLbl = BR:Label({Text = "-"})
+BR:Header({Text = "ปาร์ตี้"})
+local ffLbl = BR:Label({Text = "-"})
 
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
@@ -1072,6 +1151,13 @@ task.spawn(function()
 			setText(stealLbl, ("%s\nขโมยสำเร็จ %d ครั้ง"):format(steal.status, steal.got))
 			setText(stealLogLbl, #steal.log > 0 and table.concat(steal.log, "\n") or "-")
 			setText(carLbl, "ลงรถล่าสุด: " .. car.last)
+			do
+				local mine, mates = plr:GetAttribute("RRParty"), {}
+				for _, p in ipairs(Players:GetPlayers()) do
+					if p ~= plr and mine and mine ~= "" and p:GetAttribute("RRParty") == mine then mates[#mates + 1] = p.DisplayName end
+				end
+				setText(ffLbl, ("เพื่อนในตี้: %s\nกันกระสุนโดนเพื่อนไปแล้ว %d นัด"):format(#mates > 0 and table.concat(mates, ", ") or "ไม่มี", ff.blocked))
+			end
 		end)
 		task.wait(0.5)
 	end
