@@ -4,6 +4,7 @@
 -- How the game marks people (verified 2026-12-06, ReplicatedStorage.RobRunCharacter.Roles):
 --   Player attribute RRRole = "Police" | "Criminal" | "Civilian" (missing = Civilian). Roles.of(p) is just that.
 --   Character attribute RRState = "Arrested" | "Hidden" | "Surrender" | "Knocked" ; RRCargo ~= nil = carrying cargo.
+--   Player attributes RRDirtyCash (dirty cash, carried) / RRCash (bank) replicate for everyone.
 --   Player attribute RRParty = party id (same id = my party). Parties cap at 3 (PartyClient max = 3), so "team" here =
 --   party + Roblox friends (Player:IsFriendsWith, cached) + names picked in the UI -- green in ESP, skipped by
 --   our own shots / punches.
@@ -68,6 +69,7 @@ local DEFAULTS = {
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
+	espMoney = true,
 	antiAfk = true,
 }
 local e = {}
@@ -296,7 +298,7 @@ local function newMark(p)
 
 	local bb = Instance.new("BillboardGui")
 	bb.Name = p.Name
-	bb.Size = UDim2.fromOffset(160, 30)
+	bb.Size = UDim2.fromOffset(170, 44)
 	bb.StudsOffsetWorldSpace = Vector3.new(0, 3.2, 0)
 	bb.AlwaysOnTop = true
 	bb.LightInfluence = 0
@@ -310,10 +312,20 @@ local function newMark(p)
 	info.Position = UDim2.fromOffset(0, 15)
 	info.Size = UDim2.new(1, 0, 0, 13)
 	info.TextColor3 = Color3.fromRGB(225, 225, 225)
+	local money = label(bb, Enum.Font.GothamBold, 11)
+	money.Position = UDim2.fromOffset(0, 28)
+	money.Size = UDim2.new(1, 0, 0, 13)
+	money.RichText = true
+	money.Visible = false
 
-	local m = {hl = hl, bb = bb, name = name, info = info}
+	local m = {hl = hl, bb = bb, name = name, info = info, money = money}
 	marks[p] = m
 	return m
+end
+local function fmtMoney(n)   -- 134559 -> 134.559 (game style)
+	local str = tostring(math.floor(n))
+	local out = str:reverse():gsub("(%d%d%d)", "%1."):reverse()
+	return (out:gsub("^%.", ""))
 end
 local function dropMark(p)
 	local m = marks[p]
@@ -553,7 +565,7 @@ local function tick()
 		m.hl.FillTransparency = e.fill and 0.8 or 1
 		m.hl.Enabled = e.outline and i <= MAX_OUTLINES
 		m.bb.Adornee = s.ch:FindFirstChild("Head") or s.root
-		m.bb.Enabled = e.names or e.info
+		m.bb.Enabled = e.names or e.info or e.espMoney
 		m.name.Visible = e.names
 		m.name.Text = s.p.DisplayName
 		m.name.TextColor3 = col
@@ -567,9 +579,20 @@ local function tick()
 			if s.ch:GetAttribute("RRCargo") ~= nil then bits[#bits + 1] = "ถือของ" end
 			m.info.Text = table.concat(bits, " · ")
 		end
+		local dirty, bank = tonumber(s.p:GetAttribute("RRDirtyCash")) or 0, tonumber(s.p:GetAttribute("RRCash")) or 0
+		m.money.Visible = e.espMoney and (dirty > 0 or bank > 0)
+		if m.money.Visible then
+			local y = (e.names and 15 or 0) + (e.info and 13 or 0)
+			m.money.Position = UDim2.fromOffset(0, y)
+			local bits = {}
+			if dirty > 0 then bits[#bits + 1] = ('<font color="#F2F2F2">%s$</font>'):format(fmtMoney(dirty)) end
+			if bank > 0 then bits[#bits + 1] = ('<font color="#FFC83C">%s$</font>'):format(fmtMoney(bank)) end
+			m.money.Text = table.concat(bits, "  ")
+		end
 		local fade = math.clamp((s.dist - 40) / math.max(e.maxDist - 40, 1), 0, 1) * 0.45
 		m.name.TextTransparency = fade
 		m.info.TextTransparency = 0.15 + fade
+		m.money.TextTransparency = 0.1 + fade
 	end
 	for p in pairs(marks) do
 		if p.Parent ~= Players then dropMark(p) end
@@ -1111,6 +1134,7 @@ R:Toggle({Name = "เส้นขอบตัว", Default = e.outline, Callback
 R:Toggle({Name = "ทึบสีจางๆ ทั้งตัว", Default = e.fill, Callback = function(v) e.fill = v; sv() end}, "RRESPFill")
 R:Toggle({Name = "ชื่อ", Default = e.names, Callback = function(v) e.names = v; sv() end}, "RRESPNames")
 R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default = e.info, Callback = function(v) e.info = v; sv() end}, "RRESPInfo")
+R:Toggle({Name = "เงิน (ขาว = เงินสกปรก · เหลือง = ธนาคาร)", Default = e.espMoney, Callback = function(v) e.espMoney = v; sv() end}, "RRESPMoney")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
 R:Toggle({Name = "กระเป๋าศพ (เหลือง · มีเวลาหาย)", Default = e.espDeathBag, Callback = function(v) e.espDeathBag = v; sv() end}, "RRESPDeathBag")
