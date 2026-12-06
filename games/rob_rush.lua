@@ -925,20 +925,31 @@ local function carHasMate(hit)
 	end
 	return false
 end
+-- Blanking the hit instance alone isn't enough (seen live: the mate still took damage) -- the server checks the
+-- pellet's end point too. A pellet that hit a mate is cut short 3 studs before the mate and reported as a miss.
+local function shortOf(origin, pos)
+	if typeof(origin) ~= "Vector3" or typeof(pos) ~= "Vector3" then return pos end
+	local d = pos - origin
+	if d.Magnitude < 0.01 then return pos end
+	return origin + d.Unit * math.max(d.Magnitude - 3, 0.5)
+end
 local function shootFilter(args)
 	if not e.noFriendlyFire then return false end
+	local origin = args[2]
 	local changed = false
-	if type(args[4]) == "table" or type(args[3]) == "table" then
-		local insts, cars = args[4], args[5]
-		for i in pairs(type(args[3]) == "table" and args[3] or {}) do
+	if type(args[3]) == "table" then
+		local poss, insts, cars = args[3], args[4], args[5]
+		for i in pairs(poss) do
 			local inst = type(insts) == "table" and insts[i]
 			if partyMateOf(inst) or (type(cars) == "table" and carHasMate(cars[i])) then
+				poss[i] = shortOf(origin, poss[i])
 				if type(insts) == "table" then insts[i] = false end
 				if type(cars) == "table" then cars[i] = false end
 				changed = true
 			end
 		end
 	elseif partyMateOf(args[4]) or carHasMate(args[5]) then
+		args[3] = shortOf(origin, args[3])
 		args[4], args[5] = nil, nil
 		changed = true
 	end
