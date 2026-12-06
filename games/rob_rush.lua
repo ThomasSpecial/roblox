@@ -24,6 +24,10 @@
 --   "Steal Gold" HoldDuration = RRHoldTime (bank gold 6.75 s, gold bar 1.5 s), range RRBaseDist 6 studs, Criminal only.
 --   Node attrs: Node = bank_gold / lootobj_gold ..., RRLevels / RRLevel = steals left, RREmptyUntil = refill time.
 --   Inventory OnClientEvent ("loot", {itemKeys}, cash, full) = what went into the bag; ("full") = bag full.
+-- Cars (PlayerScripts.CarClient): driver "Get Out" = client prompt RRGetOut under Chassis.PromptAttachment ->
+--   exitCar(): CarAction "door"(model,true), waits for the door attr >= 0.5 (<= 0.8 s) + a fixed 0.5 s, then
+--   CarAction "exit"(model) and pins the HRP to CarSpots.beside(...) for 0.12 s; "clear"(model) at the end.
+--   Above 30 km/h it sends ("exit", model, true) straight away. Passengers (F / RRGetOut on a seat) have no wait.
 -- Cargo: workspace.RRCargo.Cargo_<key> Models (attr Cargo = bank_cash_bag / weapon_box / equip_common / suitcase_3 ...),
 --   prompts "Take Cargo" / "Confiscate Cargo"; ObjectText is the display name ("Bank Money Bag").
 
@@ -37,6 +41,7 @@ local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local HS = game:GetService("HttpService")
 local CS = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
 local plr = Players.LocalPlayer
 
 local M = 0.28   -- game metres per stud
@@ -53,6 +58,7 @@ local DEFAULTS = {
 	copNear = true, copDist = 30,
 	bagAuto = true, bagInstant = true,
 	stealAuto = false, stealInstant = true, stealWhat = "gold",
+	fastExit = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
 	antiAfk = true,
 }
@@ -831,8 +837,68 @@ task.spawn(function()
 end)
 DBG.steal, DBG.bag = steal, bag
 
+-- ------------------------------------------------------------------ fast car exit (skip the door wait)
+local car = {busy = false, last = "-"}
+pcall(function()
+	local f = RS:WaitForChild("RobRunCars", 10)
+	car.data = require(f:WaitForChild("CarData"))
+	car.spots = require(f:WaitForChild("CarSpots"))
+	car.kmh = require(f:WaitForChild("CarPhysics")).KMH or 1
+	car.action = f:WaitForChild("CarAction")
+end)
+restoreCaps()
+local function fastExit(model)
+	if car.busy or not car.action then return end
+	local ch = plr.Character
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	if not (hum and hrp and hum.SeatPart and hum.SeatPart.Name == "DriverSeat" and hum.SeatPart:IsDescendantOf(model)) then return end
+	local data = car.data and car.data[model:GetAttribute("CarKey") or ""]
+	local chassis = model:FindFirstChild("Chassis")
+	local speed = chassis and (chassis.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude or 0
+	if not data or speed > 30 * car.kmh then return end   -- fast: the game already jumps out at once
+	car.busy = true
+	local pivot = model:GetPivot()
+	local spot
+	pcall(function()
+		local hrpSpot = data.DriverHRP
+		spot = pivot:ToObjectSpace(car.spots.beside(model, data, hrpSpot, hrpSpot.Z, ch, hum.HipHeight + hrp.Size.Y / 2))
+	end)
+	restoreCaps()
+	local t0 = os.clock()
+	pcall(function()
+		car.action:FireServer("door", model, true)
+		car.action:FireServer("exit", model)
+	end)
+	while hum.SeatPart and os.clock() - t0 < 1 do RunService.Heartbeat:Wait() end
+	if hum.SeatPart then
+		car.last = "เกมไม่ให้ลงทันที (ใช้แบบปกติ)"
+	else
+		car.last = ("ลงรถใน %.2f วิ"):format(os.clock() - t0)
+		if spot then
+			local t1 = os.clock()
+			while os.clock() - t1 < 0.15 do
+				hrp.CFrame = (model.Parent and model:GetPivot() or pivot) * spot
+				RunService.Heartbeat:Wait()
+			end
+		end
+	end
+	car.busy = false
+end
+local exitConn = game:GetService("ProximityPromptService").PromptTriggered:Connect(function(pp)
+	if not alive() or not e.fastExit or pp.Name ~= "RRGetOut" then return end
+	local at = pp.Parent
+	local chassis = at and at.Name == "PromptAttachment" and at.Parent
+	local model = chassis and chassis.Name == "Chassis" and chassis.Parent
+	if model and model:IsA("Model") then task.spawn(fastExit, model) end
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	pcall(function() exitConn:Disconnect() end)
+end)
+DBG.car = car
+
 -- ------------------------------------------------------------------ noclip (client-side collision off, own character only)
-local RunService = game:GetService("RunService")
 local noclip = {on = false, saved = {}}
 local function noclipRestore()
 	for part, was in pairs(noclip.saved) do
@@ -957,6 +1023,7 @@ BL:Dropdown({Name = "ขโมยอะไร", Multi = false, Required = true, 
 		e.stealWhat = pick == "ทุกอย่าง" and "all" or "gold"; sv()
 	end}, "RRStealWhat")
 BL:Header({Text = "การเคลื่อนที่"})
+BL:Toggle({Name = "ลงรถไว (ไม่รอประตูเปิด)", Default = e.fastExit, Callback = function(v) e.fastExit = v; sv() end}, "RRFastExit")
 local noclipToggle = BL:Toggle({Name = "วิ่งทะลุกำแพง (Noclip)", Default = false, Callback = function(v) noclip.on = v end}, "RRNoclip")
 BL:Keybind({Name = "ปุ่มลัด Noclip", Blacklist = false, Default = Enum.KeyCode.N,
 	Callback = function() pcall(function() noclipToggle:UpdateState(not noclip.on) end) end}, "RRNoclipKey")
@@ -970,6 +1037,8 @@ BR:Header({Text = "ขโมยของ"})
 local stealLbl = BR:Label({Text = "-"})
 BR:Header({Text = "ขโมยล่าสุด"})
 local stealLogLbl = BR:Label({Text = "-"})
+BR:Header({Text = "รถ"})
+local carLbl = BR:Label({Text = "-"})
 
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
@@ -1002,6 +1071,7 @@ task.spawn(function()
 			setText(bagLogLbl, #bag.log > 0 and table.concat(bag.log, "\n") or "-")
 			setText(stealLbl, ("%s\nขโมยสำเร็จ %d ครั้ง"):format(steal.status, steal.got))
 			setText(stealLogLbl, #steal.log > 0 and table.concat(steal.log, "\n") or "-")
+			setText(carLbl, "ลงรถล่าสุด: " .. car.last)
 		end)
 		task.wait(0.5)
 	end
