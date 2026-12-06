@@ -4,7 +4,9 @@
 -- How the game marks people (verified 2026-12-06, ReplicatedStorage.RobRunCharacter.Roles):
 --   Player attribute RRRole = "Police" | "Criminal" | "Civilian" (missing = Civilian). Roles.of(p) is just that.
 --   Character attribute RRState = "Arrested" | "Hidden" | "Surrender" | "Knocked" ; RRCargo ~= nil = carrying cargo.
---   Player attribute RRParty = party id (same id = my party).
+--   Player attribute RRParty = party id (same id = my party). Parties cap at 3 (PartyClient max = 3), so "team" here =
+--   party + Roblox friends (Player:IsFriendsWith, cached) + names picked in the UI -- green in ESP, skipped by
+--   our own shots / punches.
 --   The game's own distances are studs * 0.28 ("m"), so everything here is shown in those metres.
 --
 -- Alarms (PlayerScripts.AlarmClient / AlarmBoxFx):
@@ -63,6 +65,7 @@ local DEFAULTS = {
 	bagAuto = true, bagInstant = true,
 	stealAuto = false, stealInstant = true, stealWhat = "gold",
 	fastExit = true,
+	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
 	antiAfk = true,
@@ -102,6 +105,26 @@ end
 local function inMyParty(p)
 	local mine = plr:GetAttribute("RRParty")
 	return mine ~= nil and mine ~= "" and p:GetAttribute("RRParty") == mine
+end
+if type(e.teamList) ~= "table" then e.teamList = {} end
+local friendCache = {}   -- userId -> true/false (IsFriendsWith yields, so it's looked up off the hot path)
+local function lookupFriend(p)
+	if p == plr or friendCache[p.UserId] ~= nil then return end
+	friendCache[p.UserId] = false
+	task.spawn(function()
+		local ok, f = pcall(plr.IsFriendsWith, plr, p.UserId)
+		friendCache[p.UserId] = ok and f == true
+	end)
+end
+for _, p in ipairs(Players:GetPlayers()) do lookupFriend(p) end
+local friendConn = Players.PlayerAdded:Connect(lookupFriend)
+-- "party" / "friend" / "list" / nil
+local function teamOf(p)
+	if p == plr then return nil end
+	if inMyParty(p) then return "party" end
+	if e.teamList[p.Name:lower()] then return "list" end
+	if e.teamFriends and friendCache[p.UserId] then return "friend" end
+	return nil
 end
 local function hex(c) return ("#%02X%02X%02X"):format(c.R * 255, c.G * 255, c.B * 255) end
 local function myPos()
@@ -302,7 +325,7 @@ end
 local leaveConn = Players.PlayerRemoving:Connect(dropMark)
 
 local function wanted(p)
-	if inMyParty(p) then
+	if teamOf(p) then
 		if e.partyHide then return false end
 		return e.party and "Party" or false
 	end
@@ -493,7 +516,7 @@ local function tick()
 			local root = ch and ch:FindFirstChild("HumanoidRootPart")
 			local r = roleOf(p)
 			local dist = root and (root.Position - here).Magnitude * M
-			local party = inMyParty(p)
+			local party = teamOf(p) ~= nil
 			if dist then
 				counts[r] += 1
 				if (r == "Police" or r == "Criminal") and not party and (not nearest[r] or dist < nearest[r]) then
@@ -537,7 +560,8 @@ local function tick()
 		m.info.Visible = e.info
 		m.info.Position = UDim2.fromOffset(0, e.names and 15 or 0)
 		if e.info then
-			local bits = {(s.kind == "Party" and "ทีม · " or "") .. ROLE_TH[s.role], ("%dm"):format(s.dist // 1)}
+			local tk = s.kind == "Party" and teamOf(s.p)
+			local bits = {(tk == "party" and "ตี้ · " or tk and "ทีม · " or "") .. ROLE_TH[s.role], ("%dm"):format(s.dist // 1)}
 			local stt = STATE_TH[s.ch:GetAttribute("RRState") or ""]
 			if stt then bits[#bits + 1] = stt end
 			if s.ch:GetAttribute("RRCargo") ~= nil then bits[#bits + 1] = "ถือของ" end
@@ -908,20 +932,16 @@ DBG.car = car
 local ff = {blocked = 0}
 local function partyMateOf(inst)
 	if typeof(inst) ~= "Instance" then return nil end
-	local mine = plr:GetAttribute("RRParty")
-	if mine == nil or mine == "" then return nil end
 	for _, p in ipairs(Players:GetPlayers()) do
-		if p ~= plr and p.Character and p:GetAttribute("RRParty") == mine and inst:IsDescendantOf(p.Character) then return p end
+		if p ~= plr and p.Character and inst:IsDescendantOf(p.Character) and teamOf(p) then return p end
 	end
 	return nil
 end
 local function carHasMate(hit)
 	if type(hit) ~= "table" or typeof(hit[1]) ~= "Instance" then return false end
-	local mine = plr:GetAttribute("RRParty")
-	if mine == nil or mine == "" then return false end
 	for _, p in ipairs(Players:GetPlayers()) do
 		local hum = p ~= plr and p.Character and p.Character:FindFirstChildOfClass("Humanoid")
-		if hum and hum.SeatPart and hum.SeatPart:IsDescendantOf(hit[1]) and p:GetAttribute("RRParty") == mine then return true end
+		if hum and hum.SeatPart and hum.SeatPart:IsDescendantOf(hit[1]) and teamOf(p) then return true end
 	end
 	return false
 end
@@ -1080,8 +1100,8 @@ L:Toggle({Name = "เปิด ESP", Default = e.on, Callback = function(v) e.on
 L:Toggle({Name = "ตำรวจ (ฟ้า)", Default = e.police, Callback = function(v) e.police = v; sv() end}, "RRESPPolice")
 L:Toggle({Name = "โจร (แดง)", Default = e.criminal, Callback = function(v) e.criminal = v; sv() end}, "RRESPCriminal")
 L:Toggle({Name = "พลเรือน (เทา)", Default = e.civilian, Callback = function(v) e.civilian = v; sv() end}, "RRESPCivilian")
-L:Toggle({Name = "เพื่อนปาร์ตี้ (เขียว)", Default = e.party, Callback = function(v) e.party = v; sv() end}, "RRESPParty")
-L:Toggle({Name = "ซ่อนเพื่อนปาร์ตี้ทั้งหมด", Default = e.partyHide, Callback = function(v) e.partyHide = v; sv() end}, "RRESPPartyHide")
+L:Toggle({Name = "ทีม: ตี้ + เพื่อน (เขียว)", Default = e.party, Callback = function(v) e.party = v; sv() end}, "RRESPParty")
+L:Toggle({Name = "ซ่อนทีมทั้งหมด", Default = e.partyHide, Callback = function(v) e.partyHide = v; sv() end}, "RRESPPartyHide")
 L:Slider({Name = "ระยะแสดงสูงสุด (m)", Default = e.maxDist, Minimum = 20, Maximum = 1000, DisplayMethod = "Round", Precision = 0,
 	Callback = function(v) e.maxDist = v; sv() end}, "RRESPDist")
 
@@ -1137,9 +1157,54 @@ BL:Dropdown({Name = "ขโมยอะไร", Multi = false, Required = true, 
 		local pick = type(v) == "string" and v or (type(v) == "table" and (v[1] or next(v)))
 		e.stealWhat = pick == "ทุกอย่าง" and "all" or "gold"; sv()
 	end}, "RRStealWhat")
-BL:Header({Text = "ปาร์ตี้"})
-BL:Toggle({Name = "ยิงเพื่อนในตี้ไม่โดน", Default = e.noFriendlyFire, Callback = function(v) e.noFriendlyFire = v; sv() end}, "RRNoFF")
-BL:Label({Text = "กระสุนของเราที่โดนเพื่อนในตี้ (หรือรถที่เพื่อนนั่ง) จะไม่นับ\nเพื่อนต้องรันสคริปต์นี้ด้วย ถึงจะยิงเราไม่โดน · หมัด/ระเบิด กันไม่ได้"})
+BL:Header({Text = "ทีม (ตี้ได้แค่ 3 คน → นับเพื่อนนอกตี้ด้วย)"})
+BL:Toggle({Name = "นับเพื่อน Roblox เป็นทีม", Default = e.teamFriends, Callback = function(v) e.teamFriends = v; sv() end}, "RRTeamFriends")
+local function otherNames()
+	local t = {}
+	for _, p in ipairs(Players:GetPlayers()) do if p ~= plr then t[#t + 1] = p.Name end end
+	table.sort(t, function(a, b) return a:lower() < b:lower() end)
+	return t
+end
+local function pickedNames(v)
+	local out = {}
+	for k, on in pairs(type(v) == "table" and v or {}) do
+		local name = type(k) == "number" and on or (on and k)
+		if type(name) == "string" then out[#out + 1] = name end
+	end
+	return out
+end
+local teamNamesNow = otherNames()
+local teamDrop = BL:Dropdown({Name = "เพิ่มคนในเซิร์ฟเป็นทีม (ชื่อผู้ใช้)", Multi = true, Required = false, Options = teamNamesNow,
+	Default = (function() local d = {} for _, n in ipairs(teamNamesNow) do if e.teamList[n:lower()] then d[#d + 1] = n end end return d end)(),
+	Callback = function(v)
+		local on = {}
+		for _, n in ipairs(pickedNames(v)) do on[n:lower()] = true end
+		-- only touch names that are in the list right now; picks of people who left stay saved
+		for _, n in ipairs(teamNamesNow) do e.teamList[n:lower()] = on[n:lower()] or nil end
+		sv()
+	end}, "RRTeamList")
+local function refreshTeamDrop()
+	restoreCaps()
+	pcall(function()
+		teamNamesNow = otherNames()
+		teamDrop:ClearOptions()
+		teamDrop:InsertOptions(teamNamesNow)
+		local sel = {}
+		for _, n in ipairs(teamNamesNow) do if e.teamList[n:lower()] then sel[#sel + 1] = n end end
+		teamDrop:UpdateSelection(sel)
+	end)
+end
+local dropConns = {
+	Players.PlayerAdded:Connect(function() task.wait(1); refreshTeamDrop() end),
+	Players.PlayerRemoving:Connect(function() task.defer(refreshTeamDrop) end),
+}
+task.spawn(function()
+	while alive() do task.wait(1) end
+	for _, c in ipairs(dropConns) do pcall(function() c:Disconnect() end) end
+	pcall(function() friendConn:Disconnect() end)
+end)
+BL:Toggle({Name = "ยิง/ต่อยทีมไม่โดน", Default = e.noFriendlyFire, Callback = function(v) e.noFriendlyFire = v; sv() end}, "RRNoFF")
+BL:Label({Text = "ทีมเห็นกันเป็นสีเขียว · กระสุน/หมัดของเราที่โดนทีมจะไม่นับ\nทุกคนในทีมต้องรันสคริปต์นี้ด้วย ถึงจะเห็นกัน/ยิงกันไม่โดนทั้งสองฝั่ง · ระเบิดกันไม่ได้"})
 BL:Header({Text = "การเคลื่อนที่"})
 BL:Toggle({Name = "ลงรถไว (ไม่รอประตูเปิด)", Default = e.fastExit, Callback = function(v) e.fastExit = v; sv() end}, "RRFastExit")
 local noclipToggle = BL:Toggle({Name = "วิ่งทะลุกำแพง (Noclip)", Default = false, Callback = function(v) noclip.on = v end}, "RRNoclip")
@@ -1157,7 +1222,7 @@ BR:Header({Text = "ขโมยล่าสุด"})
 local stealLogLbl = BR:Label({Text = "-"})
 BR:Header({Text = "รถ"})
 local carLbl = BR:Label({Text = "-"})
-BR:Header({Text = "ปาร์ตี้"})
+BR:Header({Text = "ทีม"})
 local ffLbl = BR:Label({Text = "-"})
 
 local S = Tabs.Settings:Section({Side = "Left"})
@@ -1193,11 +1258,13 @@ task.spawn(function()
 			setText(stealLogLbl, #steal.log > 0 and table.concat(steal.log, "\n") or "-")
 			setText(carLbl, "ลงรถล่าสุด: " .. car.last)
 			do
-				local mine, mates = plr:GetAttribute("RRParty"), {}
+				local TAG = {party = "ตี้", friend = "เพื่อน Roblox", list = "เลือกเอง"}
+				local mates = {}
 				for _, p in ipairs(Players:GetPlayers()) do
-					if p ~= plr and mine and mine ~= "" and p:GetAttribute("RRParty") == mine then mates[#mates + 1] = p.DisplayName end
+					local t = teamOf(p)
+					if t then mates[#mates + 1] = ("%s (%s)"):format(p.DisplayName, TAG[t]) end
 				end
-				setText(ffLbl, ("เพื่อนในตี้: %s\nกันกระสุนโดนเพื่อนไปแล้ว %d นัด"):format(#mates > 0 and table.concat(mates, ", ") or "ไม่มี", ff.blocked))
+				setText(ffLbl, ("ทีมในเซิร์ฟนี้: %s\nกันกระสุน/หมัดโดนทีมไปแล้ว %d ครั้ง"):format(#mates > 0 and table.concat(mates, ", ") or "ไม่มี", ff.blocked))
 			end
 		end)
 		task.wait(0.5)
