@@ -1127,7 +1127,7 @@ L:Toggle({Name = "โจร (แดง)", Default = e.criminal, Callback = funct
 L:Toggle({Name = "พลเรือน (เทา)", Default = e.civilian, Callback = function(v) e.civilian = v; sv() end}, "RRESPCivilian")
 L:Toggle({Name = "ทีม: ตี้ + เพื่อน (เขียว)", Default = e.party, Callback = function(v) e.party = v; sv() end}, "RRESPParty")
 L:Toggle({Name = "ซ่อนทีมทั้งหมด", Default = e.partyHide, Callback = function(v) e.partyHide = v; sv() end}, "RRESPPartyHide")
-L:Slider({Name = "ระยะแสดงสูงสุด (m)", Default = e.maxDist, Minimum = 20, Maximum = 1000, DisplayMethod = "Round", Precision = 0,
+L:Slider({Name = "ระยะแสดงสูงสุด (m)", Default = e.maxDist, Minimum = 20, Maximum = 2500, DisplayMethod = "Round", Precision = 0,
 	Callback = function(v) e.maxDist = v; sv() end}, "RRESPDist")
 
 local R = Tabs.ESP:Section({Side = "Right"})
