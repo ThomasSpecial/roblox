@@ -70,6 +70,7 @@ local DEFAULTS = {
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
 	espCashDirty = false, espCashBank = false,
+	espGold = true, goldHud = true,
 	antiAfk = true,
 }
 local e = {}
@@ -92,6 +93,7 @@ local COLORS = {
 	Alarm = Color3.fromRGB(255, 170, 40),
 	Off = Color3.fromRGB(150, 150, 150),
 	DeathBag = Color3.fromRGB(255, 215, 70),
+	Gold = Color3.fromRGB(255, 190, 40),
 	MoneyBag = Color3.fromRGB(110, 235, 120),
 	Cargo = Color3.fromRGB(200, 160, 255),
 }
@@ -176,6 +178,39 @@ do
 	pad.PaddingRight = UDim.new(0, 10)
 	pad.Parent = hud
 	Instance.new("UICorner", hud).CornerRadius = UDim.new(0, 6)
+end
+
+-- gold timer panel (left edge, under the party list)
+local goldHud = Instance.new("TextLabel")
+goldHud.Position = UDim2.new(0, 12, 0, 330)
+goldHud.Size = UDim2.fromOffset(0, 0)
+goldHud.AutomaticSize = Enum.AutomaticSize.XY
+goldHud.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+goldHud.BackgroundTransparency = 0.3
+goldHud.TextColor3 = Color3.new(1, 1, 1)
+goldHud.Font = Enum.Font.GothamMedium
+goldHud.TextSize = 13
+goldHud.TextXAlignment = Enum.TextXAlignment.Left
+goldHud.RichText = true
+goldHud.LineHeight = 1.15
+goldHud.Visible = false
+goldHud.Text = ""
+goldHud.Parent = screen
+do
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.Parent = goldHud
+	Instance.new("UICorner", goldHud).CornerRadius = UDim.new(0, 6)
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 3, 1, 0)
+	bar.Position = UDim2.fromOffset(-10, -6)
+	bar.Size = UDim2.new(0, 3, 1, 12)
+	bar.BorderSizePixel = 0
+	bar.BackgroundColor3 = Color3.fromRGB(255, 190, 40)
+	bar.Parent = goldHud
 end
 
 -- ------------------------------------------------------------------ toasts (right side, newest on top)
@@ -439,6 +474,7 @@ local function cargoName(model)
 	end
 	return tostring(model:GetAttribute("Cargo") or model.Name)
 end
+local goldCache = {at = 0, list = {}}
 local function itemTick(here)
 	local seen = {}
 	local function show(inst, adornee, title, sub, col, d)
@@ -504,6 +540,64 @@ local function itemTick(here)
 				g.money and COLORS.MoneyBag or COLORS.Cargo, g.d)
 		end
 	end
+	-- gold: Node attr bank_gold (vault piles, RRLevel/RRLevels steals left) / lootobj_gold (single bar).
+	-- RREmptyUntil = server time the node refills.
+	local goldInfo = {bank = 0, bankReady = 0, bankNext = nil, bar = 0, barReady = 0, barNext = nil, near = nil}
+	if e.on and (e.espGold or e.goldHud) then
+		if os.clock() - goldCache.at > 3 then   -- 500+ loot nodes in the city; rescan the gold ones every 3 s
+			goldCache.at = os.clock()
+			table.clear(goldCache.list)
+			for _, n in ipairs(CS:GetTagged("RRLootNode")) do
+				if tostring(n:GetAttribute("Node") or ""):find("gold") then goldCache.list[#goldCache.list + 1] = n end
+			end
+		end
+		for _, n in ipairs(goldCache.list) do
+			local kind = tostring(n:GetAttribute("Node") or "")
+			if n.Parent and kind:find("gold") then
+				local at = n:FindFirstChild("RRLootPromptAt")
+				local pos = at and at:IsA("Attachment") and at.WorldPosition or (at and at:IsA("BasePart") and at.Position)
+					or (n:IsA("BasePart") and n.Position) or (n:IsA("Model") and n:GetPivot().Position)
+				local lvl, lvls = n:GetAttribute("RRLevel"), n:GetAttribute("RRLevels")
+				local left = (n:GetAttribute("RREmptyUntil") or 0) - now
+				local ready = (lvl ~= nil and lvl > 0) or left <= 0
+				local bank = kind == "bank_gold"
+				local k = bank and "bank" or "bar"
+				goldInfo[k] += 1
+				if ready then
+					goldInfo[k .. "Ready"] += 1
+				elseif not goldInfo[k .. "Next"] or left < goldInfo[k .. "Next"] then
+					goldInfo[k .. "Next"] = left
+				end
+				if pos then
+					local d = (pos - here).Magnitude * M
+					if not goldInfo.near or d < goldInfo.near then goldInfo.near = d end
+					if e.espGold and d <= e.itemDist then
+						local title = ready and ((lvl and lvls) and ("ทอง %d/%d"):format(lvl > 0 and lvl or lvls, lvls) or "ทอง พร้อม")
+							or ("ทอง %d:%02d"):format(left // 60, left % 60 // 1)
+						show(n, at or n, title, ("%dm%s"):format(d // 1, ready and "" or " · รอเกิด"),
+							ready and COLORS.Gold or COLORS.Off, d)
+					end
+				end
+			end
+		end
+	end
+	goldHud.Visible = e.on and e.goldHud and (goldInfo.bank + goldInfo.bar) > 0
+	if goldHud.Visible then
+		local function line(name, total, ready, nxt)
+			if total == 0 then return nil end
+			local t = ('<font color="#FFBE28"><b>%s</b></font>  พร้อม %d/%d'):format(name, ready, total)
+			if nxt then
+				t ..= ('  ·  กองถัดไป <b>%d:%02d</b>'):format(nxt // 60, nxt % 60 // 1)
+			end
+			return t
+		end
+		local lines = {}
+		lines[#lines + 1] = line("ทองธนาคาร", goldInfo.bank, goldInfo.bankReady, goldInfo.bankNext)
+		lines[#lines + 1] = line("ทองแท่ง", goldInfo.bar, goldInfo.barReady, goldInfo.barNext)
+		if goldInfo.near then lines[#lines + 1] = ('<font color="#B4B4B4">ใกล้สุด %dm</font>'):format(goldInfo.near // 1) end
+		goldHud.Text = table.concat(lines, "\n")
+	end
+
 	for inst, bb in pairs(items) do
 		if not seen[inst] then
 			if not inst.Parent then items[inst] = nil; pcall(function() bb:Destroy() end) else bb.Enabled = false end
@@ -1140,6 +1234,8 @@ R:Toggle({Name = "เงินสกปรก (เหลือง)", Default = e
 R:Toggle({Name = "เงินสะอาด / ธนาคาร (ขาว)", Default = e.espCashBank, Callback = function(v) e.espCashBank = v; sv() end}, "RRESPCashBank")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
+R:Toggle({Name = "ทอง: ป้ายเวลาเกิดที่กองทอง", Default = e.espGold, Callback = function(v) e.espGold = v; sv() end}, "RRESPGold")
+R:Toggle({Name = "ทอง: กล่องเวลาเกิดบนจอ (ซ้าย)", Default = e.goldHud, Callback = function(v) e.goldHud = v; sv() end}, "RRESPGoldHud")
 R:Toggle({Name = "กระเป๋าศพ (เหลือง · มีเวลาหาย)", Default = e.espDeathBag, Callback = function(v) e.espDeathBag = v; sv() end}, "RRESPDeathBag")
 R:Toggle({Name = "กระเป๋าเงินธนาคาร (เขียว)", Default = e.espMoneyBag, Callback = function(v) e.espMoneyBag = v; sv() end}, "RRESPMoneyBag")
 R:Toggle({Name = "Cargo อื่นๆ (ม่วง · กล่อง/กระเป๋าเดินทาง)", Default = e.espCargo, Callback = function(v) e.espCargo = v; sv() end}, "RRESPCargo")
