@@ -99,17 +99,26 @@ local function myPos()
 end
 
 restoreCaps()
-local guiRoot = (gethui and gethui()) or game:GetService("CoreGui")
+-- gethui (Real, Wave...) > CoreGui > PlayerGui: weaker executors can't parent into CoreGui and would die here
+local function parentGui(inst)
+	local roots = {}
+	if gethui then pcall(function() roots[#roots + 1] = gethui() end) end
+	pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+	roots[#roots + 1] = plr:WaitForChild("PlayerGui")
+	for _, r in ipairs(roots) do
+		if pcall(function() inst.Parent = r end) and inst.Parent == r then return r end
+	end
+end
 local holder = Instance.new("Folder")
 holder.Name = "RRESP_" .. G
-holder.Parent = guiRoot
+parentGui(holder)
 
 local screen = Instance.new("ScreenGui")
 screen.Name = "RRESPHud_" .. G
 screen.ResetOnSpawn = false
 screen.IgnoreGuiInset = true
 screen.DisplayOrder = 5
-screen.Parent = guiRoot
+parentGui(screen)
 
 -- counter pill, right under the compass (the game's own alarm banner sits at y=104)
 local hud = Instance.new("TextLabel")
