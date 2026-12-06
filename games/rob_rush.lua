@@ -65,7 +65,7 @@ local DEFAULTS = {
 	alarmOn = true, alarmSound = true, alarmBoxes = true, boxDist = 60,
 	copNear = true, copDist = 30,
 	bagAuto = true, bagInstant = true,
-	stealAuto = false, stealInstant = true, stealWhat = "gold", stealWalk = false, stealWalkDist = 20,
+	stealAuto = false, stealInstant = true, stealWhat = "gold", stealWalk = false, stealWalkDist = 20, stealFast = true,
 	fastExit = true,
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
@@ -993,6 +993,7 @@ task.spawn(function()
 			continue
 		end
 		steal.walk.node = nil
+		if e.stealFast then steal.status = "แย่ง " .. best.pp.ObjectText .. " (โหมดไว)"; continue end
 		if steal.tried[best.node] and os.clock() - steal.tried[best.node] < 0.8 then continue end
 		steal.tried[best.node] = os.clock()
 		steal.status = "ขโมย " .. best.pp.ObjectText
@@ -1008,6 +1009,47 @@ task.spawn(function()
 	end
 	if stealEvConn then pcall(function() stealEvConn:Disconnect() end) end
 	unpatchAll()
+end)
+-- fast mode: every frame, for wanted nodes already within reach --
+--   * fires the moment the prompt is enabled (no 0.15 s poll, no 0.8 s per-node cooldown)
+--   * at RREmptyUntil (server clock) it fires before the "enabled" replication arrives, then retries every
+--     0.1 s for 1.5 s -- saves the one-way ping that the server's Enabled=true takes to reach us
+--   * multi-level piles (bank gold 3/3) get re-fired right after each success
+local fast = {list = {}, scan = 0, last = {}, pre = {}}
+local fastConn = RunService.Heartbeat:Connect(function()
+	if not alive() or not (e.stealAuto and e.stealFast) then return end
+	local ch = plr.Character
+	local root = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 or ch:GetAttribute("RRState") or roleOf(plr) ~= "Criminal" then return end
+	local clock = os.clock()
+	if clock - fast.scan > 1 then
+		fast.scan = clock
+		table.clear(fast.list)
+		for _, l in ipairs(lootPrompts()) do
+			if wantSteal(l.node, l.pp) and (l.at.WorldPosition - root.Position).Magnitude < 40 then fast.list[#fast.list + 1] = l end
+		end
+	end
+	local now = workspace:GetServerTimeNow()
+	for _, l in ipairs(fast.list) do
+		local pp, node = l.pp, l.node
+		if pp.Parent and (l.at.WorldPosition - root.Position).Magnitude <= (pp:GetAttribute("RRBaseDist") or 6) - 0.2 then
+			local refill = node:GetAttribute("RREmptyUntil")
+			local early = not pp.Enabled and type(refill) == "number" and now >= refill - 0.05 and now < refill + 1.5
+			if (pp.Enabled or early) and clock - (fast.last[node] or 0) >= 0.1 then
+				fast.last[node] = clock
+				local was = pp.Enabled
+				if early then pp.Enabled = true end
+				steal.lastTry = clock
+				trigger(pp, true)
+				if early and pp.Enabled and not was then pp.Enabled = false end
+			end
+		end
+	end
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	pcall(function() fastConn:Disconnect() end)
 end)
 DBG.steal, DBG.bag = steal, bag
 
@@ -1300,6 +1342,7 @@ BL:Label({Text = "ตำรวจ = Confiscate (ยึด) · โจร = Open �
 BL:Header({Text = "ขโมยของ (โจร)"})
 BL:Toggle({Name = "Instant Steal (กด E ได้ทันที ไม่ต้องค้าง)", Default = e.stealInstant, Callback = function(v) e.stealInstant = v; sv() end}, "RRStealInstant")
 BL:Toggle({Name = "Auto Steal เมื่อเดินถึง", Default = e.stealAuto, Callback = function(v) e.stealAuto = v; sv() end}, "RRStealAuto")
+BL:Toggle({Name = "โหมดไว (แย่งของ · กดทุกเฟรม + กดดักตอนเกิด)", Default = e.stealFast, Callback = function(v) e.stealFast = v; sv() end}, "RRStealFast")
 BL:Toggle({Name = "เดินไปเก็บเองเมื่ออยู่ในระยะ (ต้องเปิด Auto Steal)", Default = e.stealWalk, Callback = function(v) e.stealWalk = v; sv() end}, "RRStealWalk")
 BL:Slider({Name = "ระยะเดินไปเก็บ (m)", Default = e.stealWalkDist, Minimum = 3, Maximum = 60, DisplayMethod = "Round", Precision = 0,
 	Callback = function(v) e.stealWalkDist = v; sv() end}, "RRStealWalkDist")
