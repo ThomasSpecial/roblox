@@ -69,7 +69,7 @@ local DEFAULTS = {
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
-	espDirty = true, espBank = true,
+	espCashDirty = false, espCashBank = false,
 	antiAfk = true,
 }
 local e = {}
@@ -565,7 +565,7 @@ local function tick()
 		m.hl.FillTransparency = e.fill and 0.8 or 1
 		m.hl.Enabled = e.outline and i <= MAX_OUTLINES
 		m.bb.Adornee = s.ch:FindFirstChild("Head") or s.root
-		m.bb.Enabled = e.names or e.info or e.espDirty or e.espBank
+		m.bb.Enabled = e.names or e.info or e.espCashDirty or e.espCashBank
 		m.name.Visible = e.names
 		m.name.Text = s.p.DisplayName
 		m.name.TextColor3 = col
@@ -580,15 +580,15 @@ local function tick()
 			m.info.Text = table.concat(bits, " · ")
 		end
 		local dirty, bank = tonumber(s.p:GetAttribute("RRDirtyCash")) or 0, tonumber(s.p:GetAttribute("RRCash")) or 0
-		if not e.espDirty then dirty = 0 end
-		if not e.espBank then bank = 0 end
+		if not e.espCashDirty then dirty = 0 end
+		if not e.espCashBank then bank = 0 end
 		m.money.Visible = dirty > 0 or bank > 0
 		if m.money.Visible then
 			local y = (e.names and 15 or 0) + (e.info and 13 or 0)
 			m.money.Position = UDim2.fromOffset(0, y)
 			local bits = {}
-			if dirty > 0 then bits[#bits + 1] = ('<font color="#F2F2F2">%s$</font>'):format(fmtMoney(dirty)) end
-			if bank > 0 then bits[#bits + 1] = ('<font color="#FFC83C">%s$</font>'):format(fmtMoney(bank)) end
+			if dirty > 0 then bits[#bits + 1] = ('<font color="#FFC83C">%s$</font>'):format(fmtMoney(dirty)) end
+			if bank > 0 then bits[#bits + 1] = ('<font color="#F2F2F2">%s$</font>'):format(fmtMoney(bank)) end
 			m.money.Text = table.concat(bits, "  ")
 		end
 		local fade = math.clamp((s.dist - 40) / math.max(e.maxDist - 40, 1), 0, 1) * 0.45
@@ -1136,8 +1136,8 @@ R:Toggle({Name = "เส้นขอบตัว", Default = e.outline, Callback
 R:Toggle({Name = "ทึบสีจางๆ ทั้งตัว", Default = e.fill, Callback = function(v) e.fill = v; sv() end}, "RRESPFill")
 R:Toggle({Name = "ชื่อ", Default = e.names, Callback = function(v) e.names = v; sv() end}, "RRESPNames")
 R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default = e.info, Callback = function(v) e.info = v; sv() end}, "RRESPInfo")
-R:Toggle({Name = "เงินสกปรก (ขาว)", Default = e.espDirty, Callback = function(v) e.espDirty = v; sv() end}, "RRESPDirty")
-R:Toggle({Name = "เงินธนาคาร (เหลือง)", Default = e.espBank, Callback = function(v) e.espBank = v; sv() end}, "RRESPBank")
+R:Toggle({Name = "เงินสกปรก (เหลือง)", Default = e.espCashDirty, Callback = function(v) e.espCashDirty = v; sv() end}, "RRESPCashDirty")
+R:Toggle({Name = "เงินสะอาด / ธนาคาร (ขาว)", Default = e.espCashBank, Callback = function(v) e.espCashBank = v; sv() end}, "RRESPCashBank")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
 R:Toggle({Name = "กระเป๋าศพ (เหลือง · มีเวลาหาย)", Default = e.espDeathBag, Callback = function(v) e.espDeathBag = v; sv() end}, "RRESPDeathBag")
