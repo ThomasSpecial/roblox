@@ -48,6 +48,7 @@ local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local HS = game:GetService("HttpService")
 local CS = game:GetService("CollectionService")
+local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local plr = Players.LocalPlayer
 
@@ -64,7 +65,7 @@ local DEFAULTS = {
 	alarmOn = true, alarmSound = true, alarmBoxes = true, boxDist = 60,
 	copNear = true, copDist = 30,
 	bagAuto = true, bagInstant = true,
-	stealAuto = false, stealInstant = true, stealWhat = "gold",
+	stealAuto = false, stealInstant = true, stealWhat = "gold", stealWalk = false, stealWalkDist = 20,
 	fastExit = true,
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
@@ -881,7 +882,7 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------------ instant / auto steal (loot nodes)
-local steal = {status = "-", got = 0, log = {}, tried = {}, patched = {}, lastTry = nil}
+local steal = {status = "-", got = 0, log = {}, tried = {}, patched = {}, lastTry = nil, walk = {skip = {}}}
 local function stealLog(line)
 	table.insert(steal.log, 1, os.date("%H:%M:%S") .. "  " .. line)
 	while #steal.log > 6 do table.remove(steal.log) end
@@ -964,9 +965,34 @@ task.spawn(function()
 		if not best then steal.status = "ไม่มีของให้ขโมยในแมพตอนนี้"; continue end
 		local reach = best.pp:GetAttribute("RRBaseDist") or 6
 		if bestD > reach - 0.3 then
-			steal.status = ("%s ใกล้สุด %.1fm · เดินเข้าไปใกล้ ~1.5m"):format(best.pp.ObjectText, bestD * M)
+			-- The server checks distance (~6 studs), so "far" stealing = walk there by itself.
+			-- Only when: toggle on, within the walk range, not in a seat, and the player isn't steering (WASD/arrows).
+			local w = steal.walk
+			local steering = false
+			for _, k in ipairs({"W", "A", "S", "D", "Up", "Down", "Left", "Right", "Space"}) do
+				if UIS:IsKeyDown(Enum.KeyCode[k]) then steering = true break end
+			end
+			local blocked = w.skip[best.node] and os.clock() < w.skip[best.node]
+			if e.stealWalk and bestD * M <= e.stealWalkDist and not hum.SeatPart and not steering and not blocked then
+				if w.node ~= best.node then w.node, w.since, w.bestD = best.node, os.clock(), bestD end
+				if bestD < w.bestD - 0.5 then w.bestD, w.since = bestD, os.clock() end
+				if os.clock() - w.since > 2.5 then   -- no progress for 2.5 s: wall / locked door in the way
+					w.skip[best.node] = os.clock() + 15
+					w.node = nil
+					hum:Move(Vector3.zero)
+					stealLog(("เดินไป %s ไม่ถึง (ติดอะไรอยู่) ข้ามไป 15 วิ"):format(best.pp.ObjectText))
+				else
+					hum:MoveTo(best.at.WorldPosition)
+					steal.status = ("เดินไปเก็บ %s · %.1fm"):format(best.pp.ObjectText, bestD * M)
+				end
+			else
+				if w.node then w.node = nil end
+				steal.status = ("%s ใกล้สุด %.1fm · %s"):format(best.pp.ObjectText, bestD * M,
+					e.stealWalk and (steering and "ปล่อยปุ่มเดิน สคริปต์จะเดินไปเอง" or blocked and "เดินไปไม่ถึง รออีกสักพัก" or ("ไกลกว่า %dm"):format(e.stealWalkDist)) or "เดินเข้าไปใกล้ ~1.5m")
+			end
 			continue
 		end
+		steal.walk.node = nil
 		if steal.tried[best.node] and os.clock() - steal.tried[best.node] < 0.8 then continue end
 		steal.tried[best.node] = os.clock()
 		steal.status = "ขโมย " .. best.pp.ObjectText
@@ -1274,6 +1300,9 @@ BL:Label({Text = "ตำรวจ = Confiscate (ยึด) · โจร = Open �
 BL:Header({Text = "ขโมยของ (โจร)"})
 BL:Toggle({Name = "Instant Steal (กด E ได้ทันที ไม่ต้องค้าง)", Default = e.stealInstant, Callback = function(v) e.stealInstant = v; sv() end}, "RRStealInstant")
 BL:Toggle({Name = "Auto Steal เมื่อเดินถึง", Default = e.stealAuto, Callback = function(v) e.stealAuto = v; sv() end}, "RRStealAuto")
+BL:Toggle({Name = "เดินไปเก็บเองเมื่ออยู่ในระยะ (ต้องเปิด Auto Steal)", Default = e.stealWalk, Callback = function(v) e.stealWalk = v; sv() end}, "RRStealWalk")
+BL:Slider({Name = "ระยะเดินไปเก็บ (m)", Default = e.stealWalkDist, Minimum = 3, Maximum = 60, DisplayMethod = "Round", Precision = 0,
+	Callback = function(v) e.stealWalkDist = v; sv() end}, "RRStealWalkDist")
 BL:Dropdown({Name = "ขโมยอะไร", Multi = false, Required = true, Options = {"ทองเท่านั้น", "ทุกอย่าง"},
 	Default = e.stealWhat == "all" and 2 or 1,
 	Callback = function(v)
