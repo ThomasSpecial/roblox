@@ -1,0 +1,1003 @@
+-- Rob Rush (Looty Sands 106029229464386 / Looty Bay) -- ESP แยกตำรวจ / โจร / พลเรือน + แจ้งเตือนสัญญาณกันขโมย.
+-- MacLib window, RightShift toggles it, settings persist (RobRush/esp_<userId>.json).
+--
+-- How the game marks people (verified 2026-12-06, ReplicatedStorage.RobRunCharacter.Roles):
+--   Player attribute RRRole = "Police" | "Criminal" | "Civilian" (missing = Civilian). Roles.of(p) is just that.
+--   Character attribute RRState = "Arrested" | "Hidden" | "Surrender" | "Knocked" ; RRCargo ~= nil = carrying cargo.
+--   Player attribute RRParty = party id (same id = my party).
+--   The game's own distances are studs * 0.28 ("m"), so everything here is shown in those metres.
+--
+-- Alarms (PlayerScripts.AlarmClient / AlarmBoxFx):
+--   LocalPlayer attribute RRAlarmAt = server time (workspace:GetServerTimeNow) the alarm goes off -> "ALARMS GO OFF IN".
+--   RobRunCharacter.CharacterEvent OnClientEvent:
+--     ("alarmwent")              my alarm went off -> "THE POLICE ARE COMING"
+--     ("alarmcall", pos, place)  police only: an alarm rang at pos (place = store key)
+--   Alarm boxes: BaseParts tagged "RRAlarmBox" (city only); attribute RRAlarmOffUntil present = box broken / off.
+--
+-- Death bags (a criminal died): workspace.RRDeathBags.DeathBag (MeshPart, RRDeathBag=true, RRBagUntil = despawn
+--   server time). Two prompts, the game zeroes MaxActivationDistance for the wrong role (RoleClient.applyPrompt):
+--     RRBagArrestAt.RRBagArrest  "Confiscate Bag"  RRForRole=Police, HoldDuration 6, range 6 studs
+--     RRLootPromptAt.RRLootPrompt "Open Bag"       RRForRole=Civilian,Criminal, RRNeedCriminal, hold 0
+--   Open -> server sends Inventory ("container", bag, ..., encoded) -> the window's "Take all" (0.6 s UI hold)
+--   is Inventory:FireServer("takeall", bag).
+-- Loot nodes (tag RRLootNode, e.g. RRInteract.heist.LootNode_BankGold_4.Hitbox): prompt RRLootPromptAt.RRLootPrompt
+--   "Steal Gold" HoldDuration = RRHoldTime (bank gold 6.75 s, gold bar 1.5 s), range RRBaseDist 6 studs, Criminal only.
+--   Node attrs: Node = bank_gold / lootobj_gold ..., RRLevels / RRLevel = steals left, RREmptyUntil = refill time.
+--   Inventory OnClientEvent ("loot", {itemKeys}, cash, full) = what went into the bag; ("full") = bag full.
+-- Cargo: workspace.RRCargo.Cargo_<key> Models (attr Cargo = bank_cash_bag / weapon_box / equip_common / suitcase_3 ...),
+--   prompts "Take Cargo" / "Confiscate Cargo"; ObjectText is the display name ("Bank Money Bag").
+
+getgenv().__RRESP = (getgenv().__RRESP or 0) + 1
+local G = getgenv().__RRESP
+pcall(function() if getgenv().__RRESPW then getgenv().__RRESPW:Unload() end end)
+local function alive() return getgenv().__RRESP == G end
+local function restoreCaps() pcall(function() if setthreadidentity then setthreadidentity(8) end end) end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HS = game:GetService("HttpService")
+local CS = game:GetService("CollectionService")
+local plr = Players.LocalPlayer
+
+local M = 0.28   -- game metres per stud
+
+-- ------------------------------------------------------------------ settings
+local SF = ("RobRush/esp_%d.json"):format(plr.UserId)
+local DEFAULTS = {
+	v = 2,
+	on = true, police = true, criminal = true, civilian = false,
+	party = true, partyHide = false,
+	outline = true, fill = false, names = true, info = true, hud = true,
+	maxDist = 250,
+	alarmOn = true, alarmSound = true, alarmBoxes = true, boxDist = 60,
+	copNear = true, copDist = 30,
+	bagAuto = true, bagInstant = true,
+	stealAuto = false, stealInstant = true, stealWhat = "gold",
+	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
+	antiAfk = true,
+}
+local e = {}
+pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
+if e.v ~= 2 then e.maxDist = nil; e.v = 2 end   -- v1 stored studs
+for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
+local function sv()
+	pcall(function()
+		if makefolder and not isfolder("RobRush") then makefolder("RobRush") end
+		writefile(SF, HS:JSONEncode(e))
+	end)
+end
+
+-- ------------------------------------------------------------------ look
+local COLORS = {
+	Police = Color3.fromRGB(62, 170, 255),
+	Criminal = Color3.fromRGB(255, 72, 72),
+	Civilian = Color3.fromRGB(190, 190, 190),
+	Party = Color3.fromRGB(90, 230, 130),
+	Alarm = Color3.fromRGB(255, 170, 40),
+	Off = Color3.fromRGB(150, 150, 150),
+	DeathBag = Color3.fromRGB(255, 215, 70),
+	MoneyBag = Color3.fromRGB(110, 235, 120),
+	Cargo = Color3.fromRGB(200, 160, 255),
+}
+local ROLE_TH = {Police = "ตำรวจ", Criminal = "โจร", Civilian = "พลเรือน"}
+local STATE_TH = {Arrested = "ถูกจับ", Hidden = "ซ่อนตัว", Surrender = "ยอมแพ้", Knocked = "ล้ม"}
+local MAX_OUTLINES = 30
+
+local function roleOf(p)
+	local r = p:GetAttribute("RRRole")
+	if r == "Police" or r == "Criminal" then return r end
+	return "Civilian"
+end
+local function inMyParty(p)
+	local mine = plr:GetAttribute("RRParty")
+	return mine ~= nil and mine ~= "" and p:GetAttribute("RRParty") == mine
+end
+local function hex(c) return ("#%02X%02X%02X"):format(c.R * 255, c.G * 255, c.B * 255) end
+local function myPos()
+	local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	return root and root.Position or workspace.CurrentCamera.CFrame.Position
+end
+
+restoreCaps()
+local guiRoot = (gethui and gethui()) or game:GetService("CoreGui")
+local holder = Instance.new("Folder")
+holder.Name = "RRESP_" .. G
+holder.Parent = guiRoot
+
+local screen = Instance.new("ScreenGui")
+screen.Name = "RRESPHud_" .. G
+screen.ResetOnSpawn = false
+screen.IgnoreGuiInset = true
+screen.DisplayOrder = 5
+screen.Parent = guiRoot
+
+-- counter pill, right under the compass (the game's own alarm banner sits at y=104)
+local hud = Instance.new("TextLabel")
+hud.AnchorPoint = Vector2.new(0.5, 0)
+hud.Position = UDim2.new(0.5, 0, 0, 80)
+hud.Size = UDim2.fromOffset(0, 22)
+hud.AutomaticSize = Enum.AutomaticSize.X
+hud.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+hud.BackgroundTransparency = 0.35
+hud.TextColor3 = Color3.new(1, 1, 1)
+hud.Font = Enum.Font.GothamMedium
+hud.TextSize = 13
+hud.RichText = true
+hud.Text = ""
+hud.Parent = screen
+do
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = hud
+	Instance.new("UICorner", hud).CornerRadius = UDim.new(0, 6)
+end
+
+-- ------------------------------------------------------------------ toasts (right side, newest on top)
+local toastBox = Instance.new("Frame")
+toastBox.AnchorPoint = Vector2.new(1, 0)
+toastBox.Position = UDim2.new(1, -16, 0, 170)
+toastBox.Size = UDim2.fromOffset(270, 400)
+toastBox.BackgroundTransparency = 1
+toastBox.Parent = screen
+do
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = toastBox
+end
+
+local toasts = {}   -- key -> {frame, title, body, till}
+local order = 0
+local function toast(key, title, body, color, seconds)
+	restoreCaps()
+	local t = toasts[key]
+	if not t then
+		local f = Instance.new("Frame")
+		f.Size = UDim2.new(1, 0, 0, 0)
+		f.AutomaticSize = Enum.AutomaticSize.Y
+		f.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+		f.BackgroundTransparency = 0.15
+		Instance.new("UICorner", f).CornerRadius = UDim.new(0, 6)
+		local bar = Instance.new("Frame")
+		bar.Size = UDim2.new(0, 3, 1, 0)
+		bar.BorderSizePixel = 0
+		bar.Parent = f
+		local inner = Instance.new("Frame")
+		inner.BackgroundTransparency = 1
+		inner.Position = UDim2.fromOffset(12, 0)
+		inner.Size = UDim2.new(1, -22, 0, 0)
+		inner.AutomaticSize = Enum.AutomaticSize.Y
+		inner.Parent = f
+		local pad = Instance.new("UIPadding")
+		pad.PaddingTop = UDim.new(0, 7)
+		pad.PaddingBottom = UDim.new(0, 7)
+		pad.Parent = inner
+		local lay = Instance.new("UIListLayout")
+		lay.Padding = UDim.new(0, 2)
+		lay.SortOrder = Enum.SortOrder.LayoutOrder
+		lay.Parent = inner
+		local tl = Instance.new("TextLabel")
+		tl.BackgroundTransparency = 1
+		tl.Size = UDim2.new(1, 0, 0, 16)
+		tl.Font = Enum.Font.GothamBold
+		tl.TextSize = 13
+		tl.TextXAlignment = Enum.TextXAlignment.Left
+		tl.LayoutOrder = 1
+		tl.Parent = inner
+		local bl = Instance.new("TextLabel")
+		bl.BackgroundTransparency = 1
+		bl.Size = UDim2.new(1, 0, 0, 0)
+		bl.AutomaticSize = Enum.AutomaticSize.Y
+		bl.Font = Enum.Font.Gotham
+		bl.TextSize = 12
+		bl.TextWrapped = true
+		bl.TextXAlignment = Enum.TextXAlignment.Left
+		bl.TextColor3 = Color3.fromRGB(215, 215, 215)
+		bl.LayoutOrder = 2
+		bl.Parent = inner
+		f.Parent = toastBox
+		t = {frame = f, title = tl, body = bl, bar = bar}
+		toasts[key] = t
+	end
+	order -= 1
+	t.frame.LayoutOrder = order
+	t.title.Text = title
+	t.title.TextColor3 = color
+	t.bar.BackgroundColor3 = color
+	t.body.Text = body or ""
+	t.body.Visible = body ~= nil and body ~= ""
+	t.till = os.clock() + (seconds or 5)
+end
+getgenv().__RRESPDBG = {toast = toast, e = e, st = st}
+local DBG = getgenv().__RRESPDBG
+local function dropToast(key)
+	local t = toasts[key]
+	if t then toasts[key] = nil; pcall(function() t.frame:Destroy() end) end
+end
+
+local function beep(pitch)
+	if not e.alarmSound then return end
+	restoreCaps()
+	local s = Instance.new("Sound")
+	s.SoundId = "rbxasset://sounds/electronicpingshort.wav"
+	s.Volume = 0.7
+	s.PlaybackSpeed = pitch or 1
+	s.Parent = screen
+	s:Play()
+	task.delay(3, function() pcall(function() s:Destroy() end) end)
+end
+
+-- ------------------------------------------------------------------ player marks
+local marks = {}   -- player -> {hl, bb, name, info}
+
+local function label(parent, font, size)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Font = font
+	l.TextSize = size
+	l.TextStrokeTransparency = 0.55
+	l.TextStrokeColor3 = Color3.new(0, 0, 0)
+	l.Parent = parent
+	return l
+end
+
+local function newMark(p)
+	local hl = Instance.new("Highlight")
+	hl.Name = p.Name
+	hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	hl.OutlineTransparency = 0.15
+	hl.FillTransparency = 1
+	hl.Enabled = false
+	hl.Parent = holder
+
+	local bb = Instance.new("BillboardGui")
+	bb.Name = p.Name
+	bb.Size = UDim2.fromOffset(160, 30)
+	bb.StudsOffsetWorldSpace = Vector3.new(0, 3.2, 0)
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.ResetOnSpawn = false
+	bb.Enabled = false
+	bb.Parent = holder
+
+	local name = label(bb, Enum.Font.GothamBold, 13)
+	name.Size = UDim2.new(1, 0, 0, 16)
+	local info = label(bb, Enum.Font.Gotham, 11)
+	info.Position = UDim2.fromOffset(0, 15)
+	info.Size = UDim2.new(1, 0, 0, 13)
+	info.TextColor3 = Color3.fromRGB(225, 225, 225)
+
+	local m = {hl = hl, bb = bb, name = name, info = info}
+	marks[p] = m
+	return m
+end
+local function dropMark(p)
+	local m = marks[p]
+	if not m then return end
+	marks[p] = nil
+	pcall(function() m.hl:Destroy() end)
+	pcall(function() m.bb:Destroy() end)
+end
+local leaveConn = Players.PlayerRemoving:Connect(dropMark)
+
+local function wanted(p)
+	if inMyParty(p) then
+		if e.partyHide then return false end
+		return e.party and "Party" or false
+	end
+	local r = roleOf(p)
+	if r == "Police" then return e.police and r end
+	if r == "Criminal" then return e.criminal and r end
+	return e.civilian and r
+end
+
+-- ------------------------------------------------------------------ alarm boxes
+local boxes = {}   -- part -> BillboardGui
+local function boxMark(part)
+	local bb = Instance.new("BillboardGui")
+	bb.Size = UDim2.fromOffset(120, 26)
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.Adornee = part
+	bb.Enabled = false
+	bb.Parent = holder
+	local a = label(bb, Enum.Font.GothamBold, 11)
+	a.Name = "A"
+	a.Size = UDim2.new(1, 0, 0, 13)
+	local b = label(bb, Enum.Font.Gotham, 10)
+	b.Name = "B"
+	b.Position = UDim2.fromOffset(0, 12)
+	b.Size = UDim2.new(1, 0, 0, 12)
+	b.TextColor3 = Color3.fromRGB(220, 220, 220)
+	boxes[part] = bb
+	return bb
+end
+
+-- ------------------------------------------------------------------ alarm state
+local st = {alarmLog = {}, lastWent = 0, copSeen = {}, alarmAt = nil}
+local function logAlarm(line)
+	table.insert(st.alarmLog, 1, os.date("%H:%M:%S") .. "  " .. line)
+	while #st.alarmLog > 6 do table.remove(st.alarmLog) end
+end
+local function prettyPlace(s)
+	if type(s) ~= "string" or s == "" then return "" end
+	return ((s:gsub("_", " ")):gsub("(%a)(%d)", "%1 %2")):gsub("^%l", string.upper)
+end
+local function alarmWent()
+	if os.clock() - st.lastWent < 4 then return end
+	st.lastWent = os.clock()
+	dropToast("countdown")
+	if not e.alarmOn then return end
+	toast("went", "สัญญาณกันขโมยดังแล้ว!", "ตำรวจกำลังมา รีบออกจากจุดนี้", COLORS.Criminal, 7)
+	beep(0.8); task.delay(0.3, beep, 1.05)
+	logAlarm("สัญญาณดัง (ของเรา)")
+end
+
+local evConn
+task.spawn(function()
+	local CE = RS:WaitForChild("RobRunCharacter", 30)
+	CE = CE and CE:WaitForChild("CharacterEvent", 30)
+	if not CE or not alive() then return end
+	restoreCaps()
+	evConn = CE.OnClientEvent:Connect(function(kind, a2, a3)
+		if not alive() then return end
+		restoreCaps()
+		if kind == "alarmwent" then
+			alarmWent()
+		elseif kind == "alarmcall" and typeof(a2) == "Vector3" then
+			local where = prettyPlace(a3)
+			local d = (a2 - myPos()).Magnitude * M
+			logAlarm(("สัญญาณดังที่ %s (%dm)"):format(where ~= "" and where or "?", d // 1))
+			if e.alarmOn then
+				toast("call" .. tostring(os.clock()), "มีสัญญาณกันขโมยดัง", ("%s · ห่าง %dm"):format(where ~= "" and where or "ไม่ทราบที่", d // 1), COLORS.Alarm, 8)
+				beep(1)
+			end
+		end
+	end)
+end)
+
+-- ------------------------------------------------------------------ item marks (bags / cargo)
+local items = {}   -- instance -> BillboardGui
+local function itemMark(inst)
+	local bb = Instance.new("BillboardGui")
+	bb.Size = UDim2.fromOffset(140, 26)
+	bb.StudsOffsetWorldSpace = Vector3.new(0, 1.6, 0)
+	bb.AlwaysOnTop = true
+	bb.LightInfluence = 0
+	bb.Enabled = false
+	bb.Parent = holder
+	local a = label(bb, Enum.Font.GothamBold, 12)
+	a.Name = "A"
+	a.Size = UDim2.new(1, 0, 0, 14)
+	local b = label(bb, Enum.Font.Gotham, 10)
+	b.Name = "B"
+	b.Position = UDim2.fromOffset(0, 13)
+	b.Size = UDim2.new(1, 0, 0, 12)
+	b.TextColor3 = Color3.fromRGB(225, 225, 225)
+	items[inst] = bb
+	return bb
+end
+local function cargoName(model)
+	for _, pp in ipairs(model:GetDescendants()) do
+		if pp:IsA("ProximityPrompt") and pp.ObjectText ~= "" then return pp.ObjectText end
+	end
+	return tostring(model:GetAttribute("Cargo") or model.Name)
+end
+local function itemTick(here)
+	local seen = {}
+	local function show(inst, adornee, title, sub, col, d)
+		local bb = items[inst] or itemMark(inst)
+		seen[inst] = true
+		bb.Adornee = adornee
+		bb.Enabled = true
+		bb.A.Text = title
+		bb.A.TextColor3 = col
+		bb.B.Text = sub
+		local fade = math.clamp((d - 30) / math.max(e.itemDist - 30, 1), 0, 1) * 0.4
+		bb.A.TextTransparency = fade
+		bb.B.TextTransparency = 0.1 + fade
+	end
+	local now = workspace:GetServerTimeNow()
+	if e.on and e.espDeathBag then
+		local f = workspace:FindFirstChild("RRDeathBags")
+		for _, b in ipairs(f and f:GetChildren() or {}) do
+			if b:IsA("BasePart") and b:GetAttribute("RRDeathBag") then
+				local d = (b.Position - here).Magnitude * M
+				if d <= e.itemDist then
+					local left = (b:GetAttribute("RRBagUntil") or now) - now
+					show(b, b, "กระเป๋าศพ", ("%dm · หายใน %d:%02d"):format(d // 1, math.max(left, 0) // 60, math.max(left, 0) % 60 // 1), COLORS.DeathBag, d)
+				end
+			end
+		end
+	end
+	if e.on and (e.espMoneyBag or e.espCargo) then
+		-- piles (the bank's stack of money bags) collapse into one "x5" label
+		local list = {}
+		local f = workspace:FindFirstChild("RRCargo")
+		for _, c in ipairs(f and f:GetChildren() or {}) do
+			local key = c:GetAttribute("Cargo")
+			if key and c:IsA("Model") then
+				local money = key == "bank_cash_bag" or tostring(key):find("cash") ~= nil
+				if (money and e.espMoneyBag) or (not money and e.espCargo) then
+					local pos = c:GetPivot().Position
+					local d = (pos - here).Magnitude * M
+					if d <= e.itemDist then
+						local carried = false
+						for _, p in ipairs(Players:GetPlayers()) do
+							if p.Character and c:IsDescendantOf(p.Character) then carried = true break end
+						end
+						local kind = money and "money" or cargoName(c)
+						local g
+						for _, o in ipairs(list) do
+							if o.kind == kind and o.carried == carried and (o.pos - pos).Magnitude < 15 then g = o break end
+						end
+						if g then
+							g.n += 1
+						else
+							list[#list + 1] = {inst = c, kind = kind, pos = pos, money = money, d = d, carried = carried, n = 1}
+						end
+					end
+				end
+			end
+		end
+		for _, g in ipairs(list) do
+			local c = g.inst
+			local title = (g.money and "กระเป๋าเงิน" or cargoName(c)) .. (g.n > 1 and (" x%d"):format(g.n) or "")
+			show(c, c.PrimaryPart or c:FindFirstChildWhichIsA("BasePart", true), title,
+				("%dm%s"):format(g.d // 1, g.carried and " · มีคนถืออยู่" or ""),
+				g.money and COLORS.MoneyBag or COLORS.Cargo, g.d)
+		end
+	end
+	for inst, bb in pairs(items) do
+		if not seen[inst] then
+			if not inst.Parent then items[inst] = nil; pcall(function() bb:Destroy() end) else bb.Enabled = false end
+		end
+	end
+end
+
+-- ------------------------------------------------------------------ main tick
+local counts = {Police = 0, Criminal = 0, Civilian = 0}
+local nearest = {}
+
+local function tick()
+	counts.Police, counts.Criminal, counts.Civilian = 0, 0, 0
+	nearest.Police, nearest.Criminal = nil, nil
+	local here = myPos()
+	local now = os.clock()
+
+	local shown = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= plr then
+			local ch = p.Character
+			local root = ch and ch:FindFirstChild("HumanoidRootPart")
+			local r = roleOf(p)
+			local dist = root and (root.Position - here).Magnitude * M
+			local party = inMyParty(p)
+			if dist then
+				counts[r] += 1
+				if (r == "Police" or r == "Criminal") and not party and (not nearest[r] or dist < nearest[r]) then
+					nearest[r] = dist
+				end
+				-- police walking up on us
+				if r == "Police" and not party and e.copNear and roleOf(plr) ~= "Police" then
+					if dist <= e.copDist then
+						if not st.copSeen[p] or now - st.copSeen[p] > 20 then
+							toast("cop" .. p.UserId, "ตำรวจเข้าใกล้", ("%s · %dm"):format(p.DisplayName, dist // 1), COLORS.Police, 5)
+							beep(1.3)
+						end
+						st.copSeen[p] = now
+					end
+				end
+			end
+			local kind = e.on and root and dist <= e.maxDist and wanted(p)
+			if kind then
+				shown[#shown + 1] = {p = p, ch = ch, root = root, dist = dist, kind = kind, role = r}
+			elseif marks[p] then
+				marks[p].hl.Enabled = false
+				marks[p].bb.Enabled = false
+			end
+		end
+	end
+	table.sort(shown, function(a, b) return a.dist < b.dist end)
+
+	for i, s in ipairs(shown) do
+		local m = marks[s.p] or newMark(s.p)
+		local col = COLORS[s.kind]
+		m.hl.Adornee = s.ch
+		m.hl.OutlineColor = col
+		m.hl.FillColor = col
+		m.hl.FillTransparency = e.fill and 0.8 or 1
+		m.hl.Enabled = e.outline and i <= MAX_OUTLINES
+		m.bb.Adornee = s.ch:FindFirstChild("Head") or s.root
+		m.bb.Enabled = e.names or e.info
+		m.name.Visible = e.names
+		m.name.Text = s.p.DisplayName
+		m.name.TextColor3 = col
+		m.info.Visible = e.info
+		m.info.Position = UDim2.fromOffset(0, e.names and 15 or 0)
+		if e.info then
+			local bits = {(s.kind == "Party" and "ทีม · " or "") .. ROLE_TH[s.role], ("%dm"):format(s.dist // 1)}
+			local stt = STATE_TH[s.ch:GetAttribute("RRState") or ""]
+			if stt then bits[#bits + 1] = stt end
+			if s.ch:GetAttribute("RRCargo") ~= nil then bits[#bits + 1] = "ถือของ" end
+			m.info.Text = table.concat(bits, " · ")
+		end
+		local fade = math.clamp((s.dist - 40) / math.max(e.maxDist - 40, 1), 0, 1) * 0.45
+		m.name.TextTransparency = fade
+		m.info.TextTransparency = 0.15 + fade
+	end
+	for p in pairs(marks) do
+		if p.Parent ~= Players then dropMark(p) end
+	end
+	for p, t in pairs(st.copSeen) do
+		if p.Parent ~= Players or now - t > 60 then st.copSeen[p] = nil end
+	end
+
+	-- alarm boxes near me
+	local seenBox = {}
+	if e.alarmBoxes then
+		for _, part in ipairs(CS:GetTagged("RRAlarmBox")) do
+			if part:IsA("BasePart") and part:IsDescendantOf(workspace) then
+				local d = (part.Position - here).Magnitude * M
+				local bb = boxes[part] or boxMark(part)
+				seenBox[part] = true
+				bb.Enabled = d <= e.boxDist
+				if bb.Enabled then
+					local off = part:GetAttribute("RRAlarmOffUntil")
+					bb.A.Text = off ~= nil and "กันขโมย (ปิดอยู่)" or "กันขโมย"
+					bb.A.TextColor3 = off ~= nil and COLORS.Off or COLORS.Alarm
+					local left = type(off) == "number" and off - workspace:GetServerTimeNow()
+					bb.B.Text = ("%dm"):format(d // 1) .. ((left and left > 0) and (" · กลับมาใน %ds"):format(math.ceil(left)) or "")
+				end
+			end
+		end
+	end
+	for part, bb in pairs(boxes) do
+		if not seenBox[part] then
+			if not part:IsDescendantOf(workspace) then boxes[part] = nil; pcall(function() bb:Destroy() end) else bb.Enabled = false end
+		end
+	end
+
+	itemTick(here)
+
+	-- my alarm countdown
+	local at = plr:GetAttribute("RRAlarmAt")
+	local left = type(at) == "number" and at - workspace:GetServerTimeNow() or nil
+	if left and left > 0 then
+		if st.alarmAt ~= at then
+			st.alarmAt = at
+			st.lastBeep = nil
+			logAlarm(("เริ่มนับถอยหลัง %d วิ"):format(math.ceil(left)))
+			if e.alarmOn then beep(0.9) end
+		end
+		local sec = math.ceil(left)
+		if e.alarmOn then
+			toast("countdown", ("สัญญาณกันขโมยจะดังใน %d วิ"):format(sec), "ทำให้เสร็จแล้วรีบออก หรือทำลายกล่องกันขโมยก่อน", COLORS.Alarm, 1)
+			if sec <= 3 and st.lastBeep ~= sec then st.lastBeep = sec; beep(1.2) end
+		end
+	elseif st.alarmAt and left and left <= 0 and left > -2 then
+		st.alarmAt = nil
+		alarmWent()
+	elseif st.alarmAt and not left then
+		st.alarmAt = nil
+		dropToast("countdown")
+		logAlarm("นับถอยหลังถูกยกเลิก")
+	end
+
+	for key, t in pairs(toasts) do
+		if now > t.till then dropToast(key) end
+	end
+
+	hud.Visible = e.on and e.hud
+	if hud.Visible then
+		local function near(r) return nearest[r] and (" (%dm)"):format(nearest[r] // 1) or "" end
+		local txt = ('<font color="%s">ตำรวจ %d%s</font>   <font color="%s">โจร %d%s</font>   <font color="%s">พลเรือน %d</font>'):format(
+			hex(COLORS.Police), counts.Police, near("Police"),
+			hex(COLORS.Criminal), counts.Criminal, near("Criminal"),
+			hex(COLORS.Civilian), counts.Civilian)
+		if left and left > 0 then
+			txt = txt .. ('   <font color="%s">กันขโมย %ds</font>'):format(hex(COLORS.Alarm), math.ceil(left))
+		end
+		hud.Text = txt
+	end
+end
+
+task.spawn(function()
+	while alive() do
+		restoreCaps()
+		local ok, err = pcall(tick)
+		if not ok then warn("[RRESP] " .. tostring(err)) end
+		task.wait(0.1)
+	end
+	for _, c in ipairs({leaveConn, evConn}) do if c then pcall(function() c:Disconnect() end) end end
+	pcall(function() holder:Destroy() end)
+	pcall(function() screen:Destroy() end)
+end)
+
+-- ------------------------------------------------------------------ auto death bags
+local bag = {status = "-", done = 0, log = {}, tried = {}, opened = {}}
+local function bagLog(line)
+	table.insert(bag.log, 1, os.date("%H:%M:%S") .. "  " .. line)
+	while #bag.log > 6 do table.remove(bag.log) end
+end
+local function promptFor(bagPart, role)
+	for _, pp in ipairs(bagPart:GetDescendants()) do
+		if pp:IsA("ProximityPrompt") and pp.Enabled then
+			local roles = tostring(pp:GetAttribute("RRForRole") or "")
+			local okRole = roles == "" or table.find(string.split(roles, ","), role) ~= nil
+			if pp:GetAttribute("RRNeedCriminal") and role == "Police" then okRole = false end
+			if okRole then return pp end
+		end
+	end
+end
+local function trigger(pp, instant)
+	restoreCaps()
+	local hold = pp.HoldDuration
+	if instant or hold <= 0 then
+		pp.HoldDuration = 0
+		local ok = pcall(fireproximityprompt, pp)
+		pp.HoldDuration = hold
+		if ok then return true end
+		pcall(function() pp:InputHoldBegin(); pp:InputHoldEnd() end)
+		return true
+	end
+	-- the game's own timing: hold for the full duration, let go if we walk off
+	pcall(function() pp:InputHoldBegin() end)
+	local t0 = os.clock()
+	while os.clock() - t0 < hold + 0.15 and alive() do
+		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		local at = pp.Parent and pp.Parent:IsA("Attachment") and pp.Parent.WorldPosition
+		if not root or not at or (root.Position - at).Magnitude > (pp:GetAttribute("RRBaseDist") or 6) + 1 then break end
+		task.wait(0.05)
+	end
+	pcall(function() pp:InputHoldEnd() end)
+	return true
+end
+
+local bagEvConn
+task.spawn(function()
+	local inv = RS:WaitForChild("RobRunCharacter", 30)
+	inv = inv and inv:WaitForChild("Inventory", 30)
+	if not inv or not alive() then return end
+	restoreCaps()
+	bagEvConn = inv.OnClientEvent:Connect(function(kind, node, _, enc)
+		if not alive() or kind ~= "container" or typeof(node) ~= "Instance" then return end
+		if not (node:GetAttribute("RRDeathBag") and bag.opened[node] and os.clock() - bag.opened[node] < 5) then return end
+		if type(enc) ~= "string" then return end
+		bag.opened[node] = nil
+		restoreCaps()
+		pcall(function() inv:FireServer("takeall", node) end)
+		bag.done += 1
+		bagLog("เปิดกระเป๋า → เอาทั้งหมด")
+	end)
+end)
+
+task.spawn(function()
+	while alive() do
+		task.wait(0.15)
+		if not e.bagAuto then bag.status = "ปิดอยู่"; continue end
+		local folder = workspace:FindFirstChild("RRDeathBags")
+		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+		if not folder or not root or not hum or hum.Health <= 0 or plr.Character:GetAttribute("RRState") then
+			bag.status = folder and "รอ (ตัวละครยังไม่พร้อม)" or "ไม่มีกระเป๋าในแมพนี้"
+			continue
+		end
+		local role = roleOf(plr)
+		local near, nearest
+		for _, b in ipairs(folder:GetChildren()) do
+			if b:IsA("BasePart") and b:GetAttribute("RRDeathBag") then
+				local pp = promptFor(b, role)
+				local at = pp and pp.Parent and pp.Parent:IsA("Attachment") and pp.Parent.WorldPosition or b.Position
+				local d = (at - root.Position).Magnitude
+				if not nearest or d < nearest then nearest = d end
+				local reach = pp and (pp:GetAttribute("RRBaseDist") or pp.MaxActivationDistance) or 0
+				if pp and reach > 0 and d <= reach - 0.3 and (not bag.tried[b] or os.clock() - bag.tried[b] > 2) then
+					near = {b = b, pp = pp}
+					break
+				end
+			end
+		end
+		if near then
+			bag.tried[near.b] = os.clock()
+			local police = near.pp.Name == "RRBagArrest"
+			bag.status = police and "ยึดกระเป๋า" or "เปิดกระเป๋า"
+			if not police then bag.opened[near.b] = os.clock() end
+			trigger(near.pp, e.bagInstant)
+			if police then
+				task.wait(0.4)
+				if not near.b.Parent then bag.done += 1; bagLog("ยึดกระเป๋าแล้ว") else bagLog("กดยึดแล้ว กระเป๋ายังอยู่ (เกมอาจไม่รับ)") end
+			end
+		else
+			bag.status = nearest and ("กระเป๋าใกล้สุด %dm · เดินเข้าไปใกล้ ~2m แล้วเก็บเอง"):format(nearest * M // 1) or "ไม่มีกระเป๋าตอนนี้"
+		end
+		for b, t in pairs(bag.tried) do if not b.Parent or os.clock() - t > 30 then bag.tried[b] = nil end end
+	end
+	if bagEvConn then pcall(function() bagEvConn:Disconnect() end) end
+end)
+
+-- ------------------------------------------------------------------ instant / auto steal (loot nodes)
+local steal = {status = "-", got = 0, log = {}, tried = {}, patched = {}, lastTry = nil}
+local function stealLog(line)
+	table.insert(steal.log, 1, os.date("%H:%M:%S") .. "  " .. line)
+	while #steal.log > 6 do table.remove(steal.log) end
+end
+local function isGold(node, pp)
+	return tostring(node:GetAttribute("Node") or ""):lower():find("gold") ~= nil or pp.ObjectText:lower():find("gold") ~= nil
+end
+local function wantSteal(node, pp)
+	if e.stealWhat == "all" then return true end
+	return isGold(node, pp)
+end
+local function lootPrompts()
+	local out = {}
+	for _, node in ipairs(CS:GetTagged("RRLootNode")) do
+		if node:IsDescendantOf(workspace) and not node:GetAttribute("RRDeathBag") then
+			local at = node:FindFirstChild("RRLootPromptAt")
+			local pp = at and at:FindFirstChild("RRLootPrompt")
+			if pp and pp:IsA("ProximityPrompt") and (pp:GetAttribute("RRHoldTime") or pp.HoldDuration) > 0 then
+				out[#out + 1] = {node = node, pp = pp, at = at}
+			end
+		end
+	end
+	return out
+end
+local function unpatchAll()
+	for pp, hold in pairs(steal.patched) do
+		if pp.Parent then pcall(function() pp.HoldDuration = hold end) end
+	end
+	steal.patched = {}
+end
+
+local stealEvConn
+task.spawn(function()
+	local inv = RS:WaitForChild("RobRunCharacter", 30)
+	inv = inv and inv:WaitForChild("Inventory", 30)
+	if not inv or not alive() then return end
+	restoreCaps()
+	stealEvConn = inv.OnClientEvent:Connect(function(kind, keys, cash, full)
+		if not alive() then return end
+		if kind == "loot" and steal.lastTry and os.clock() - steal.lastTry < 2 then
+			steal.lastTry = nil
+			steal.got += 1
+			local n = type(keys) == "table" and #keys or 0
+			stealLog(("ขโมยได้ %d ชิ้น%s%s"):format(n, (type(cash) == "number" and cash > 0) and (" + $" .. cash) or "", full and " · กระเป๋าเต็ม" or ""))
+		elseif kind == "full" then
+			steal.status = "กระเป๋าเต็ม"
+			stealLog("กระเป๋าเต็ม")
+		end
+	end)
+end)
+
+task.spawn(function()
+	while alive() do
+		task.wait(0.15)
+		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+		local list = (e.stealInstant or e.stealAuto) and lootPrompts() or {}
+		-- instant: pressing E yourself steals at once (the prompt's hold is cut to 0 on this client only)
+		for _, l in ipairs(list) do
+			if e.stealInstant and wantSteal(l.node, l.pp) then
+				if steal.patched[l.pp] == nil then steal.patched[l.pp] = l.pp:GetAttribute("RRHoldTime") or l.pp.HoldDuration end
+				if l.pp.HoldDuration ~= 0 then l.pp.HoldDuration = 0 end
+			elseif steal.patched[l.pp] ~= nil then
+				l.pp.HoldDuration = steal.patched[l.pp]
+				steal.patched[l.pp] = nil
+			end
+		end
+		if not e.stealInstant and next(steal.patched) then unpatchAll() end
+
+		if not e.stealAuto then steal.status = e.stealInstant and "Instant เปิด · กด E เองได้เลย" or "ปิดอยู่"; continue end
+		if not root or not hum or hum.Health <= 0 or plr.Character:GetAttribute("RRState") then steal.status = "รอ (ตัวละครยังไม่พร้อม)"; continue end
+		if roleOf(plr) ~= "Criminal" then steal.status = "ต้องเป็นโจรก่อน (ใส่หน้ากาก)"; continue end
+		local best, bestD
+		for _, l in ipairs(list) do
+			if l.pp.Enabled and wantSteal(l.node, l.pp) then
+				local d = (l.at.WorldPosition - root.Position).Magnitude
+				if not bestD or d < bestD then best, bestD = l, d end
+			end
+		end
+		if not best then steal.status = "ไม่มีของให้ขโมยในแมพตอนนี้"; continue end
+		local reach = best.pp:GetAttribute("RRBaseDist") or 6
+		if bestD > reach - 0.3 then
+			steal.status = ("%s ใกล้สุด %.1fm · เดินเข้าไปใกล้ ~1.5m"):format(best.pp.ObjectText, bestD * M)
+			continue
+		end
+		if steal.tried[best.node] and os.clock() - steal.tried[best.node] < 0.8 then continue end
+		steal.tried[best.node] = os.clock()
+		steal.status = "ขโมย " .. best.pp.ObjectText
+		steal.lastTry = os.clock()
+		trigger(best.pp, e.stealInstant)
+		task.delay(1.6, function()
+			if steal.lastTry and os.clock() - steal.lastTry >= 1.5 then
+				steal.lastTry = nil
+				stealLog("กด " .. best.pp.ObjectText .. " แล้ว เกมไม่ให้ของ")
+			end
+		end)
+		for n, t in pairs(steal.tried) do if not n.Parent or os.clock() - t > 30 then steal.tried[n] = nil end end
+	end
+	if stealEvConn then pcall(function() stealEvConn:Disconnect() end) end
+	unpatchAll()
+end)
+DBG.steal, DBG.bag = steal, bag
+
+-- ------------------------------------------------------------------ noclip (client-side collision off, own character only)
+local RunService = game:GetService("RunService")
+local noclip = {on = false, saved = {}}
+local function noclipRestore()
+	for part, was in pairs(noclip.saved) do
+		if part.Parent then pcall(function() part.CanCollide = was end) end
+	end
+	noclip.saved = {}
+end
+local noclipConn = RunService.Stepped:Connect(function()
+	if not alive() then return end
+	if not noclip.on then
+		if next(noclip.saved) then noclipRestore() end
+		return
+	end
+	local ch = plr.Character
+	if not ch then return end
+	for _, part in ipairs(ch:GetDescendants()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			if noclip.saved[part] == nil then noclip.saved[part] = true end
+			part.CanCollide = false
+		end
+	end
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	pcall(function() noclipConn:Disconnect() end)
+	noclipRestore()
+end)
+
+-- ------------------------------------------------------------------ anti-AFK
+local idleConn
+pcall(function()
+	local VU = game:GetService("VirtualUser")
+	idleConn = plr.Idled:Connect(function()
+		if not alive() or not e.antiAfk then return end
+		pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
+	end)
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	if idleConn then pcall(function() idleConn:Disconnect() end) end
+end)
+
+-- ---------------------------------------------------------------------- UI
+restoreCaps()
+local okL, Lib = pcall(function()
+	return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+end)
+if not okL or not Lib then warn("[RRESP] MacLib failed: " .. tostring(Lib)) return end
+if not alive() then return end
+local Win = Lib:Window({Title = "Rob Rush", Subtitle = "ESP + แจ้งเตือน", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
+getgenv().__RRESPW = Win
+local TG = Win:TabGroup()
+local Tabs = {
+	ESP = TG:Tab({Name = "ESP", Image = "rbxassetid://10723346959"}),
+	Alarm = TG:Tab({Name = "แจ้งเตือน", Image = "rbxassetid://10709769841"}),
+	Auto = TG:Tab({Name = "Auto", Image = "rbxassetid://10723346959"}),
+	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
+}
+local function setText(lbl, txt) restoreCaps(); lbl:UpdateName(txt) end
+
+local L = Tabs.ESP:Section({Side = "Left"})
+L:Header({Text = "แสดงใคร"})
+L:Toggle({Name = "เปิด ESP", Default = e.on, Callback = function(v) e.on = v; sv() end}, "RRESPOn")
+L:Toggle({Name = "ตำรวจ (ฟ้า)", Default = e.police, Callback = function(v) e.police = v; sv() end}, "RRESPPolice")
+L:Toggle({Name = "โจร (แดง)", Default = e.criminal, Callback = function(v) e.criminal = v; sv() end}, "RRESPCriminal")
+L:Toggle({Name = "พลเรือน (เทา)", Default = e.civilian, Callback = function(v) e.civilian = v; sv() end}, "RRESPCivilian")
+L:Toggle({Name = "เพื่อนปาร์ตี้ (เขียว)", Default = e.party, Callback = function(v) e.party = v; sv() end}, "RRESPParty")
+L:Toggle({Name = "ซ่อนเพื่อนปาร์ตี้ทั้งหมด", Default = e.partyHide, Callback = function(v) e.partyHide = v; sv() end}, "RRESPPartyHide")
+L:Slider({Name = "ระยะแสดงสูงสุด (m)", Default = e.maxDist, Minimum = 20, Maximum = 1000, DisplayMethod = "Round", Precision = 0,
+	Callback = function(v) e.maxDist = v; sv() end}, "RRESPDist")
+
+local R = Tabs.ESP:Section({Side = "Right"})
+R:Header({Text = "หน้าตา"})
+R:Toggle({Name = "เส้นขอบตัว", Default = e.outline, Callback = function(v) e.outline = v; sv() end}, "RRESPOutline")
+R:Toggle({Name = "ทึบสีจางๆ ทั้งตัว", Default = e.fill, Callback = function(v) e.fill = v; sv() end}, "RRESPFill")
+R:Toggle({Name = "ชื่อ", Default = e.names, Callback = function(v) e.names = v; sv() end}, "RRESPNames")
+R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default = e.info, Callback = function(v) e.info = v; sv() end}, "RRESPInfo")
+R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
+R:Header({Text = "สิ่งของ"})
+R:Toggle({Name = "กระเป๋าศพ (เหลือง · มีเวลาหาย)", Default = e.espDeathBag, Callback = function(v) e.espDeathBag = v; sv() end}, "RRESPDeathBag")
+R:Toggle({Name = "กระเป๋าเงินธนาคาร (เขียว)", Default = e.espMoneyBag, Callback = function(v) e.espMoneyBag = v; sv() end}, "RRESPMoneyBag")
+R:Toggle({Name = "Cargo อื่นๆ (ม่วง · กล่อง/กระเป๋าเดินทาง)", Default = e.espCargo, Callback = function(v) e.espCargo = v; sv() end}, "RRESPCargo")
+R:Slider({Name = "ระยะแสดงสิ่งของ (m)", Default = e.itemDist, Minimum = 20, Maximum = 1000, DisplayMethod = "Round", Precision = 0,
+	Callback = function(v) e.itemDist = v; sv() end}, "RRESPItemDist")
+R:Header({Text = "ตอนนี้"})
+local countLbl = R:Label({Text = "-"})
+
+local AL = Tabs.Alarm:Section({Side = "Left"})
+AL:Header({Text = "สัญญาณกันขโมย"})
+AL:Toggle({Name = "แจ้งเตือนสัญญาณกันขโมย", Default = e.alarmOn, Callback = function(v) e.alarmOn = v; sv() end}, "RRAlarmOn")
+AL:Toggle({Name = "เสียงเตือน", Default = e.alarmSound, Callback = function(v) e.alarmSound = v; sv() end}, "RRAlarmSound")
+AL:Toggle({Name = "โชว์กล่องกันขโมยใกล้ตัว", Default = e.alarmBoxes, Callback = function(v) e.alarmBoxes = v; sv() end}, "RRAlarmBoxes")
+AL:Slider({Name = "ระยะโชว์กล่องกันขโมย (m)", Default = e.boxDist, Minimum = 10, Maximum = 200, DisplayMethod = "Round", Precision = 0,
+	Callback = function(v) e.boxDist = v; sv() end}, "RRAlarmBoxDist")
+AL:Header({Text = "ตำรวจ"})
+AL:Toggle({Name = "เตือนเมื่อตำรวจเข้าใกล้", Default = e.copNear, Callback = function(v) e.copNear = v; sv() end}, "RRCopNear")
+AL:Slider({Name = "ระยะเตือนตำรวจ (m)", Default = e.copDist, Minimum = 5, Maximum = 150, DisplayMethod = "Round", Precision = 0,
+	Callback = function(v) e.copDist = v; sv() end}, "RRCopDist")
+AL:Button({Name = "ทดสอบแจ้งเตือน", Callback = function()
+	toast("test", "สัญญาณกันขโมยจะดังใน 10 วิ", "ตัวอย่างแจ้งเตือน (ทดสอบ)", COLORS.Alarm, 4)
+	beep(0.9)
+end})
+
+local AR = Tabs.Alarm:Section({Side = "Right"})
+AR:Header({Text = "สถานะ"})
+local alarmLbl = AR:Label({Text = "-"})
+AR:Header({Text = "ล่าสุด"})
+local alarmLogLbl = AR:Label({Text = "-"})
+
+local BL = Tabs.Auto:Section({Side = "Left"})
+BL:Header({Text = "กระเป๋าศพ (โจรตายแล้วหล่น)"})
+BL:Toggle({Name = "Auto เก็บกระเป๋าเมื่อเดินถึง", Default = e.bagAuto, Callback = function(v) e.bagAuto = v; sv() end}, "RRBagAuto")
+BL:Toggle({Name = "ทันที (ไม่ต้องกดค้าง 6 วิ)", Default = e.bagInstant, Callback = function(v) e.bagInstant = v; sv() end}, "RRBagInstant")
+BL:Label({Text = "ตำรวจ = Confiscate (ยึด) · โจร = Open แล้ว Take all ให้เอง\nเก็บเฉพาะในระยะปุ่มของเกม (~2m) ไม่วาร์ป"})
+BL:Header({Text = "ขโมยของ (โจร)"})
+BL:Toggle({Name = "Instant Steal (กด E ได้ทันที ไม่ต้องค้าง)", Default = e.stealInstant, Callback = function(v) e.stealInstant = v; sv() end}, "RRStealInstant")
+BL:Toggle({Name = "Auto Steal เมื่อเดินถึง", Default = e.stealAuto, Callback = function(v) e.stealAuto = v; sv() end}, "RRStealAuto")
+BL:Dropdown({Name = "ขโมยอะไร", Multi = false, Required = true, Options = {"ทองเท่านั้น", "ทุกอย่าง"},
+	Default = e.stealWhat == "all" and 2 or 1,
+	Callback = function(v)
+		local pick = type(v) == "string" and v or (type(v) == "table" and (v[1] or next(v)))
+		e.stealWhat = pick == "ทุกอย่าง" and "all" or "gold"; sv()
+	end}, "RRStealWhat")
+BL:Header({Text = "การเคลื่อนที่"})
+local noclipToggle = BL:Toggle({Name = "วิ่งทะลุกำแพง (Noclip)", Default = false, Callback = function(v) noclip.on = v end}, "RRNoclip")
+BL:Keybind({Name = "ปุ่มลัด Noclip", Blacklist = false, Default = Enum.KeyCode.N,
+	Callback = function() pcall(function() noclipToggle:UpdateState(not noclip.on) end) end}, "RRNoclipKey")
+BL:Label({Text = "เริ่มต้นปิดทุกครั้งที่โหลด · ระบบจับโกงของเกมอาจจับได้ ใช้แล้วเสี่ยงเอง"})
+local BR = Tabs.Auto:Section({Side = "Right"})
+BR:Header({Text = "สถานะ"})
+local bagLbl = BR:Label({Text = "-"})
+BR:Header({Text = "ล่าสุด"})
+local bagLogLbl = BR:Label({Text = "-"})
+BR:Header({Text = "ขโมยของ"})
+local stealLbl = BR:Label({Text = "-"})
+BR:Header({Text = "ขโมยล่าสุด"})
+local stealLogLbl = BR:Label({Text = "-"})
+
+local S = Tabs.Settings:Section({Side = "Left"})
+S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
+	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "RRESPToggleUI")
+S:Header({Text = "กันหลุด"})
+S:Toggle({Name = "Anti-AFK (Roblox เตะคนยืนนิ่ง 20 นาที)", Default = e.antiAfk, Callback = function(v) e.antiAfk = v; sv() end}, "RRAntiAfk")
+S:Header({Text = "สคริปต์"})
+S:Button({Name = "ปิดสคริปต์ (ลบ ESP ทั้งหมด)", Callback = function() pcall(function() Win:Unload() end) end})
+S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
+
+pcall(function() Tabs.ESP:Select() end)
+
+task.spawn(function()
+	while alive() do
+		pcall(function()
+			local function near(r) return nearest[r] and ("ใกล้สุด %dm"):format(nearest[r] // 1) or "-" end
+			setText(countLbl, ("ตำรวจ %d (%s)\nโจร %d (%s)\nพลเรือน %d\nฉันเป็น: %s"):format(
+				counts.Police, near("Police"), counts.Criminal, near("Criminal"), counts.Civilian, ROLE_TH[roleOf(plr)]))
+			local at = plr:GetAttribute("RRAlarmAt")
+			local left = type(at) == "number" and at - workspace:GetServerTimeNow() or nil
+			local active, off = 0, 0
+			for _, part in ipairs(CS:GetTagged("RRAlarmBox")) do
+				if part:GetAttribute("RRAlarmOffUntil") ~= nil then off += 1 else active += 1 end
+			end
+			setText(alarmLbl, ("นับถอยหลังของเรา: %s\nกล่องกันขโมยในแมพ: ทำงาน %d · ปิดอยู่ %d%s"):format(
+				(left and left > 0) and ("อีก %d วิ"):format(math.ceil(left)) or "ไม่มี",
+				active, off, (active + off == 0) and "\n(กล่องมีแค่ในเมือง Looty Bay)" or ""))
+			setText(alarmLogLbl, #st.alarmLog > 0 and table.concat(st.alarmLog, "\n") or "-")
+			setText(bagLbl, ("%s\nเก็บไปแล้ว %d ใบ · ฉันเป็น: %s"):format(bag.status, bag.done, ROLE_TH[roleOf(plr)]))
+			setText(bagLogLbl, #bag.log > 0 and table.concat(bag.log, "\n") or "-")
+			setText(stealLbl, ("%s\nขโมยสำเร็จ %d ครั้ง"):format(steal.status, steal.got))
+			setText(stealLogLbl, #steal.log > 0 and table.concat(steal.log, "\n") or "-")
+		end)
+		task.wait(0.5)
+	end
+end)
+
+pcall(function()
+	Win.onUnloaded(function() if getgenv().__RRESP == G then getgenv().__RRESP = G + 1 end end)
+end)

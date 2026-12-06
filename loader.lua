@@ -106,6 +106,9 @@ local PLACE_SCRIPTS = {
     [108448382032231] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/battle_royale.lua",   -- Battle Royale (chest + player ESP)
     [104856666707760] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/battle_royale.lua",   -- Killstreak Battle Royale
     [127888232241302] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/anime_pixel_legends.lua", -- [UPD3] Anime Pixel Legends (Auto Summon)
+    -- Rob Rush universe: home (Looty Sands) and the city (Looty Bay) share one script
+    [106029229464386] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/rob_rush.lua",      -- Rob Rush: Looty Sands (home)
+    [134478737307892] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/rob_rush.lua",      -- Rob Rush: Looty Bay (city)
 }
 
 local url = PLACE_SCRIPTS[game.PlaceId]
