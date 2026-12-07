@@ -72,6 +72,7 @@ local DEFAULTS = {
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
 	espCashDirty = false, espCashBank = false, espLoot = true,
+	espHealth = false, espWeapon = false, espDist = false,
 	espGold = true, goldHud = true,
 	antiAfk = true,
 }
@@ -335,7 +336,7 @@ local function newMark(p)
 
 	local bb = Instance.new("BillboardGui")
 	bb.Name = p.Name
-	bb.Size = UDim2.fromOffset(170, 44)
+	bb.Size = UDim2.fromOffset(170, 90)
 	bb.StudsOffsetWorldSpace = Vector3.new(0, 3.2, 0)
 	bb.AlwaysOnTop = true
 	bb.LightInfluence = 0
@@ -355,7 +356,20 @@ local function newMark(p)
 	money.RichText = true
 	money.Visible = false
 
-	local m = {hl = hl, bb = bb, name = name, info = info, money = money}
+	local health = label(bb, Enum.Font.Gotham, 11)
+	health.Size = UDim2.new(1, 0, 0, 13)
+	health.TextColor3 = Color3.fromRGB(100, 220, 80)
+	health.Visible = false
+	local weapon = label(bb, Enum.Font.Gotham, 11)
+	weapon.Size = UDim2.new(1, 0, 0, 13)
+	weapon.TextColor3 = Color3.fromRGB(220, 180, 100)
+	weapon.Visible = false
+	local distLbl = label(bb, Enum.Font.Gotham, 11)
+	distLbl.Size = UDim2.new(1, 0, 0, 13)
+	distLbl.TextColor3 = Color3.fromRGB(180, 180, 255)
+	distLbl.Visible = false
+
+	local m = {hl = hl, bb = bb, name = name, info = info, money = money, health = health, weapon = weapon, distLbl = distLbl}
 	marks[p] = m
 	return m
 end
@@ -690,7 +704,7 @@ local function tick()
 		m.hl.FillTransparency = e.fill and 0.8 or 1
 		m.hl.Enabled = e.outline and i <= MAX_OUTLINES
 		m.bb.Adornee = s.ch:FindFirstChild("Head") or s.root
-		m.bb.Enabled = e.names or e.info or e.espCashDirty or e.espCashBank or e.espLoot
+		m.bb.Enabled = e.names or e.info or e.espCashDirty or e.espCashBank or e.espLoot or e.espHealth or e.espWeapon or e.espDist
 		m.name.Visible = e.names
 		m.name.Text = s.p.DisplayName
 		m.name.TextColor3 = col
@@ -725,6 +739,35 @@ local function tick()
 		m.name.TextTransparency = fade
 		m.info.TextTransparency = 0.15 + fade
 		m.money.TextTransparency = 0.1 + fade
+
+		local extraY = (e.names and 15 or 0) + (e.info and 13 or 0) + (m.money.Visible and 13 or 0)
+		m.health.Visible = e.espHealth
+		if e.espHealth then
+			local hum = s.ch:FindFirstChildOfClass("Humanoid")
+			local hp = hum and math.floor(hum.Health) or 0
+			local maxHp = hum and math.max(hum.MaxHealth, 1) or 100
+			local pct = math.clamp(hp / maxHp, 0, 1)
+			m.health.TextColor3 = Color3.fromRGB(math.floor((1-pct)*220), math.floor(pct*180+40), 60)
+			m.health.Text = string.format("HP %d/%d", hp, maxHp)
+			m.health.Position = UDim2.fromOffset(0, extraY)
+			m.health.TextTransparency = 0.1 + fade
+			extraY += 13
+		end
+		m.weapon.Visible = e.espWeapon
+		if e.espWeapon then
+			local wep = s.ch:GetAttribute("Weapon") or ""
+			local clean = (wep == "" or wep == "Fists") and "ไม่มีอาวุธ" or (wep:gsub("_(%d+)$",""):gsub("_"," "):sub(1,1):upper() .. wep:gsub("_(%d+)$",""):gsub("_"," "):sub(2))
+			m.weapon.Text = clean
+			m.weapon.Position = UDim2.fromOffset(0, extraY)
+			m.weapon.TextTransparency = 0.1 + fade
+			extraY += 13
+		end
+		m.distLbl.Visible = e.espDist
+		if e.espDist then
+			m.distLbl.Text = string.format("%dm", math.floor(s.dist))
+			m.distLbl.Position = UDim2.fromOffset(0, extraY)
+			m.distLbl.TextTransparency = 0.1 + fade
+		end
 	end
 	for p in pairs(marks) do
 		if p.Parent ~= Players then dropMark(p) end
@@ -1685,6 +1728,9 @@ R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default =
 R:Toggle({Name = "เงินสกปรก (เหลือง)", Default = e.espCashDirty, Callback = function(v) e.espCashDirty = v; sv() end}, "RRESPCashDirty")
 R:Toggle({Name = "เงินสะอาด / ธนาคาร (ขาว)", Default = e.espCashBank, Callback = function(v) e.espCashBank = v; sv() end}, "RRESPCashBank")
 R:Toggle({Name = "มูลค่าของในตัว (ฟ้า · ราคาขายของเกม)", Default = e.espLoot, Callback = function(v) e.espLoot = v; sv() end}, "RRESPLoot")
+R:Toggle({Name = "เลือด (HP)", Default = e.espHealth, Callback = function(v) e.espHealth = v; sv() end}, "RRESPHealth")
+R:Toggle({Name = "อาวุธ", Default = e.espWeapon, Callback = function(v) e.espWeapon = v; sv() end}, "RRESPWeapon")
+R:Toggle({Name = "ระยะ (แยกบรรทัด)", Default = e.espDist, Callback = function(v) e.espDist = v; sv() end}, "RRESPDist")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
 R:Toggle({Name = "ทอง: ป้ายเวลาเกิดที่กองทอง", Default = e.espGold, Callback = function(v) e.espGold = v; sv() end}, "RRESPGold")
