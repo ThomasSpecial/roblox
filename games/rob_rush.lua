@@ -717,7 +717,7 @@ local function tick()
 			if dirty > 0 then bits[#bits + 1] = ('<font color="#FFC83C">%s$</font>'):format(fmtMoney(dirty)) end
 			if bank > 0 then bits[#bits + 1] = ('<font color="#F2F2F2">%s$</font>'):format(fmtMoney(bank)) end
 			if loot > 0 then
-				bits[#bits + 1] = ('<font color="#7CFFB2">ของ %s$%s</font>'):format(fmtMoney(loot), gold > 0 and (" · ทอง " .. gold) or "")
+				bits[#bits + 1] = ('<font color="#7CFFB2">%s$</font>'):format(fmtMoney(loot))
 			end
 			m.money.Text = table.concat(bits, "  ")
 		end
