@@ -1688,21 +1688,24 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------------ anti-AFK
+local function pokeIdle()
+	if not alive() or not e.antiAfk then return end
+	pcall(function()
+		local VU = game:GetService("VirtualUser")
+		local cf = workspace.CurrentCamera.CFrame
+		VU:CaptureController()
+		VU:Button2Down(Vector2.new(0, 0), cf)
+		task.wait(0.2)
+		VU:Button2Up(Vector2.new(0, 0), cf)
+	end)
+end
+local idleConn = plr.Idled:Connect(pokeIdle)
 task.spawn(function()
-	local VU = game:GetService("VirtualUser")
-	-- ยิง input ทุก 15 นาที ไม่รอ Idled event (บางเกมบล็อก event นั้น)
 	while alive() do
-		task.wait(900)
-		if not alive() then break end
-		if e.antiAfk then
-			pcall(function()
-				VU:CaptureController()
-				VU:ClickButton2(Vector2.new())
-				task.wait(0.1)
-				VU:ClickButton2(Vector2.new())
-			end)
-		end
+		task.wait(60)
+		pokeIdle()
 	end
+	pcall(function() idleConn:Disconnect() end)
 end)
 
 -- ---------------------------------------------------------------------- UI
