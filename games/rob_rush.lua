@@ -1694,7 +1694,7 @@ local VEST_IDS = {"vest1_m1", "vest2_m1", "vest3_m1", "vest4_m1", "vest5_m1"}
 local VestLoot
 pcall(function() VestLoot = require(RS.RobRunCharacter.Loot) end)
 local InvRemote = RS:WaitForChild("RobRunCharacter"):WaitForChild("Inventory")
-local vest = {swaps = 0, lastAt = 0, outWarned = false, log = {}}
+local vest = {swaps = 0, misses = 0, outWarned = false, log = {}}
 local function vestItem(id) local it = VestLoot and VestLoot.ITEMS[id] return it and it.kind == "vest" and it or nil end
 local function vestShort(id) local it = vestItem(id) return it and (it.name:gsub(" Body Armor", "")) or tostring(id) end
 local function bagVests()
@@ -1730,8 +1730,34 @@ local function pickVest(cur)
 	end
 	return best
 end
+-- a swap is "pending" from FireServer until the server answers (RREq_vest / RRInv change, ~1 ping). Not RRArmor:
+-- a hit landing meanwhile would look like an answer and re-fire the same slot, which now holds the worn-out vest.
+-- No answer in time -> fire again (re-picked from the current bag); after 6 misses back off 2 s.
+local function vestStamp()
+	return tostring(plr:GetAttribute("RREq_vest")) .. "|" .. tostring(plr:GetAttribute("RRArmorMax")) .. "|" .. tostring(plr:GetAttribute("RRInv"))
+end
 local function vestCheck()
-	if not alive() or not (e.vestAuto or e.vestWearEmpty) or os.clock() - vest.lastAt < 1.5 then return end
+	if not alive() or not (e.vestAuto or e.vestWearEmpty) then return end
+	local now = os.clock()
+	if now < (vest.backoff or 0) then return end
+	if vest.pending then
+		if vestStamp() ~= vest.pending.stamp then
+			vest.pending = nil
+			vest.misses = 0
+		elseif now - vest.pending.at < math.max(0.45, plr:GetNetworkPing() * 2 + 0.15) then
+			return
+		else
+			vest.pending = nil
+			vest.misses = (vest.misses or 0) + 1
+			if vest.misses >= 6 then
+				vest.misses = 0
+				vest.backoff = now + 2
+				table.insert(vest.log, 1, os.date("%H:%M:%S") .. " เกมไม่ยอมให้ใส่ 6 ครั้ง (ล้ม/ตาย/ในรถ?) รอ 2 วิ")
+				if #vest.log > 6 then table.remove(vest.log) end
+				return
+			end
+		end
+	end
 	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.Health <= 0 then return end
 	local worn, cur, max = wornVest()
@@ -1740,15 +1766,16 @@ local function vestCheck()
 	if not need then return end
 	local v = pickVest(worn and cur or 0)
 	if not v then
-		if worn and e.vestOutAlert and not vest.outWarned then
+		if e.vestOutAlert and not vest.outWarned then
 			vest.outWarned = true
-			toast("vestout", "เกาะในกระเป๋าหมดแล้ว", ("ที่ใส่อยู่เหลือ %d/%d"):format(cur // 1, max), COLORS.Criminal, 6)
+			toast("vestout", "เกาะในกระเป๋าหมดแล้ว", worn and ("ที่ใส่อยู่เหลือ %d/%d"):format(cur // 1, max) or "ไม่ได้ใส่เกาะอยู่", COLORS.Criminal, 6)
 		end
 		return
 	end
 	vest.outWarned = false
-	vest.lastAt = os.clock()
+	vest.pending = {at = now, stamp = vestStamp()}
 	InvRemote:FireServer("equip", v.slot)
+	if (vest.misses or 0) > 0 then return end
 	vest.swaps += 1
 	local line = worn and ("%s %s %d → %s %d"):format(os.date("%H:%M:%S"), vestShort(worn), cur // 1, vestShort(v.id), v.armor)
 		or ("%s ใส่ %s %d (ไม่ได้ใส่อยู่)"):format(os.date("%H:%M:%S"), vestShort(v.id), v.armor)
@@ -1766,12 +1793,13 @@ local function vestStatus()
 end
 DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
 do
-	local conns = {
-		plr:GetAttributeChangedSignal("RRArmor"):Connect(function() pcall(vestCheck) end),
-		plr:GetAttributeChangedSignal("RREq_vest"):Connect(function() pcall(vestCheck) end),
-	}
+	local function run() pcall(vestCheck) end
+	local conns = {RunService.Heartbeat:Connect(run)}
+	for _, a in ipairs({"RRArmor", "RRArmorMax", "RREq_vest", "RRInv"}) do
+		conns[#conns + 1] = plr:GetAttributeChangedSignal(a):Connect(run)
+	end
 	task.spawn(function()
-		while alive() do task.wait(0.5); pcall(vestCheck) end
+		while alive() do task.wait(1) end
 		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	end)
 end
@@ -2028,7 +2056,7 @@ local launderLogLbl = PR:Label({Text = "-"})
 local VL = Tabs.Vest:Section({Side = "Left"})
 VL:Header({Text = "สลับเกาะอัตโนมัติ"})
 VL:Toggle({Name = "Auto สลับเกาะเมื่อใกล้พัง", Default = e.vestAuto, Callback = function(v) e.vestAuto = v; vest.outWarned = false; sv() end}, "RRVestAuto")
-VL:Slider({Name = "สลับเมื่อเกาะเหลือ ≤ (%)", Default = e.vestAt, Minimum = 0, Maximum = 90, DisplayMethod = "Round", Precision = 0,
+VL:Slider({Name = "สลับเมื่อเกาะเหลือ ≤ (%)", Default = e.vestAt, Minimum = 0, Maximum = 99, DisplayMethod = "Round", Precision = 0,
 	Callback = function(v) e.vestAt = v; sv() end}, "RRVestAt")
 local VEST_PICK = {{"best", "ดีสุดก่อน (เกาะมากสุด)"}, {"cheap", "ถูกสุดก่อน (เก็บตัวแพงไว้)"}, {"worn", "ใช้ตัวช้ำก่อน (เหลือน้อยก่อน)"}}
 VL:Dropdown({Name = "เลือกตัวไหนมาใส่", Multi = false, Required = true,
