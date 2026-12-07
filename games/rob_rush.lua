@@ -1346,7 +1346,9 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 			pickup.last = clock
 			local was = best.MaxActivationDistance
 			if far then best.MaxActivationDistance = math.huge end
-			for _ = 1, math.clamp(math.min(math.ceil(cash / 10000), space // 10000), 1, 5) do trigger(best, true) end
+			-- measured: the server pays one 10.000$ take every ~0.73 s no matter how many are sent, so two per
+			-- pulse is enough to never leave a gap
+			for _ = 1, math.clamp(math.min(math.ceil(cash / 10000), space // 10000), 1, 2) do trigger(best, true) end
 			if far then best.MaxActivationDistance = was end
 			if clock - (pickup.judgeAt or 0) > 1.2 then
 				pickup.judgeAt = clock
@@ -1374,6 +1376,7 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 		pickup.status = ("เงินบนโต๊ะ $%s · ห่าง %dm · ลองเก็บจากไกล"):format(fmtMoney(cash), bestD * M // 1)
 		if clock - pickup.remoteAt >= 3 then
 			pickup.remoteAt = clock
+			local probeAt = clock
 			local before = cash
 			local pp = best
 			local was = pp.MaxActivationDistance
@@ -1382,7 +1385,8 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 			pp.MaxActivationDistance = was
 			task.delay(1.2, function()
 				if pickup.remote == nil then
-					pickup.remote = (tonumber(pp:GetAttribute("RRPileCash")) or before) < before
+					-- judge by the payout event: the pile itself keeps growing while a sale is still running
+					pickup.remote = (pickup.soldAt or 0) >= probeAt
 					getgenv().__RRPileRemote = pickup.remote   -- survives reloads (not teleports)
 				end
 			end)
@@ -1397,7 +1401,7 @@ task.spawn(function()
 	if not inv or not alive() then return end
 	restoreCaps()
 	local c = inv.OnClientEvent:Connect(function(kind, a2, a3)
-		if alive() and kind == "sold" and a3 == -1 and type(a2) == "number" then pickup.got += a2 end
+		if alive() and kind == "sold" and a3 == -1 and type(a2) == "number" then pickup.got += a2; pickup.soldAt = os.clock() end
 		if alive() and kind == "full" then pickup.fullUntil = os.clock() + 3 end
 	end)
 	while alive() do task.wait(1) end
