@@ -1259,7 +1259,7 @@ DBG.ff = ff
 -- carries RRPileCash = cash left. Every take pays 10.000$ (Inventory event ("sold", 10000, -1)).
 -- Fire it every 0.12 s while RRPileCash > 0. Out of reach, it tries a remote take once every 3 s and
 -- remembers whether the server accepted it (pickup.remote = true / false).
-local pickup = {got = 0, status = "-", last = 0, scan = 0, list = {}, remote = nil, remoteAt = 0, busy = false}
+local pickup = {got = 0, status = "-", last = 0, scan = 0, list = {}, remote = getgenv().__RRPileRemote, remoteAt = 0, busy = false}
 local function pileList()
 	local out = {}
 	for _, root in ipairs({workspace:FindFirstChild("LootyMap"), workspace:FindFirstChild("RRMarkers")}) do
@@ -1309,16 +1309,27 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 	end
 	local cash = tonumber(best:GetAttribute("RRPileCash")) or 0
 	local reach = (best:GetAttribute("RRBaseDist") or 6) - 0.2
-	if bestD <= reach then
-		pickup.status = ("กำลังเก็บ · เหลือบนโต๊ะ $%s"):format(fmtMoney(cash))
-		if clock - pickup.last >= (useInstant() and 0.12 or 0.85) then
+	local far = bestD > reach
+	if (not far or (pickup.remote and bestD * M <= 60)) and useInstant() then
+		-- burst: one take per 10.000$ left (max 5) every 0.1 s; whatever the server pays, the pile attribute
+		-- drops and the next burst re-sizes itself
+		pickup.status = ("กำลังโกย%s · เหลือบนโต๊ะ $%s"):format(far and "จากไกล" or "", fmtMoney(cash))
+		if clock - pickup.last >= 0.1 then
 			pickup.last = clock
-			pickup.lastTry = clock
+			local was = best.MaxActivationDistance
+			if far then best.MaxActivationDistance = math.huge end
+			for _ = 1, math.clamp(math.ceil(cash / 10000), 1, 5) do trigger(best, true) end
+			if far then best.MaxActivationDistance = was end
+		end
+	elseif not far then
+		pickup.status = ("กำลังเก็บ (กดค้างตามเกม) · เหลือบนโต๊ะ $%s"):format(fmtMoney(cash))
+		if clock - pickup.last >= 0.85 then
+			pickup.last = clock
 			takePile(best)
 		end
-	elseif bestD * M <= 60 and pickup.remote ~= false then
+	elseif bestD * M <= 60 and pickup.remote == nil then
 		pickup.status = ("เงินบนโต๊ะ $%s · ห่าง %dm · ลองเก็บจากไกล"):format(fmtMoney(cash), bestD * M // 1)
-		if clock - pickup.remoteAt >= (pickup.remote and 0.12 or 3) then
+		if clock - pickup.remoteAt >= 3 then
 			pickup.remoteAt = clock
 			local before = cash
 			local pp = best
@@ -1329,6 +1340,7 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 			task.delay(1.2, function()
 				if pickup.remote == nil then
 					pickup.remote = (tonumber(pp:GetAttribute("RRPileCash")) or before) < before
+					getgenv().__RRPileRemote = pickup.remote   -- survives reloads (not teleports)
 				end
 			end)
 		end
