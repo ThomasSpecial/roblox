@@ -816,6 +816,8 @@ local function trigger(pp, instant)
 		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 		local at = pp.Parent and pp.Parent:IsA("Attachment") and pp.Parent.WorldPosition
 		if not root or not at or (root.Position - at).Magnitude > (pp:GetAttribute("RRBaseDist") or 6) + 1 then break end
+		local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+		if h and h.MoveDirection.Magnitude > 0.1 then break end   -- player wants to move: let go
 		task.wait(0.05)
 	end
 	pcall(function() pp:InputHoldEnd() end)
@@ -946,7 +948,7 @@ task.spawn(function()
 	stealEvConn = inv.OnClientEvent:Connect(function(kind, keys, cash, full)
 		if not alive() then return end
 		if kind == "loot" then steal.lastLoot = os.clock(); steal.instantFails = 0 end
-		if kind == "full" then steal.lastFull = os.clock() end
+		if kind == "full" then steal.lastFull = os.clock(); steal.invAtFull = plr:GetAttribute("RRInv") end
 		if kind == "loot" and steal.lastTry and os.clock() - steal.lastTry < 2 then
 			steal.lastTry = nil
 			steal.got += 1
@@ -1030,6 +1032,18 @@ task.spawn(function()
 		if steal.tried[best.node] and os.clock() - steal.tried[best.node] < 0.8 then continue end
 		steal.tried[best.node] = os.clock()
 		local inst = useInstant()
+		-- bag full: the game answers "full" and keeps nothing -- don't keep re-trying (each hold freezes the
+		-- character for a moment = jerky movement). Resume once the inventory changes.
+		if steal.invAtFull ~= nil and steal.invAtFull == plr:GetAttribute("RRInv") then
+			steal.status = "กระเป๋าเต็ม · หยุดขโมย (ทิ้ง/ขายของก่อน)"
+			continue
+		end
+		steal.invAtFull = nil
+		-- a real hold stops the character; only start one while standing still
+		if not inst and (hum.MoveDirection.Magnitude > 0.1 or hum.SeatPart) then
+			steal.status = "หยุดเดินข้างกอง แล้วจะกดค้างขโมยให้"
+			continue
+		end
 		steal.status = (inst and "ขโมย " or "กดค้างขโมย ") .. best.pp.ObjectText
 		steal.lastTry = os.clock()
 		if inst then checkInstant(steal.lastTry, best.pp.ObjectText) end
