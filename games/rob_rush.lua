@@ -75,6 +75,7 @@ local DEFAULTS = {
 	espHealth = false, espWeapon = false, espDist = false,
 	espGold = true, goldHud = true,
 	antiAfk = true, autoRejoin = true,
+	vestAuto = false, vestAt = 30, vestPick = "best", vestWearEmpty = true, vestOutAlert = true, vestDeny = {},
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -1687,6 +1688,94 @@ task.spawn(function()
 	noclipRestore()
 end)
 
+-- ------------------------------------------------------------------ auto vest swap
+-- bag entries carry what is left of a used vest: "vest1_m1*7"; no suffix = never worn (full)
+local VEST_IDS = {"vest1_m1", "vest2_m1", "vest3_m1", "vest4_m1", "vest5_m1"}
+local VestLoot
+pcall(function() VestLoot = require(RS.RobRunCharacter.Loot) end)
+local InvRemote = RS:WaitForChild("RobRunCharacter"):WaitForChild("Inventory")
+local vest = {swaps = 0, lastAt = 0, outWarned = false, log = {}}
+local function vestItem(id) local it = VestLoot and VestLoot.ITEMS[id] return it and it.kind == "vest" and it or nil end
+local function vestShort(id) local it = vestItem(id) return it and (it.name:gsub(" Body Armor", "")) or tostring(id) end
+local function bagVests()
+	local list, i = {}, 0
+	for entry in (tostring(plr:GetAttribute("RRInv") or "") .. ","):gmatch("([^,]*),") do
+		i += 1
+		local id, n = entry:match("^([^%*]+)%*?(%d*)$")
+		local it = id and vestItem(id)
+		if it then
+			list[#list + 1] = {slot = i, id = id, armor = tonumber(n) or it.armor, max = it.armor,
+				eff = (tonumber(n) or it.armor) / (1 - (it.resist or 0)), price = it.price or 0}
+		end
+	end
+	return list
+end
+local function wornVest()
+	local w = plr:GetAttribute("RREq_vest")
+	if type(w) ~= "string" or w == "" then return nil, 0, 0 end
+	return w, plr:GetAttribute("RRArmor") or 0, plr:GetAttribute("RRArmorMax") or 0
+end
+local function usable(v) return not e.vestDeny[v.id] and v.armor > v.max * e.vestAt / 100 end
+local function pickVest(cur)
+	local best
+	for _, v in ipairs(bagVests()) do
+		if usable(v) and v.armor > cur then
+			local better
+			if not best then better = true
+			elseif e.vestPick == "cheap" then better = v.price < best.price or (v.price == best.price and v.armor > best.armor)
+			elseif e.vestPick == "worn" then better = v.armor < best.armor or (v.armor == best.armor and v.price < best.price)
+			else better = v.eff > best.eff end
+			if better then best = v end
+		end
+	end
+	return best
+end
+local function vestCheck()
+	if not alive() or not e.vestAuto or os.clock() - vest.lastAt < 1.5 then return end
+	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then return end
+	local worn, cur, max = wornVest()
+	local need
+	if worn then need = max > 0 and cur <= max * e.vestAt / 100 else need = e.vestWearEmpty end
+	if not need then return end
+	local v = pickVest(worn and cur or 0)
+	if not v then
+		if worn and e.vestOutAlert and not vest.outWarned then
+			vest.outWarned = true
+			toast("vestout", "เกาะในกระเป๋าหมดแล้ว", ("ที่ใส่อยู่เหลือ %d/%d"):format(cur // 1, max), COLORS.Criminal, 6)
+		end
+		return
+	end
+	vest.outWarned = false
+	vest.lastAt = os.clock()
+	InvRemote:FireServer("equip", v.slot)
+	vest.swaps += 1
+	local line = worn and ("%s %s %d → %s %d"):format(os.date("%H:%M:%S"), vestShort(worn), cur // 1, vestShort(v.id), v.armor)
+		or ("%s ใส่ %s %d (ไม่ได้ใส่อยู่)"):format(os.date("%H:%M:%S"), vestShort(v.id), v.armor)
+	table.insert(vest.log, 1, line)
+	if #vest.log > 6 then table.remove(vest.log) end
+	toast("vestswap", "สลับเกาะแล้ว", line:sub(10), COLORS.Party, 3)
+end
+local function vestStatus()
+	local worn, cur, max = wornVest()
+	local list, ok, sum = bagVests(), 0, 0
+	for _, v in ipairs(list) do if usable(v) then ok += 1; sum += v.armor end end
+	return ("ใส่อยู่: %s\nในกระเป๋า: %d ตัว · ใช้ได้ %d ตัว (รวม %d)\nสลับไปแล้ว %d ครั้ง%s"):format(
+		worn and ("%s %d/%d"):format(vestShort(worn), cur // 1, max) or "ไม่ได้ใส่",
+		#list, ok, sum, vest.swaps, e.vestAuto and "" or " · ปิดอยู่")
+end
+DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
+do
+	local conns = {
+		plr:GetAttributeChangedSignal("RRArmor"):Connect(function() pcall(vestCheck) end),
+		plr:GetAttributeChangedSignal("RREq_vest"):Connect(function() pcall(vestCheck) end),
+	}
+	task.spawn(function()
+		while alive() do task.wait(0.5); pcall(vestCheck) end
+		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	end)
+end
+
 -- ------------------------------------------------------------------ anti-AFK
 local function pokeIdle()
 	if not alive() or not e.antiAfk then return end
@@ -1759,6 +1848,7 @@ local Tabs = {
 	Alarm = TG:Tab({Name = "แจ้งเตือน", Image = "rbxassetid://10709769841"}),
 	Auto = TG:Tab({Name = "Auto", Image = "rbxassetid://10723346959"}),
 	Process = TG:Tab({Name = "Process", Image = "rbxassetid://10709769841"}),
+	Vest = TG:Tab({Name = "เกาะ", Image = "rbxassetid://10734950309"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 local function setText(lbl, txt) restoreCaps(); lbl:UpdateName(txt) end
@@ -1935,6 +2025,39 @@ local launderLbl = PR:Label({Text = "-"})
 PR:Header({Text = "บันทึก"})
 local launderLogLbl = PR:Label({Text = "-"})
 
+local VL = Tabs.Vest:Section({Side = "Left"})
+VL:Header({Text = "สลับเกาะอัตโนมัติ"})
+VL:Toggle({Name = "Auto สลับเกาะเมื่อใกล้พัง", Default = e.vestAuto, Callback = function(v) e.vestAuto = v; vest.outWarned = false; sv() end}, "RRVestAuto")
+VL:Slider({Name = "สลับเมื่อเกาะเหลือ ≤ (%)", Default = e.vestAt, Minimum = 0, Maximum = 90, DisplayMethod = "Round", Precision = 0,
+	Callback = function(v) e.vestAt = v; sv() end}, "RRVestAt")
+local VEST_PICK = {{"best", "ดีสุดก่อน (เกาะมากสุด)"}, {"cheap", "ถูกสุดก่อน (เก็บตัวแพงไว้)"}, {"worn", "ใช้ตัวช้ำก่อน (เหลือน้อยก่อน)"}}
+VL:Dropdown({Name = "เลือกตัวไหนมาใส่", Multi = false, Required = true,
+	Options = {VEST_PICK[1][2], VEST_PICK[2][2], VEST_PICK[3][2]},
+	Default = e.vestPick == "cheap" and 2 or e.vestPick == "worn" and 3 or 1,
+	Callback = function(v)
+		local pick = type(v) == "string" and v or (type(v) == "table" and (v[1] or next(v)))
+		for _, p in ipairs(VEST_PICK) do if p[2] == pick then e.vestPick = p[1] end end
+		sv()
+	end}, "RRVestPick")
+local vestNames = {}
+for _, id in ipairs(VEST_IDS) do local it = vestItem(id); vestNames[#vestNames + 1] = it and ("%s (%d)"):format(it.name, it.armor) or id end
+VL:Dropdown({Name = "ใช้เกาะรุ่นไหนบ้าง", Multi = true, Required = false, Options = vestNames,
+	Default = (function() local d = {} for i, id in ipairs(VEST_IDS) do if not e.vestDeny[id] then d[#d + 1] = vestNames[i] end end return d end)(),
+	Callback = function(v)
+		local on = {}
+		for _, n in ipairs(pickedNames(v)) do on[n] = true end
+		for i, id in ipairs(VEST_IDS) do e.vestDeny[id] = (not on[vestNames[i]]) or nil end
+		sv()
+	end}, "RRVestAllow")
+VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกาะอยู่ (เกาะพัง/เกิดใหม่)", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
+VL:Toggle({Name = "แจ้งเตือนเมื่อเกาะในกระเป๋าหมด", Default = e.vestOutAlert, Callback = function(v) e.vestOutAlert = v; sv() end}, "RRVestOutAlert")
+VL:Label({Text = "เกาะที่ถอดออกจะกลับเข้ากระเป๋าพร้อมค่าที่เหลือ\nตัวที่เหลือ ≤ % ที่ตั้งไว้จะไม่ถูกหยิบมาใส่อีก\nใส่ได้เฉพาะเกาะในกระเป๋า (ไม่ใช่ในตู้ที่บ้าน)"})
+local VR = Tabs.Vest:Section({Side = "Right"})
+VR:Header({Text = "สถานะ"})
+local vestLbl = VR:Label({Text = "-"})
+VR:Header({Text = "สลับล่าสุด"})
+local vestLogLbl = VR:Label({Text = "-"})
+
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "RRESPToggleUI")
@@ -1970,6 +2093,8 @@ task.spawn(function()
 			setText(carLbl, "ลงรถล่าสุด: " .. car.last)
 			setText(launderLbl, launder.status)
 			setText(pickupLbl, pickup.status)
+			setText(vestLbl, vestStatus())
+			setText(vestLogLbl, #vest.log > 0 and table.concat(vest.log, "\n") or "-")
 			setText(launderLogLbl, #launder.log > 0 and table.concat(launder.log, "\n") or "-")
 			do
 				local TAG = {party = "ตี้", friend = "เพื่อน Roblox", list = "เลือกเอง"}
