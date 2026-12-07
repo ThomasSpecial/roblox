@@ -1379,17 +1379,33 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 	-- the cash pile keeps its own instant check (gold may need a real hold while this pile doesn't)
 	if pickup.holdOnly and clock > pickup.retryAt then pickup.holdOnly, pickup.fails = false, 0 end
 	local inst = e.stealInstant and not pickup.holdOnly
+	-- only right after one of OUR deals (other players' piles / old piles: every take makes the game holster
+	-- and re-draw the gun = jerky character)
+	if clock - (pickup.dealAt or -1e9) > 900 and clock - (pickup.soldAt or -1e9) > 60 then
+		pickup.status = ("เงินบนโต๊ะ $%s · ไม่ใช่ดีลของเรา (ขายของก่อนแล้วจะโกยให้)"):format(fmtMoney(cash))
+		return
+	end
 	if (not far or (pickup.remote and bestD * M <= 60)) and inst then
 		-- burst: one take per 10.000$ left (max 5) every 0.1 s; whatever the server pays, the pile attribute
 		-- drops and the next burst re-sizes itself
 		pickup.status = ("กำลังโกย%s · เหลือบนโต๊ะ $%s"):format(far and "จากไกล" or "", fmtMoney(cash))
-		if clock - pickup.last >= 0.1 then
+		-- rejected: no payout for a while -> leave this pile alone for 60 s
+		if (pickup.noPayUntil or 0) > clock then
+			pickup.status = ("เงินบนโต๊ะ $%s · เกมไม่จ่าย (อาจไม่ใช่ของเรา) · รอ %ds"):format(fmtMoney(cash), (pickup.noPayUntil - clock) // 1 + 1)
+			return
+		end
+		-- measured: the server pays one 10.000$ take every ~0.73 s however many are sent; one take every 0.4 s
+		-- never leaves a gap
+		if clock - pickup.last >= 0.4 then
 			pickup.last = clock
+			if (pickup.soldAt or 0) >= (pickup.firstFire or 0) then pickup.firstFire = clock end
+			if clock - pickup.firstFire > 2.5 then
+				pickup.noPayUntil, pickup.firstFire = clock + 60, nil
+				return
+			end
 			local was = best.MaxActivationDistance
 			if far then best.MaxActivationDistance = math.huge end
-			-- measured: the server pays one 10.000$ take every ~0.73 s no matter how many are sent, so two per
-			-- pulse is enough to never leave a gap
-			for _ = 1, math.clamp(math.min(math.ceil(cash / 10000), space // 10000), 1, 2) do trigger(best, true) end
+			trigger(best, true)
 			if far then best.MaxActivationDistance = was end
 			if clock - (pickup.judgeAt or 0) > 1.2 then
 				pickup.judgeAt = clock
@@ -1443,6 +1459,7 @@ task.spawn(function()
 	restoreCaps()
 	local c = inv.OnClientEvent:Connect(function(kind, a2, a3)
 		if alive() and kind == "sold" and a3 == -1 and type(a2) == "number" then pickup.got += a2; pickup.soldAt = os.clock() end
+		if alive() and kind == "sold" and a3 ~= -1 then pickup.dealAt = os.clock(); pickup.noPayUntil = nil end
 		if alive() and kind == "full" then pickup.fullUntil = os.clock() + 3 end
 	end)
 	while alive() do task.wait(1) end
