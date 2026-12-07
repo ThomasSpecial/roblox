@@ -1742,6 +1742,7 @@ local function vestCheck()
 	if now < (vest.backoff or 0) then return end
 	if vest.pending then
 		if vestStamp() ~= vest.pending.stamp then
+			vest.lastMs = (now - vest.pending.at) * 1000 // 1
 			vest.pending = nil
 			vest.misses = 0
 		elseif now - vest.pending.at < math.max(0.45, plr:GetNetworkPing() * 2 + 0.15) then
@@ -1787,9 +1788,9 @@ local function vestStatus()
 	local worn, cur, max = wornVest()
 	local list, ok, sum = bagVests(), 0, 0
 	for _, v in ipairs(list) do if usable(v) then ok += 1; sum += v.armor end end
-	return ("ใส่อยู่: %s\nในกระเป๋า: %d ตัว · ใช้ได้ %d ตัว (รวม %d)\nสลับไปแล้ว %d ครั้ง%s"):format(
+	return ("ใส่อยู่: %s\nในกระเป๋า: %d ตัว · ใช้ได้ %d ตัว (รวม %d)\nสลับไปแล้ว %d ครั้ง · เซิร์ฟใส่ให้ใน %s · ping %dms%s"):format(
 		worn and ("%s %d/%d"):format(vestShort(worn), cur // 1, max) or "ไม่ได้ใส่",
-		#list, ok, sum, vest.swaps, e.vestAuto and "" or " · สลับตอนใกล้พังปิดอยู่")
+		#list, ok, sum, vest.swaps, vest.lastMs and (vest.lastMs .. "ms") or "-", plr:GetNetworkPing() * 1000 // 1, e.vestAuto and "" or " · สลับตอนใกล้พังปิดอยู่")
 end
 DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
 do
