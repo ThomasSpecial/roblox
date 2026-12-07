@@ -74,7 +74,7 @@ local DEFAULTS = {
 	espCashDirty = false, espCashBank = false, espLoot = true,
 	espHealth = false, espWeapon = false, espDist = false,
 	espGold = true, goldHud = true,
-	antiAfk = true,
+	antiAfk = true, autoRejoin = true,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -1700,6 +1700,42 @@ local function pokeIdle()
 	end)
 end
 local idleConn = plr.Idled:Connect(pokeIdle)
+
+-- auto reconnect: kicked / lost connection -> keep rejoining; the loader is queued so the script comes back too
+local LOADER_URL = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/loader.lua"
+local rejoining = false
+local function rejoin(msg)
+	if rejoining or not alive() or not e.autoRejoin then return end
+	local low = tostring(msg or ""):lower()
+	if low:find("same account") or low:find("different device") or low:find("another device") then return end
+	rejoining = true
+	local qot = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+	if qot then pcall(qot, ('loadstring(game:HttpGet("%s"))()'):format(LOADER_URL)) end
+	local TPS = game:GetService("TeleportService")
+	local place, job = game.PlaceId, game.JobId
+	task.spawn(function()
+		task.wait(3)
+		local n = 0
+		while e.autoRejoin do
+			n += 1
+			pcall(function()
+				if n <= 2 and job ~= "" then TPS:TeleportToPlaceInstance(place, job, plr) else TPS:Teleport(place, plr) end
+			end)
+			task.wait(n <= 5 and 10 or 30)
+		end
+		rejoining = false
+	end)
+end
+pcall(function()
+	game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg)
+		if msg ~= "" then rejoin(msg) end
+	end)
+end)
+pcall(function()
+	game:GetService("CoreGui").RobloxPromptGui.promptOverlay.ChildAdded:Connect(function(c)
+		if c.Name == "ErrorPrompt" then task.wait(1); rejoin(game:GetService("GuiService"):GetErrorMessage()) end
+	end)
+end)
 task.spawn(function()
 	while alive() do
 		task.wait(60)
@@ -1904,6 +1940,7 @@ S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "RRESPToggleUI")
 S:Header({Text = "กันหลุด"})
 S:Toggle({Name = "Anti-AFK (Roblox เตะคนยืนนิ่ง 20 นาที)", Default = e.antiAfk, Callback = function(v) e.antiAfk = v; sv() end}, "RRAntiAfk")
+S:Toggle({Name = "Auto Reconnect (โดนเตะ/เน็ตหลุด → เข้าใหม่เรื่อยๆ)", Default = e.autoRejoin, Callback = function(v) e.autoRejoin = v; sv() end}, "RRAutoRejoin")
 S:Header({Text = "สคริปต์"})
 S:Button({Name = "ปิดสคริปต์ (ลบ ESP ทั้งหมด)", Callback = function() pcall(function() Win:Unload() end) end})
 S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
