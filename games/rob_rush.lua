@@ -1806,7 +1806,7 @@ local function refreshVestHud()
 	if not alive() then return end
 	local list = bagVests()
 	local worn, cur, max = wornVest()
-	vestHud.Visible = e.vestHud and (worn ~= nil or #list > 0)
+	vestHud.Visible = e.vestHud and e.vestAuto and (worn ~= nil or #list > 0)
 	if not vestHud.Visible then return end
 	local byId, okN, okSum, dead = {}, 0, 0, 0
 	for _, v in ipairs(list) do
@@ -1825,7 +1825,6 @@ local function refreshVestHud()
 	}
 	if #parts > 0 then lines[#lines + 1] = '<font color="#B8B8C0">' .. table.concat(parts, " · ") .. "</font>" end
 	if dead > 0 then lines[#lines + 1] = ('<font color="#7A7A85">ช้ำ/หมด %d ตัว</font>'):format(dead) end
-	if not (e.vestAuto or e.vestWearEmpty) then lines[#lines + 1] = '<font color="#7A7A85">auto ปิดอยู่</font>' end
 	vestHud.Text = table.concat(lines, "\n")
 end
 DBG.vest.hud = vestHud
@@ -2094,7 +2093,7 @@ local launderLogLbl = PR:Label({Text = "-"})
 
 local VL = Tabs.Vest:Section({Side = "Left"})
 VL:Header({Text = "สลับเกาะอัตโนมัติ"})
-VL:Toggle({Name = "Auto สลับเกาะเมื่อใกล้พัง", Default = e.vestAuto, Callback = function(v) e.vestAuto = v; vest.outWarned = false; sv() end}, "RRVestAuto")
+VL:Toggle({Name = "Auto สลับเกาะเมื่อใกล้พัง", Default = e.vestAuto, Callback = function(v) e.vestAuto = v; vest.outWarned = false; sv(); pcall(refreshVestHud) end}, "RRVestAuto")
 VL:Slider({Name = "สลับเมื่อเกาะเหลือ ≤ (%)", Default = e.vestAt, Minimum = 0, Maximum = 99, DisplayMethod = "Round", Precision = 0,
 	Callback = function(v) e.vestAt = v; sv() end}, "RRVestAt")
 local VEST_PICK = {{"best", "ดีสุดก่อน (เกาะมากสุด)"}, {"cheap", "ถูกสุดก่อน (เก็บตัวแพงไว้)"}, {"worn", "ใช้ตัวช้ำก่อน (เหลือน้อยก่อน)"}}
@@ -2117,7 +2116,7 @@ VL:Dropdown({Name = "ใช้เกาะรุ่นไหนบ้าง", Mu
 		sv()
 	end}, "RRVestAllow")
 VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกาะอยู่ (เกาะพัง/เกิดใหม่) · ทำงานแม้ปิดสลับ", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
-VL:Toggle({Name = "แสดงแผงเกาะที่ขอบซ้าย (เหนือแผงทอง)", Default = e.vestHud, Callback = function(v) e.vestHud = v; sv(); pcall(refreshVestHud) end}, "RRVestHud")
+VL:Toggle({Name = "แสดงแผงเกาะที่ขอบซ้าย (เฉพาะตอนเปิด Auto สลับ)", Default = e.vestHud, Callback = function(v) e.vestHud = v; sv(); pcall(refreshVestHud) end}, "RRVestHud")
 VL:Toggle({Name = "แจ้งเตือนเมื่อเกาะในกระเป๋าหมด", Default = e.vestOutAlert, Callback = function(v) e.vestOutAlert = v; sv() end}, "RRVestOutAlert")
 VL:Label({Text = "เกาะที่ถอดออกจะกลับเข้ากระเป๋าพร้อมค่าที่เหลือ\nตัวที่เหลือ ≤ % ที่ตั้งไว้จะไม่ถูกหยิบมาใส่อีก\nใส่ได้เฉพาะเกาะในกระเป๋า (ไม่ใช่ในตู้ที่บ้าน)"})
 local VR = Tabs.Vest:Section({Side = "Right"})
