@@ -1275,6 +1275,21 @@ local function pileList()
 	end
 	return out
 end
+local function cashSpace()
+	local stack = 25000
+	pcall(function() stack = require(RS.RobRunCharacter.Loot).CASH_STACK or stack end)
+	local space, slots = 0, 0
+	for item in ((plr:GetAttribute("RRInv") or "") .. ","):gmatch("([^,]*),") do
+		slots += 1
+		if item == "" then
+			space += stack
+		elseif item:find("^cash_1") then
+			space += math.max(stack - (tonumber(item:match("%*(%d+)")) or stack), 0)
+		end
+	end
+	return space
+end
+pickup.cashSpace = cashSpace
 local function ppPos(pp)
 	local at = pp.Parent
 	return at and (at:IsA("Attachment") and at.WorldPosition or at:IsA("BasePart") and at.Position) or nil
@@ -1314,7 +1329,16 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 	local cash = tonumber(best:GetAttribute("RRPileCash")) or 0
 	local reach = (best:GetAttribute("RRBaseDist") or 6) - 0.2
 	local far = bestD > reach
-	if (not far or (pickup.remote and bestD * M <= 60)) and useInstant() then
+	-- carry limit: cash sits in inventory slots as cash_1*n stacks of Loot CASH_STACK (25.000$); one take = 10.000$
+	local space = cashSpace()
+	if space < 10000 or clock < (pickup.fullUntil or 0) then
+		pickup.status = ("กระเป๋าเต็ม (ใส่เงินได้อีก $%s) · หยุดโกย · เหลือบนโต๊ะ $%s"):format(fmtMoney(math.max(space, 0)), fmtMoney(cash))
+		return
+	end
+	-- the cash pile keeps its own instant check (gold may need a real hold while this pile doesn't)
+	if pickup.holdOnly and clock > pickup.retryAt then pickup.holdOnly, pickup.fails = false, 0 end
+	local inst = e.stealInstant and not pickup.holdOnly
+	if (not far or (pickup.remote and bestD * M <= 60)) and inst then
 		-- burst: one take per 10.000$ left (max 5) every 0.1 s; whatever the server pays, the pile attribute
 		-- drops and the next burst re-sizes itself
 		pickup.status = ("กำลังโกย%s · เหลือบนโต๊ะ $%s"):format(far and "จากไกล" or "", fmtMoney(cash))
@@ -1322,14 +1346,29 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 			pickup.last = clock
 			local was = best.MaxActivationDistance
 			if far then best.MaxActivationDistance = math.huge end
-			for _ = 1, math.clamp(math.ceil(cash / 10000), 1, 5) do trigger(best, true) end
+			for _ = 1, math.clamp(math.min(math.ceil(cash / 10000), space // 10000), 1, 5) do trigger(best, true) end
 			if far then best.MaxActivationDistance = was end
+			if clock - (pickup.judgeAt or 0) > 1.2 then
+				pickup.judgeAt = clock
+				local pp, before = best, cash
+				task.delay(1, function()
+					if not alive() then return end
+					local after = tonumber(pp:GetAttribute("RRPileCash")) or before
+					if after < before or after == 0 then pickup.fails = 0 return end
+					if clock < (pickup.fullUntil or 0) then return end
+					pickup.fails = (pickup.fails or 0) + 1
+					if pickup.fails >= 2 and not far then
+						pickup.holdOnly, pickup.retryAt = true, os.clock() + 300
+					end
+				end)
+			end
 		end
 	elseif not far then
 		pickup.status = ("กำลังเก็บ (กดค้างตามเกม) · เหลือบนโต๊ะ $%s"):format(fmtMoney(cash))
-		if clock - pickup.last >= 0.85 then
+		if clock - pickup.last >= 0.85 and not pickup.busy then
 			pickup.last = clock
-			takePile(best)
+			pickup.busy = true
+			task.spawn(function() trigger(best, false); pickup.busy = false end)
 		end
 	elseif bestD * M <= 60 and pickup.remote == nil then
 		pickup.status = ("เงินบนโต๊ะ $%s · ห่าง %dm · ลองเก็บจากไกล"):format(fmtMoney(cash), bestD * M // 1)
@@ -1359,6 +1398,7 @@ task.spawn(function()
 	restoreCaps()
 	local c = inv.OnClientEvent:Connect(function(kind, a2, a3)
 		if alive() and kind == "sold" and a3 == -1 and type(a2) == "number" then pickup.got += a2 end
+		if alive() and kind == "full" then pickup.fullUntil = os.clock() + 3 end
 	end)
 	while alive() do task.wait(1) end
 	pcall(function() c:Disconnect() end)
