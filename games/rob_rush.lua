@@ -71,7 +71,7 @@ local DEFAULTS = {
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
 	espDeathBag = true, espMoneyBag = true, espCargo = false, itemDist = 400,
-	espCashDirty = false, espCashBank = false,
+	espCashDirty = false, espCashBank = false, espLoot = true,
 	espGold = true, goldHud = true,
 	antiAfk = true,
 }
@@ -358,6 +358,35 @@ local function newMark(p)
 	local m = {hl = hl, bb = bb, name = name, info = info, money = money}
 	marks[p] = m
 	return m
+end
+-- carried loot value: RRInv + RRPockets ("id*count" per slot), priced with the game's own Loot.sellPrice
+-- (the "Price ~" shown in the inventory). Cash stacks are left out (that's the dirty-cash number).
+local LootMod
+pcall(function() LootMod = require(RS:WaitForChild("RobRunCharacter", 10):WaitForChild("Loot", 10)) end)
+local lootCache = setmetatable({}, {__mode = "k"})
+local function carriedLoot(p)
+	local inv, pockets = p:GetAttribute("RRInv") or "", p:GetAttribute("RRPockets") or ""
+	local c = lootCache[p]
+	if c and c.inv == inv and c.pockets == pockets then return c.value, c.gold end
+	local value, gold = 0, 0
+	if LootMod then
+		for item in (inv .. "," .. pockets .. ","):gmatch("([^,]*),") do
+			local id, n = item:match("^([^*]+)%*?(%d*)$")
+			if id and id ~= "" and id ~= "cash_1" then
+				n = tonumber(n) or 1
+				local ok, price = pcall(LootMod.sellPrice, id)
+				if ok and type(price) == "number" then
+					local def = LootMod.ITEMS[id]
+					-- ammo prices are per lot
+					local lot = def and def.kind == "ammo" and def.lot or 1
+					value += price * n / math.max(lot, 1)
+				end
+				if id:find("gold") then gold += n end
+			end
+		end
+	end
+	lootCache[p] = {inv = inv, pockets = pockets, value = math.floor(value), gold = gold}
+	return math.floor(value), gold
 end
 local function fmtMoney(n)   -- 134559 -> 134.559 (game style)
 	local str = tostring(math.floor(n))
@@ -661,7 +690,7 @@ local function tick()
 		m.hl.FillTransparency = e.fill and 0.8 or 1
 		m.hl.Enabled = e.outline and i <= MAX_OUTLINES
 		m.bb.Adornee = s.ch:FindFirstChild("Head") or s.root
-		m.bb.Enabled = e.names or e.info or e.espCashDirty or e.espCashBank
+		m.bb.Enabled = e.names or e.info or e.espCashDirty or e.espCashBank or e.espLoot
 		m.name.Visible = e.names
 		m.name.Text = s.p.DisplayName
 		m.name.TextColor3 = col
@@ -678,13 +707,18 @@ local function tick()
 		local dirty, bank = tonumber(s.p:GetAttribute("RRDirtyCash")) or 0, tonumber(s.p:GetAttribute("RRCash")) or 0
 		if not e.espCashDirty then dirty = 0 end
 		if not e.espCashBank then bank = 0 end
-		m.money.Visible = dirty > 0 or bank > 0
+		local loot, gold = 0, 0
+		if e.espLoot then loot, gold = carriedLoot(s.p) end
+		m.money.Visible = dirty > 0 or bank > 0 or loot > 0
 		if m.money.Visible then
 			local y = (e.names and 15 or 0) + (e.info and 13 or 0)
 			m.money.Position = UDim2.fromOffset(0, y)
 			local bits = {}
 			if dirty > 0 then bits[#bits + 1] = ('<font color="#FFC83C">%s$</font>'):format(fmtMoney(dirty)) end
 			if bank > 0 then bits[#bits + 1] = ('<font color="#F2F2F2">%s$</font>'):format(fmtMoney(bank)) end
+			if loot > 0 then
+				bits[#bits + 1] = ('<font color="#7CFFB2">ของ %s$%s</font>'):format(fmtMoney(loot), gold > 0 and (" · ทอง " .. gold) or "")
+			end
 			m.money.Text = table.concat(bits, "  ")
 		end
 		local fade = math.clamp((s.dist - 40) / math.max(e.maxDist - 40, 1), 0, 1) * 0.45
@@ -1643,6 +1677,7 @@ R:Toggle({Name = "ชื่อ", Default = e.names, Callback = function(v) e.nam
 R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default = e.info, Callback = function(v) e.info = v; sv() end}, "RRESPInfo")
 R:Toggle({Name = "เงินสกปรก (เหลือง)", Default = e.espCashDirty, Callback = function(v) e.espCashDirty = v; sv() end}, "RRESPCashDirty")
 R:Toggle({Name = "เงินสะอาด / ธนาคาร (ขาว)", Default = e.espCashBank, Callback = function(v) e.espCashBank = v; sv() end}, "RRESPCashBank")
+R:Toggle({Name = "มูลค่าของในตัว (เขียว · ราคาขายของเกม)", Default = e.espLoot, Callback = function(v) e.espLoot = v; sv() end}, "RRESPLoot")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
 R:Toggle({Name = "ทอง: ป้ายเวลาเกิดที่กองทอง", Default = e.espGold, Callback = function(v) e.espGold = v; sv() end}, "RRESPGold")
