@@ -882,7 +882,26 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------------ instant / auto steal (loot nodes)
-local steal = {status = "-", got = 0, log = {}, tried = {}, patched = {}, lastTry = nil, walk = {skip = {}}}
+local steal = {status = "-", got = 0, log = {}, tried = {}, patched = {}, lastTry = nil, walk = {skip = {}},
+	lastLoot = 0, lastFull = 0, instantFails = 0, holdOnly = false, retryAt = 0, busy = false}
+-- If the server stops accepting a 0-second hold (game update), fall back to holding the prompt for its real
+-- time (RRHoldTime) and leave the prompt's own hold alone so pressing E works normally again. Retry instant
+-- every 5 minutes in case it comes back.
+local function useInstant() return e.stealInstant and not steal.holdOnly end
+local function checkInstant(t0, name)
+	if os.clock() < (steal.checkUntil or 0) then return end   -- fast mode fires every 0.1 s; judge once per window
+	steal.checkUntil = os.clock() + 1.5
+	task.delay(1.4, function()
+		if not alive() or steal.holdOnly then return end
+		if steal.lastLoot >= t0 - 0.3 or steal.lastFull >= t0 - 0.3 then steal.instantFails = 0 return end
+		steal.instantFails += 1
+		if steal.instantFails >= 2 then
+			steal.holdOnly = true
+			steal.retryAt = os.clock() + 300
+			stealLog("เกมไม่รับการกดไว (" .. name .. ") → เปลี่ยนเป็นกดค้างตามเวลาเกมอัตโนมัติ")
+		end
+	end)
+end
 local function stealLog(line)
 	table.insert(steal.log, 1, os.date("%H:%M:%S") .. "  " .. line)
 	while #steal.log > 6 do table.remove(steal.log) end
@@ -922,6 +941,8 @@ task.spawn(function()
 	restoreCaps()
 	stealEvConn = inv.OnClientEvent:Connect(function(kind, keys, cash, full)
 		if not alive() then return end
+		if kind == "loot" then steal.lastLoot = os.clock(); steal.instantFails = 0 end
+		if kind == "full" then steal.lastFull = os.clock() end
 		if kind == "loot" and steal.lastTry and os.clock() - steal.lastTry < 2 then
 			steal.lastTry = nil
 			steal.got += 1
@@ -939,10 +960,14 @@ task.spawn(function()
 		task.wait(0.15)
 		local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 		local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+		if steal.holdOnly and os.clock() > steal.retryAt then
+			steal.holdOnly, steal.instantFails = false, 0
+			stealLog("ลองกดไวอีกรอบ")
+		end
 		local list = (e.stealInstant or e.stealAuto) and lootPrompts() or {}
 		-- instant: pressing E yourself steals at once (the prompt's hold is cut to 0 on this client only)
 		for _, l in ipairs(list) do
-			if e.stealInstant and wantSteal(l.node, l.pp) then
+			if useInstant() and wantSteal(l.node, l.pp) then
 				if steal.patched[l.pp] == nil then steal.patched[l.pp] = l.pp:GetAttribute("RRHoldTime") or l.pp.HoldDuration end
 				if l.pp.HoldDuration ~= 0 then l.pp.HoldDuration = 0 end
 			elseif steal.patched[l.pp] ~= nil then
@@ -950,9 +975,12 @@ task.spawn(function()
 				steal.patched[l.pp] = nil
 			end
 		end
-		if not e.stealInstant and next(steal.patched) then unpatchAll() end
+		if not useInstant() and next(steal.patched) then unpatchAll() end
 
-		if not e.stealAuto then steal.status = e.stealInstant and "Instant เปิด · กด E เองได้เลย" or "ปิดอยู่"; continue end
+		if not e.stealAuto then
+			steal.status = steal.holdOnly and "เกมไม่รับกดไว · กด E ค้างตามปกติ" or e.stealInstant and "Instant เปิด · กด E เองได้เลย" or "ปิดอยู่"
+			continue
+		end
 		if not root or not hum or hum.Health <= 0 or plr.Character:GetAttribute("RRState") then steal.status = "รอ (ตัวละครยังไม่พร้อม)"; continue end
 		if roleOf(plr) ~= "Criminal" then steal.status = "ต้องเป็นโจรก่อน (ใส่หน้ากาก)"; continue end
 		local best, bestD
@@ -993,12 +1021,15 @@ task.spawn(function()
 			continue
 		end
 		steal.walk.node = nil
-		if e.stealFast then steal.status = "แย่ง " .. best.pp.ObjectText .. " (โหมดไว)"; continue end
+		if e.stealFast and useInstant() then steal.status = "แย่ง " .. best.pp.ObjectText .. " (โหมดไว)"; continue end
 		if steal.tried[best.node] and os.clock() - steal.tried[best.node] < 0.8 then continue end
 		steal.tried[best.node] = os.clock()
-		steal.status = "ขโมย " .. best.pp.ObjectText
+		local inst = useInstant()
+		steal.status = (inst and "ขโมย " or "กดค้างขโมย ") .. best.pp.ObjectText
 		steal.lastTry = os.clock()
-		trigger(best.pp, e.stealInstant)
+		if inst then checkInstant(steal.lastTry, best.pp.ObjectText) end
+		trigger(best.pp, inst)
+		if not inst then steal.lastTry = os.clock() end
 		task.delay(1.6, function()
 			if steal.lastTry and os.clock() - steal.lastTry >= 1.5 then
 				steal.lastTry = nil
@@ -1017,7 +1048,7 @@ end)
 --   * multi-level piles (bank gold 3/3) get re-fired right after each success
 local fast = {list = {}, scan = 0, last = {}, pre = {}}
 local fastConn = RunService.Heartbeat:Connect(function()
-	if not alive() or not (e.stealAuto and e.stealFast) then return end
+	if not alive() or not (e.stealAuto and e.stealFast) or not useInstant() then return end
 	local ch = plr.Character
 	local root = ch and ch:FindFirstChild("HumanoidRootPart")
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
@@ -1041,6 +1072,7 @@ local fastConn = RunService.Heartbeat:Connect(function()
 				local was = pp.Enabled
 				if early then pp.Enabled = true end
 				steal.lastTry = clock
+				if not early then checkInstant(clock, pp.ObjectText) end
 				trigger(pp, true)
 				if early and pp.Enabled and not was then pp.Enabled = false end
 			end
