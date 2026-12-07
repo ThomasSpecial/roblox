@@ -798,7 +798,9 @@ local function promptFor(bagPart, role)
 end
 local function trigger(pp, instant)
 	restoreCaps()
-	local hold = pp.HoldDuration
+	-- the real hold lives in RRHoldTime; HoldDuration may still be 0 from an instant patch
+	local hold = pp:GetAttribute("RRHoldTime") or pp.HoldDuration
+	if not instant and hold > 0 and pp.HoldDuration ~= hold then pp.HoldDuration = hold end
 	if instant or hold <= 0 then
 		pp.HoldDuration = 0
 		local ok = pcall(fireproximityprompt, pp)
@@ -899,7 +901,7 @@ local function checkInstant(t0, name)
 		if steal.instantFails >= 2 then
 			steal.holdOnly = true
 			steal.retryAt = os.clock() + 300
-			stealLog("เกมไม่รับการกดไว (" .. name .. ") → เปลี่ยนเป็นกดค้างตามเวลาเกมอัตโนมัติ")
+			if steal.say then steal.say("เกมไม่รับการกดไว (" .. name .. ") → เปลี่ยนเป็นกดค้างตามเวลาเกมอัตโนมัติ") end
 		end
 	end)
 end
@@ -907,6 +909,7 @@ local function stealLog(line)
 	table.insert(steal.log, 1, os.date("%H:%M:%S") .. "  " .. line)
 	while #steal.log > 6 do table.remove(steal.log) end
 end
+steal.say = stealLog
 local function isGold(node, pp)
 	return tostring(node:GetAttribute("Node") or ""):lower():find("gold") ~= nil or pp.ObjectText:lower():find("gold") ~= nil
 end
@@ -983,7 +986,8 @@ task.spawn(function()
 			continue
 		end
 		if not root or not hum or hum.Health <= 0 or plr.Character:GetAttribute("RRState") then steal.status = "รอ (ตัวละครยังไม่พร้อม)"; continue end
-		if roleOf(plr) ~= "Criminal" then steal.status = "ต้องเป็นโจรก่อน (ใส่หน้ากาก)"; continue end
+		-- loot prompts carry RRForRole = "Civilian,Criminal": civilians may steal too (the game flags them), police can't
+		if roleOf(plr) == "Police" then steal.status = "ตำรวจขโมยไม่ได้"; continue end
 		local best, bestD
 		for _, l in ipairs(list) do
 			if l.pp.Enabled and wantSteal(l.node, l.pp) then
@@ -1053,7 +1057,7 @@ local fastConn = RunService.Heartbeat:Connect(function()
 	local ch = plr.Character
 	local root = ch and ch:FindFirstChild("HumanoidRootPart")
 	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if not root or not hum or hum.Health <= 0 or ch:GetAttribute("RRState") or roleOf(plr) ~= "Criminal" then return end
+	if not root or not hum or hum.Health <= 0 or ch:GetAttribute("RRState") or roleOf(plr) == "Police" then return end
 	local clock = os.clock()
 	if clock - fast.scan > 1 then
 		fast.scan = clock
