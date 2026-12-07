@@ -873,15 +873,32 @@ local function promptFor(bagPart, role)
 		end
 	end
 end
+-- Temporarily disable all signal connections on a prompt's HoldBegan/HoldEnded.
+-- CombatClient listens on these to holster/draw the weapon, causing stutter.
+-- Disable/Enable touches no attributes so no AttributeChanged cascade fires.
+local function mutePromptHold(pp)
+	local bc = getconnections and pcall(getconnections, pp.PromptButtonHoldBegan) and getconnections(pp.PromptButtonHoldBegan) or {}
+	local ec = getconnections and pcall(getconnections, pp.PromptButtonHoldEnded) and getconnections(pp.PromptButtonHoldEnded) or {}
+	for _, c in bc do pcall(function() c:Disable() end) end
+	for _, c in ec do pcall(function() c:Disable() end) end
+	return bc, ec
+end
+local function unmutePromptHold(bc, ec)
+	for _, c in bc do pcall(function() c:Enable() end) end
+	for _, c in ec do pcall(function() c:Enable() end) end
+end
+
 local function trigger(pp, instant)
 	restoreCaps()
 	-- the real hold lives in RRHoldTime; HoldDuration may still be 0 from an instant patch
 	local hold = pp:GetAttribute("RRHoldTime") or pp.HoldDuration
 	if not instant and hold > 0 and pp.HoldDuration ~= hold then pp.HoldDuration = hold end
+	local bc, ec = mutePromptHold(pp)
 	if instant or hold <= 0 then
 		pp.HoldDuration = 0
 		local ok = pcall(fireproximityprompt, pp)
 		pp.HoldDuration = hold
+		unmutePromptHold(bc, ec)
 		if ok then return true end
 		pcall(function() pp:InputHoldBegin(); pp:InputHoldEnd() end)
 		return true
@@ -898,6 +915,7 @@ local function trigger(pp, instant)
 		task.wait(0.05)
 	end
 	pcall(function() pp:InputHoldEnd() end)
+	unmutePromptHold(bc, ec)
 	return true
 end
 
