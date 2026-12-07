@@ -717,7 +717,7 @@ local function tick()
 			if dirty > 0 then bits[#bits + 1] = ('<font color="#FFC83C">%s$</font>'):format(fmtMoney(dirty)) end
 			if bank > 0 then bits[#bits + 1] = ('<font color="#F2F2F2">%s$</font>'):format(fmtMoney(bank)) end
 			if loot > 0 then
-				bits[#bits + 1] = ('<font color="#7CFFB2">%s$</font>'):format(fmtMoney(loot))
+				bits[#bits + 1] = ('<font color="#5AC8FF">%s$</font>'):format(fmtMoney(loot))
 			end
 			m.money.Text = table.concat(bits, "  ")
 		end
@@ -1677,7 +1677,7 @@ R:Toggle({Name = "ชื่อ", Default = e.names, Callback = function(v) e.nam
 R:Toggle({Name = "บทบาท · ระยะ · สถานะ", Default = e.info, Callback = function(v) e.info = v; sv() end}, "RRESPInfo")
 R:Toggle({Name = "เงินสกปรก (เหลือง)", Default = e.espCashDirty, Callback = function(v) e.espCashDirty = v; sv() end}, "RRESPCashDirty")
 R:Toggle({Name = "เงินสะอาด / ธนาคาร (ขาว)", Default = e.espCashBank, Callback = function(v) e.espCashBank = v; sv() end}, "RRESPCashBank")
-R:Toggle({Name = "มูลค่าของในตัว (เขียว · ราคาขายของเกม)", Default = e.espLoot, Callback = function(v) e.espLoot = v; sv() end}, "RRESPLoot")
+R:Toggle({Name = "มูลค่าของในตัว (ฟ้า · ราคาขายของเกม)", Default = e.espLoot, Callback = function(v) e.espLoot = v; sv() end}, "RRESPLoot")
 R:Toggle({Name = "แถบนับคนใต้เข็มทิศ", Default = e.hud, Callback = function(v) e.hud = v; sv() end}, "RRESPHud")
 R:Header({Text = "สิ่งของ"})
 R:Toggle({Name = "ทอง: ป้ายเวลาเกิดที่กองทอง", Default = e.espGold, Callback = function(v) e.espGold = v; sv() end}, "RRESPGold")
