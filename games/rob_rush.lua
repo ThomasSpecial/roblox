@@ -66,6 +66,7 @@ local DEFAULTS = {
 	copNear = true, copDist = 30,
 	bagAuto = true, bagInstant = true,
 	stealAuto = false, stealInstant = true, stealWhat = "gold", stealWalk = false, stealWalkDist = 20, stealFast = true,
+	launderAuto = false, launderTransfer = true,
 	fastExit = true,
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
@@ -1252,6 +1253,100 @@ task.spawn(function()
 end)
 DBG.ff = ff
 
+-- ------------------------------------------------------------------ money desk (launder dirty cash)
+-- Home place only. ReplicatedStorage.LS_Home remote: "desk_load" (dirty cash -> desk), ("desk_start", bool),
+-- "desk_transfer" (cleaned -> bank), ("desk_take", n). Player attr LSDesk = JSON {d = dirty in desk, c = cleaned,
+-- on = running, t = os.time when the current run started}; rate = DESK_RATE * (1 + modBonus) per second.
+local launder = {status = "-", log = {}, sent = {}, remoteOk = nil}
+local function launderLog(line)
+	table.insert(launder.log, 1, os.date("%H:%M:%S") .. "  " .. line)
+	while #launder.log > 6 do table.remove(launder.log) end
+end
+local HS = game:GetService("HttpService")
+local HomeData, LSHome
+pcall(function()
+	LSHome = RS:FindFirstChild("LS_Home")
+	local hd = RS:FindFirstChild("LS_HomeData")
+	HomeData = hd and require(hd)
+end)
+restoreCaps()
+local function deskState()
+	local ok, t = pcall(HS.JSONDecode, HS, plr:GetAttribute("LSDesk") or "")
+	t = ok and type(t) == "table" and t or {}
+	local tiers = HomeData and HomeData.TIERS or {}
+	local tier = tiers[math.clamp(plr:GetAttribute("LSTier") or 1, 1, math.max(#tiers, 1))] or {}
+	local rate = 60
+	pcall(function() rate = HomeData.DESK_RATE * (1 + HomeData.modBonus(plr:GetAttribute("LSMods"), tier.slots)) end)
+	local d, c, on = tonumber(t.d) or 0, tonumber(t.c) or 0, t.on == true
+	if on and d > 0 then
+		local done = math.clamp(math.floor((os.time() - (tonumber(t.t) or os.time())) * rate), 0, d)
+		d, c = d - done, c + done
+	end
+	return {dirty = d, clean = c, running = on and d > 0, rate = rate, cap = tier.desk or 0, raw = plr:GetAttribute("LSDesk")}
+end
+launder.deskState = deskState
+local function deskSend(...)
+	if not LSHome then return false end
+	restoreCaps()
+	return pcall(LSHome.FireServer, LSHome, ...)
+end
+launder.send = deskSend
+-- did the server act on it? (LSDesk / cash attributes change within 2 s)
+local function watchResult(what, before)
+	task.delay(2, function()
+		local changed = plr:GetAttribute("LSDesk") ~= before.raw or (plr:GetAttribute("RRDirtyCash") or 0) ~= before.pocket
+			or (plr:GetAttribute("RRCash") or 0) ~= before.bank
+		if changed then
+			launder.remoteOk = true
+		elseif launder.remoteOk == nil then
+			launder.remoteOk = false
+			launderLog(what .. " แล้วเกมไม่ตอบ · อาจต้องยืนใกล้โต๊ะฟอกเงิน")
+		end
+	end)
+end
+local function snapshot()
+	return {raw = plr:GetAttribute("LSDesk"), pocket = plr:GetAttribute("RRDirtyCash") or 0, bank = plr:GetAttribute("RRCash") or 0}
+end
+function launder.step(manual)
+	if not LSHome then launder.status = "โต๊ะฟอกเงินอยู่ที่บ้าน (Looty Sands) · ในเมืองใช้ไม่ได้"; return end
+	local st = deskState()
+	local pocket = plr:GetAttribute("RRDirtyCash") or 0
+	local now = os.clock()
+	local function can(key, gap) if now - (launder.sent[key] or 0) < gap then return false end launder.sent[key] = now return true end
+	if pocket > 0 and st.dirty + st.clean < st.cap and can("load", 5) then
+		local snap = snapshot()
+		if deskSend("desk_load") then launderLog(("ใส่เงินสกปรก $%s เข้าโต๊ะ"):format(fmtMoney(pocket))) watchResult("ใส่เงิน", snap) end
+		return
+	end
+	if st.dirty > 0 and not st.running and can("start", 5) then
+		local snap = snapshot()
+		if deskSend("desk_start", true) then launderLog("เริ่มฟอกเงิน") watchResult("เริ่มฟอก", snap) end
+		return
+	end
+	if (e.launderTransfer or manual) and st.clean > 0 and (not st.running or manual or st.clean >= 50000) and can("transfer", 8) then
+		local snap = snapshot()
+		if deskSend("desk_transfer") then launderLog(("โอนเงินสะอาด $%s เข้าธนาคาร"):format(fmtMoney(st.clean))) watchResult("โอนเงิน", snap) end
+	end
+end
+task.spawn(function()
+	while alive() do
+		local ok, err = pcall(function()
+			local st = deskState()
+			local pocket = plr:GetAttribute("RRDirtyCash") or 0
+			local left = st.running and math.ceil(st.dirty / math.max(st.rate, 1)) or 0
+			launder.status = ("ในโต๊ะ $%s · สะอาดรอโอน $%s\nเงินสกปรกในตัว $%s · ความเร็ว $%d/วิ%s"):format(
+				fmtMoney(st.dirty), fmtMoney(st.clean), fmtMoney(pocket), st.rate // 1,
+				st.running and ("\nกำลังฟอก · เสร็จใน %02d:%02d:%02d"):format(left // 3600, left // 60 % 60, left % 60)
+					or (st.dirty > 0 and "\nหยุดอยู่" or ""))
+			if not LSHome then launder.status = "โต๊ะฟอกเงินอยู่ที่บ้าน (Looty Sands) · ในเมืองใช้ไม่ได้" end
+			if e.launderAuto then launder.step(false) end
+		end)
+		if not ok then launder.status = "error: " .. tostring(err) end
+		task.wait(2)
+	end
+end)
+DBG.launder = launder
+
 -- ------------------------------------------------------------------ noclip (client-side collision off, own character only)
 local noclip = {on = false, saved = {}}
 local function noclipRestore()
@@ -1309,6 +1404,7 @@ local Tabs = {
 	ESP = TG:Tab({Name = "ESP", Image = "rbxassetid://10723346959"}),
 	Alarm = TG:Tab({Name = "แจ้งเตือน", Image = "rbxassetid://10709769841"}),
 	Auto = TG:Tab({Name = "Auto", Image = "rbxassetid://10723346959"}),
+	Process = TG:Tab({Name = "Process", Image = "rbxassetid://10709769841"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 local function setText(lbl, txt) restoreCaps(); lbl:UpdateName(txt) end
@@ -1452,6 +1548,30 @@ local carLbl = BR:Label({Text = "-"})
 BR:Header({Text = "ทีม"})
 local ffLbl = BR:Label({Text = "-"})
 
+local PL = Tabs.Process:Section({Side = "Left"})
+PL:Header({Text = "ฟอกเงิน (โต๊ะที่บ้าน)"})
+PL:Toggle({Name = "ฟอกเงินอัตโนมัติ (ใส่ → เริ่ม → โอน)", Default = e.launderAuto, Callback = function(v) e.launderAuto = v; sv() end}, "RRLaunderAuto")
+PL:Toggle({Name = "โอนเงินสะอาดเข้าธนาคารเอง", Default = e.launderTransfer, Callback = function(v) e.launderTransfer = v; sv() end}, "RRLaunderTransfer")
+PL:Button({Name = "ใส่เงินสกปรกเข้าโต๊ะ", Callback = function()
+	local snap = snapshot()
+	if deskSend("desk_load") then launderLog("กดใส่เงินเอง") watchResult("ใส่เงิน", snap) end
+end})
+PL:Button({Name = "เริ่ม / หยุด ฟอก", Callback = function()
+	local snap = snapshot()
+	local run = deskState().running
+	if deskSend("desk_start", not run) then launderLog(run and "สั่งหยุดฟอก" or "สั่งเริ่มฟอก") watchResult("เริ่ม/หยุด", snap) end
+end})
+PL:Button({Name = "โอนเงินสะอาดเข้าธนาคารตอนนี้", Callback = function()
+	local snap = snapshot()
+	if deskSend("desk_transfer") then launderLog("กดโอนเงินเอง") watchResult("โอนเงิน", snap) end
+end})
+PL:Label({Text = "ใช้ได้ที่บ้าน (Looty Sands) · ไม่ต้องเดินไปเปิดหน้าต่างโต๊ะ\nโอนเงินอัตโนมัติเมื่อฟอกเสร็จ หรือเมื่อเงินสะอาดเกิน $50.000"})
+local PR = Tabs.Process:Section({Side = "Right"})
+PR:Header({Text = "สถานะโต๊ะ"})
+local launderLbl = PR:Label({Text = "-"})
+PR:Header({Text = "บันทึก"})
+local launderLogLbl = PR:Label({Text = "-"})
+
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "RRESPToggleUI")
@@ -1484,6 +1604,8 @@ task.spawn(function()
 			setText(stealLbl, ("%s\nขโมยสำเร็จ %d ครั้ง"):format(steal.status, steal.got))
 			setText(stealLogLbl, #steal.log > 0 and table.concat(steal.log, "\n") or "-")
 			setText(carLbl, "ลงรถล่าสุด: " .. car.last)
+			setText(launderLbl, launder.status)
+			setText(launderLogLbl, #launder.log > 0 and table.concat(launder.log, "\n") or "-")
 			do
 				local TAG = {party = "ตี้", friend = "เพื่อน Roblox", list = "เลือกเอง"}
 				local mates = {}
