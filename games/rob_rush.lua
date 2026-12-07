@@ -1278,17 +1278,44 @@ DBG.ff = ff
 -- Fire it every 0.12 s while RRPileCash > 0. Out of reach, it tries a remote take once every 3 s and
 -- remembers whether the server accepted it (pickup.remote = true / false).
 local pickup = {got = 0, status = "-", last = 0, scan = 0, list = {}, remote = getgenv().__RRPileRemote, remoteAt = 0, busy = false}
+-- The city map has hundreds of thousands of parts: never walk it on a frame. One sliced scan in the background
+-- (yields every 2000 instances), repeated every 90 s, plus DescendantAdded for piles that appear later.
+local pileSet = {}
+local function notePile(pp)
+	if pp:IsA("ProximityPrompt") and pp.Name == "RRLootPrompt" and pp:GetAttribute("RRPileCash") ~= nil then pileSet[pp] = true end
+end
 local function pileList()
 	local out = {}
-	for _, root in ipairs({workspace:FindFirstChild("LootyMap"), workspace:FindFirstChild("RRMarkers")}) do
-		for _, pp in ipairs(root and root:GetDescendants() or {}) do
-			if pp:IsA("ProximityPrompt") and pp.Name == "RRLootPrompt" and pp:GetAttribute("RRPileCash") ~= nil then
-				out[#out + 1] = pp
-			end
-		end
+	for pp in pairs(pileSet) do
+		if pp.Parent then out[#out + 1] = pp else pileSet[pp] = nil end
 	end
 	return out
 end
+task.spawn(function()
+	local map = workspace:WaitForChild("LootyMap", 60)
+	if not map or not alive() then return end
+	local addConn = map.DescendantAdded:Connect(function(d)
+		if d.Name == "RRLootPrompt" then task.defer(function() if d.Parent then notePile(d) end end) end
+	end)
+	while alive() do
+		-- breadth-first walk with GetChildren (a single GetDescendants on this map stalls the client)
+		local queue, head, seen = {map}, 1, 0
+		while head <= #queue and alive() do
+			local inst = queue[head]
+			queue[head] = false
+			head += 1
+			for _, c in ipairs(inst:GetChildren()) do
+				if c.Name == "RRLootPrompt" then notePile(c) end
+				if not c:IsA("BasePart") or #c:GetChildren() > 0 then queue[#queue + 1] = c end
+				seen += 1
+				if seen % 2000 == 0 then task.wait() end
+			end
+		end
+		queue = nil
+		for _ = 1, 90 do if not alive() then break end task.wait(1) end
+	end
+	pcall(function() addConn:Disconnect() end)
+end)
 local function cashSpace()
 	local stack = 25000
 	pcall(function() stack = require(RS.RobRunCharacter.Loot).CASH_STACK or stack end)
