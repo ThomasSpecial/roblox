@@ -75,7 +75,7 @@ local DEFAULTS = {
 	espHealth = false, espWeapon = false, espDist = false,
 	espGold = true, goldHud = true,
 	antiAfk = true, autoRejoin = true,
-	vestAuto = false, vestAt = 30, vestPick = "best", vestWearEmpty = true, vestOutAlert = true, vestDeny = {},
+	vestAuto = false, vestAt = 30, vestPick = "best", vestWearEmpty = true, vestOutAlert = true, vestDeny = {}, vestHud = true,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -1793,14 +1793,52 @@ local function vestStatus()
 		#list, ok, sum, vest.swaps, vest.lastMs and (vest.lastMs .. "ms") or "-", plr:GetNetworkPing() * 1000 // 1, e.vestAuto and "" or " · สลับตอนใกล้พังปิดอยู่")
 end
 DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
+
+-- vest panel: left edge, sitting right on top of the gold panel
+local vestHud = goldHud:Clone()
+for _, c in ipairs(vestHud:GetChildren()) do if c:IsA("Frame") then c.BackgroundColor3 = Color3.fromRGB(90, 170, 255) end end
+vestHud.AnchorPoint = Vector2.new(0, 1)
+vestHud.Position = UDim2.new(0, 12, 0, 324)
+vestHud.Visible = false
+vestHud.Parent = screen
+local function pctColor(p) return p > 0.6 and "#7CE38B" or p > 0.3 and "#FFD24A" or "#FF5A5A" end
+local function refreshVestHud()
+	if not alive() then return end
+	local list = bagVests()
+	local worn, cur, max = wornVest()
+	vestHud.Visible = e.vestHud and (worn ~= nil or #list > 0)
+	if not vestHud.Visible then return end
+	local byId, okN, okSum, dead = {}, 0, 0, 0
+	for _, v in ipairs(list) do
+		if usable(v) then okN += 1; okSum += v.armor; byId[v.id] = (byId[v.id] or 0) + 1 else dead += 1 end
+	end
+	local parts = {}
+	for i = #VEST_IDS, 1, -1 do
+		local id = VEST_IDS[i]
+		if byId[id] then parts[#parts + 1] = ("%s ×%d"):format(vestShort(id), byId[id]) end
+	end
+	local lines = {
+		worn and ('<b>เกาะ</b>  %s <font color="%s">%d/%d</font>'):format(vestShort(worn), pctColor(max > 0 and cur / max or 0), cur // 1, max)
+			or '<b>เกาะ</b>  <font color="#FF5A5A">ไม่ได้ใส่</font>',
+		okN > 0 and ('สำรอง <font color="%s"><b>%d ตัว</b></font>  (รวม %d)'):format(okN <= 2 and "#FF5A5A" or okN <= 5 and "#FFD24A" or "#7CE38B", okN, okSum)
+			or '<font color="#FF5A5A"><b>สำรองหมดแล้ว</b></font>',
+	}
+	if #parts > 0 then lines[#lines + 1] = '<font color="#B8B8C0">' .. table.concat(parts, " · ") .. "</font>" end
+	if dead > 0 then lines[#lines + 1] = ('<font color="#7A7A85">ช้ำ/หมด %d ตัว</font>'):format(dead) end
+	if not (e.vestAuto or e.vestWearEmpty) then lines[#lines + 1] = '<font color="#7A7A85">auto ปิดอยู่</font>' end
+	vestHud.Text = table.concat(lines, "\n")
+end
+DBG.vest.hud = vestHud
 do
 	local function run() pcall(vestCheck) end
 	local conns = {RunService.Heartbeat:Connect(run)}
 	for _, a in ipairs({"RRArmor", "RRArmorMax", "RREq_vest", "RRInv"}) do
 		conns[#conns + 1] = plr:GetAttributeChangedSignal(a):Connect(run)
+		conns[#conns + 1] = plr:GetAttributeChangedSignal(a):Connect(function() pcall(refreshVestHud) end)
 	end
 	task.spawn(function()
-		while alive() do task.wait(1) end
+		while alive() do pcall(refreshVestHud); task.wait(1) end
+		pcall(function() vestHud:Destroy() end)
 		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	end)
 end
@@ -2079,6 +2117,7 @@ VL:Dropdown({Name = "ใช้เกาะรุ่นไหนบ้าง", Mu
 		sv()
 	end}, "RRVestAllow")
 VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกาะอยู่ (เกาะพัง/เกิดใหม่) · ทำงานแม้ปิดสลับ", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
+VL:Toggle({Name = "แสดงแผงเกาะที่ขอบซ้าย (เหนือแผงทอง)", Default = e.vestHud, Callback = function(v) e.vestHud = v; sv(); pcall(refreshVestHud) end}, "RRVestHud")
 VL:Toggle({Name = "แจ้งเตือนเมื่อเกาะในกระเป๋าหมด", Default = e.vestOutAlert, Callback = function(v) e.vestOutAlert = v; sv() end}, "RRVestOutAlert")
 VL:Label({Text = "เกาะที่ถอดออกจะกลับเข้ากระเป๋าพร้อมค่าที่เหลือ\nตัวที่เหลือ ≤ % ที่ตั้งไว้จะไม่ถูกหยิบมาใส่อีก\nใส่ได้เฉพาะเกาะในกระเป๋า (ไม่ใช่ในตู้ที่บ้าน)"})
 local VR = Tabs.Vest:Section({Side = "Right"})
