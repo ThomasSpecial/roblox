@@ -1843,9 +1843,23 @@ do
 end
 
 -- ------------------------------------------------------------------ anti-AFK
+-- afk_log.txt survives a kick, so the next session can see what happened before it
+local AFK_LOG = "RobRush/afk_log.txt"
+local afk = {pokes = 0, idled = 0, lastIdle = nil, fails = 0}
+DBG.afk = afk
+local function afkLog(line)
+	pcall(function()
+		if makefolder and not isfolder("RobRush") then makefolder("RobRush") end
+		local row = os.date("%m-%d %H:%M:%S ") .. line .. "\n"
+		if appendfile and isfile(AFK_LOG) then appendfile(AFK_LOG, row)
+		else writefile(AFK_LOG, ((isfile(AFK_LOG) and readfile(AFK_LOG)) or "") .. row) end
+	end)
+end
+afkLog(("load gen=%d place=%d job=%s antiAfk=%s rejoin=%s"):format(G, game.PlaceId, game.JobId:sub(1, 8), tostring(e.antiAfk), tostring(e.autoRejoin)))
 local function pokeIdle()
 	if not alive() or not e.antiAfk then return end
-	pcall(function()
+	afk.pokes += 1
+	local ok, err = pcall(function()
 		local VU = game:GetService("VirtualUser")
 		local cf = workspace.CurrentCamera.CFrame
 		VU:CaptureController()
@@ -1853,8 +1867,15 @@ local function pokeIdle()
 		task.wait(0.2)
 		VU:Button2Up(Vector2.new(0, 0), cf)
 	end)
+	if not ok then afk.fails += 1; afkLog("poke failed: " .. tostring(err)) end
 end
-local idleConn = plr.Idled:Connect(pokeIdle)
+local idleConn = plr.Idled:Connect(function(sec)
+	if not alive() then return end
+	afk.idled += 1
+	afk.lastIdle = sec
+	afkLog(("Idled fired (idle %ds) -> poke"):format(tonumber(sec) or -1))
+	pokeIdle()
+end)
 
 -- auto reconnect: kicked / lost connection -> keep rejoining; the loader is queued so the script comes back too
 local LOADER_URL = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/loader.lua"
@@ -1862,7 +1883,11 @@ local rejoining = false
 local function rejoin(msg)
 	if rejoining or not alive() or not e.autoRejoin then return end
 	local low = tostring(msg or ""):lower()
-	if low:find("same account") or low:find("different device") or low:find("another device") then return end
+	if low:find("same account") or low:find("different device") or low:find("another device") then
+		afkLog("disconnected (other device, no rejoin): " .. tostring(msg))
+		return
+	end
+	afkLog("disconnected: " .. tostring(msg) .. " -> rejoining")
 	rejoining = true
 	local qot = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
 	if qot then pcall(qot, ('loadstring(game:HttpGet("%s"))()'):format(LOADER_URL)) end
@@ -1873,6 +1898,7 @@ local function rejoin(msg)
 		local n = 0
 		while e.autoRejoin do
 			n += 1
+			afkLog(("rejoin try %d"):format(n))
 			pcall(function()
 				if n <= 2 and job ~= "" then TPS:TeleportToPlaceInstance(place, job, plr) else TPS:Teleport(place, plr) end
 			end)
@@ -1892,9 +1918,12 @@ pcall(function()
 	end)
 end)
 task.spawn(function()
+	local n = 0
 	while alive() do
 		task.wait(60)
 		pokeIdle()
+		n += 1
+		if n % 30 == 0 then afkLog(("alive · pokes %d · idled %d · fails %d"):format(afk.pokes, afk.idled, afk.fails)) end
 	end
 	pcall(function() idleConn:Disconnect() end)
 end)
