@@ -66,7 +66,7 @@ local DEFAULTS = {
 	copNear = true, copDist = 30,
 	bagAuto = true, bagInstant = true,
 	stealAuto = false, stealInstant = true, stealWhat = "gold", stealWalk = false, stealWalkDist = 20, stealFast = true,
-	launderAuto = false, launderTransfer = true,
+	launderAuto = false, launderTransfer = true, pickupCash = true,
 	fastExit = true,
 	teamFriends = true, teamList = {},
 	noFriendlyFire = true,
@@ -1253,6 +1253,103 @@ task.spawn(function()
 end)
 DBG.ff = ff
 
+-- ------------------------------------------------------------------ deal cash pickup (after selling)
+-- Selling to a trader ends with "Deal done - take your cash from the table": the money sits in a "Cash Pile"
+-- (…MoneyExchange.CashPile / RRMarkers.CashPile) whose RRLootPrompt ("Take Cash", hold 0.75 s, reach 6 studs)
+-- carries RRPileCash = cash left. Every take pays 10.000$ (Inventory event ("sold", 10000, -1)).
+-- Fire it every 0.12 s while RRPileCash > 0. Out of reach, it tries a remote take once every 3 s and
+-- remembers whether the server accepted it (pickup.remote = true / false).
+local pickup = {got = 0, status = "-", last = 0, scan = 0, list = {}, remote = nil, remoteAt = 0, busy = false}
+local function pileList()
+	local out = {}
+	for _, root in ipairs({workspace:FindFirstChild("LootyMap"), workspace:FindFirstChild("RRMarkers")}) do
+		for _, pp in ipairs(root and root:GetDescendants() or {}) do
+			if pp:IsA("ProximityPrompt") and pp.Name == "RRLootPrompt" and pp:GetAttribute("RRPileCash") ~= nil then
+				out[#out + 1] = pp
+			end
+		end
+	end
+	return out
+end
+local function ppPos(pp)
+	local at = pp.Parent
+	return at and (at:IsA("Attachment") and at.WorldPosition or at:IsA("BasePart") and at.Position) or nil
+end
+local function takePile(pp)
+	if useInstant() then
+		trigger(pp, true)
+	elseif not pickup.busy then
+		pickup.busy = true
+		task.spawn(function() trigger(pp, false); pickup.busy = false end)
+	end
+end
+local pickupConn = RunService.Heartbeat:Connect(function()
+	if not alive() or not e.pickupCash then return end
+	local ch = plr.Character
+	local root = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not root or not hum or hum.Health <= 0 or ch:GetAttribute("RRState") then return end
+	local clock = os.clock()
+	if clock - pickup.scan > 5 or #pickup.list == 0 and clock - pickup.scan > 2 then
+		pickup.scan = clock
+		pickup.list = pileList()
+	end
+	local best, bestD
+	for _, pp in ipairs(pickup.list) do
+		local cash = tonumber(pp:GetAttribute("RRPileCash")) or 0
+		local pos = pp.Parent and pp.Enabled and cash > 0 and ppPos(pp)
+		if pos then
+			local d = (pos - root.Position).Magnitude
+			if not bestD or d < bestD then best, bestD = pp, d end
+		end
+	end
+	if not best then
+		pickup.status = "ไม่มีเงินรอเก็บ"
+		return
+	end
+	local cash = tonumber(best:GetAttribute("RRPileCash")) or 0
+	local reach = (best:GetAttribute("RRBaseDist") or 6) - 0.2
+	if bestD <= reach then
+		pickup.status = ("กำลังเก็บ · เหลือบนโต๊ะ $%s"):format(fmtMoney(cash))
+		if clock - pickup.last >= (useInstant() and 0.12 or 0.85) then
+			pickup.last = clock
+			pickup.lastTry = clock
+			takePile(best)
+		end
+	elseif bestD * M <= 60 and pickup.remote ~= false then
+		pickup.status = ("เงินบนโต๊ะ $%s · ห่าง %dm · ลองเก็บจากไกล"):format(fmtMoney(cash), bestD * M // 1)
+		if clock - pickup.remoteAt >= (pickup.remote and 0.12 or 3) then
+			pickup.remoteAt = clock
+			local before = cash
+			local pp = best
+			local was = pp.MaxActivationDistance
+			pp.MaxActivationDistance = math.huge
+			trigger(pp, true)
+			pp.MaxActivationDistance = was
+			task.delay(1.2, function()
+				if pickup.remote == nil then
+					pickup.remote = (tonumber(pp:GetAttribute("RRPileCash")) or before) < before
+				end
+			end)
+		end
+	else
+		pickup.status = ("เงินบนโต๊ะ $%s · ห่าง %dm · เดินเข้าไปใกล้ ~1.5m"):format(fmtMoney(cash), bestD * M // 1)
+	end
+end)
+task.spawn(function()
+	local inv = RS:WaitForChild("RobRunCharacter", 30)
+	inv = inv and inv:WaitForChild("Inventory", 30)
+	if not inv or not alive() then return end
+	restoreCaps()
+	local c = inv.OnClientEvent:Connect(function(kind, a2, a3)
+		if alive() and kind == "sold" and a3 == -1 and type(a2) == "number" then pickup.got += a2 end
+	end)
+	while alive() do task.wait(1) end
+	pcall(function() c:Disconnect() end)
+	pcall(function() pickupConn:Disconnect() end)
+end)
+DBG.pickup = pickup
+
 -- ------------------------------------------------------------------ money desk (launder dirty cash)
 -- Home place only. ReplicatedStorage.LS_Home remote: "desk_load" (dirty cash -> desk), ("desk_start", bool),
 -- "desk_transfer" (cleaned -> bank), ("desk_take", n). Player attr LSDesk = JSON {d = dirty in desk, c = cleaned,
@@ -1549,6 +1646,9 @@ BR:Header({Text = "ทีม"})
 local ffLbl = BR:Label({Text = "-"})
 
 local PL = Tabs.Process:Section({Side = "Left"})
+PL:Header({Text = "เงินจากการขายของ"})
+PL:Toggle({Name = "เก็บเงินบนโต๊ะหลังขายอัตโนมัติ (ทุกกองพร้อมกัน)", Default = e.pickupCash, Callback = function(v) e.pickupCash = v; sv() end}, "RRPickupCash")
+PL:Label({Text = "ขายของเสร็จ ยืนอยู่ที่โต๊ะ เงินทุกกองในระยะจะถูกเก็บทันที\nกองที่อยู่ไกลเกิน ~1.7m ต้องขยับเข้าไปใกล้ (เซิร์ฟเช็คระยะ)"})
 PL:Header({Text = "ฟอกเงิน (โต๊ะที่บ้าน)"})
 PL:Toggle({Name = "ฟอกเงินอัตโนมัติ (ใส่ → เริ่ม → โอน)", Default = e.launderAuto, Callback = function(v) e.launderAuto = v; sv() end}, "RRLaunderAuto")
 PL:Toggle({Name = "โอนเงินสะอาดเข้าธนาคารเอง", Default = e.launderTransfer, Callback = function(v) e.launderTransfer = v; sv() end}, "RRLaunderTransfer")
@@ -1567,7 +1667,9 @@ PL:Button({Name = "โอนเงินสะอาดเข้าธนาค�
 end})
 PL:Label({Text = "ใช้ได้ที่บ้าน (Looty Sands) · ไม่ต้องเดินไปเปิดหน้าต่างโต๊ะ\nโอนเงินอัตโนมัติเมื่อฟอกเสร็จ หรือเมื่อเงินสะอาดเกิน $50.000"})
 local PR = Tabs.Process:Section({Side = "Right"})
-PR:Header({Text = "สถานะโต๊ะ"})
+PR:Header({Text = "เงินบนโต๊ะขายของ"})
+local pickupLbl = PR:Label({Text = "-"})
+PR:Header({Text = "สถานะโต๊ะฟอกเงิน"})
 local launderLbl = PR:Label({Text = "-"})
 PR:Header({Text = "บันทึก"})
 local launderLogLbl = PR:Label({Text = "-"})
@@ -1605,6 +1707,7 @@ task.spawn(function()
 			setText(stealLogLbl, #steal.log > 0 and table.concat(steal.log, "\n") or "-")
 			setText(carLbl, "ลงรถล่าสุด: " .. car.last)
 			setText(launderLbl, launder.status)
+			setText(pickupLbl, pickup.status)
 			setText(launderLogLbl, #launder.log > 0 and table.concat(launder.log, "\n") or "-")
 			do
 				local TAG = {party = "ตี้", friend = "เพื่อน Roblox", list = "เลือกเอง"}
