@@ -1688,17 +1688,21 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------------ anti-AFK
-local idleConn
-pcall(function()
-	local VU = game:GetService("VirtualUser")
-	idleConn = plr.Idled:Connect(function()
-		if not alive() or not e.antiAfk then return end
-		pcall(function() VU:CaptureController(); VU:ClickButton2(Vector2.new()) end)
-	end)
-end)
 task.spawn(function()
-	while alive() do task.wait(1) end
-	if idleConn then pcall(function() idleConn:Disconnect() end) end
+	local VU = game:GetService("VirtualUser")
+	-- ยิง input ทุก 15 นาที ไม่รอ Idled event (บางเกมบล็อก event นั้น)
+	while alive() do
+		task.wait(900)
+		if not alive() then break end
+		if e.antiAfk then
+			pcall(function()
+				VU:CaptureController()
+				VU:ClickButton2(Vector2.new())
+				task.wait(0.1)
+				VU:ClickButton2(Vector2.new())
+			end)
+		end
+	end
 end)
 
 -- ---------------------------------------------------------------------- UI
