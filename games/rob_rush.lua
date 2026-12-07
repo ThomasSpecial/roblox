@@ -873,12 +873,13 @@ local function promptFor(bagPart, role)
 		end
 	end
 end
--- Temporarily disable all signal connections on a prompt's HoldBegan/HoldEnded.
--- CombatClient listens on these to holster/draw the weapon, causing stutter.
--- Disable/Enable touches no attributes so no AttributeChanged cascade fires.
-local function mutePromptHold(pp)
-	local bc = getconnections and pcall(getconnections, pp.PromptButtonHoldBegan) and getconnections(pp.PromptButtonHoldBegan) or {}
-	local ec = getconnections and pcall(getconnections, pp.PromptButtonHoldEnded) and getconnections(pp.PromptButtonHoldEnded) or {}
+-- CombatClient listens on ProximityPromptService.PromptButtonHoldBegan/Ended (service-level)
+-- to holster/draw the weapon, causing visible stutter every pickup.
+-- Disable those connections before firing and re-enable after — no attribute touched, no cascade.
+local _PPS = game:GetService("ProximityPromptService")
+local function mutePromptHold()
+	local bc = getconnections and pcall(getconnections, _PPS.PromptButtonHoldBegan) and getconnections(_PPS.PromptButtonHoldBegan) or {}
+	local ec = getconnections and pcall(getconnections, _PPS.PromptButtonHoldEnded) and getconnections(_PPS.PromptButtonHoldEnded) or {}
 	for _, c in bc do pcall(function() c:Disable() end) end
 	for _, c in ec do pcall(function() c:Disable() end) end
 	return bc, ec
@@ -893,7 +894,7 @@ local function trigger(pp, instant)
 	-- the real hold lives in RRHoldTime; HoldDuration may still be 0 from an instant patch
 	local hold = pp:GetAttribute("RRHoldTime") or pp.HoldDuration
 	if not instant and hold > 0 and pp.HoldDuration ~= hold then pp.HoldDuration = hold end
-	local bc, ec = mutePromptHold(pp)
+	local bc, ec = mutePromptHold()
 	if instant or hold <= 0 then
 		pp.HoldDuration = 0
 		local ok = pcall(fireproximityprompt, pp)
