@@ -1731,12 +1731,12 @@ local function pickVest(cur)
 	return best
 end
 local function vestCheck()
-	if not alive() or not e.vestAuto or os.clock() - vest.lastAt < 1.5 then return end
+	if not alive() or not (e.vestAuto or e.vestWearEmpty) or os.clock() - vest.lastAt < 1.5 then return end
 	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 	if not hum or hum.Health <= 0 then return end
 	local worn, cur, max = wornVest()
 	local need
-	if worn then need = max > 0 and cur <= max * e.vestAt / 100 else need = e.vestWearEmpty end
+	if worn then need = e.vestAuto and max > 0 and cur <= max * e.vestAt / 100 else need = e.vestWearEmpty end
 	if not need then return end
 	local v = pickVest(worn and cur or 0)
 	if not v then
@@ -1762,7 +1762,7 @@ local function vestStatus()
 	for _, v in ipairs(list) do if usable(v) then ok += 1; sum += v.armor end end
 	return ("ใส่อยู่: %s\nในกระเป๋า: %d ตัว · ใช้ได้ %d ตัว (รวม %d)\nสลับไปแล้ว %d ครั้ง%s"):format(
 		worn and ("%s %d/%d"):format(vestShort(worn), cur // 1, max) or "ไม่ได้ใส่",
-		#list, ok, sum, vest.swaps, e.vestAuto and "" or " · ปิดอยู่")
+		#list, ok, sum, vest.swaps, e.vestAuto and "" or " · สลับตอนใกล้พังปิดอยู่")
 end
 DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
 do
@@ -2049,7 +2049,7 @@ VL:Dropdown({Name = "ใช้เกาะรุ่นไหนบ้าง", Mu
 		for i, id in ipairs(VEST_IDS) do e.vestDeny[id] = (not on[vestNames[i]]) or nil end
 		sv()
 	end}, "RRVestAllow")
-VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกาะอยู่ (เกาะพัง/เกิดใหม่)", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
+VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกาะอยู่ (เกาะพัง/เกิดใหม่) · ทำงานแม้ปิดสลับ", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
 VL:Toggle({Name = "แจ้งเตือนเมื่อเกาะในกระเป๋าหมด", Default = e.vestOutAlert, Callback = function(v) e.vestOutAlert = v; sv() end}, "RRVestOutAlert")
 VL:Label({Text = "เกาะที่ถอดออกจะกลับเข้ากระเป๋าพร้อมค่าที่เหลือ\nตัวที่เหลือ ≤ % ที่ตั้งไว้จะไม่ถูกหยิบมาใส่อีก\nใส่ได้เฉพาะเกาะในกระเป๋า (ไม่ใช่ในตู้ที่บ้าน)"})
 local VR = Tabs.Vest:Section({Side = "Right"})
