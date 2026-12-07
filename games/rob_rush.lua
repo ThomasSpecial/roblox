@@ -748,7 +748,8 @@ local function tick()
 			local maxHp = hum and math.max(hum.MaxHealth, 1) or 100
 			local pct = math.clamp(hp / maxHp, 0, 1)
 			m.health.TextColor3 = Color3.fromRGB(math.floor((1-pct)*220), math.floor(pct*180+40), 60)
-			m.health.Text = string.format("HP %d/%d", hp, maxHp)
+			local filled = math.floor(pct * 8 + 0.5)
+			m.health.Text = string.format("%s%s %d/%d", string.rep("█", filled), string.rep("░", 8 - filled), hp, maxHp)
 			m.health.Position = UDim2.fromOffset(0, extraY)
 			m.health.TextTransparency = 0.1 + fade
 			extraY += 13
