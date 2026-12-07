@@ -878,16 +878,10 @@ local function trigger(pp, instant)
 	-- the real hold lives in RRHoldTime; HoldDuration may still be 0 from an instant patch
 	local hold = pp:GetAttribute("RRHoldTime") or pp.HoldDuration
 	if not instant and hold > 0 and pp.HoldDuration ~= hold then pp.HoldDuration = hold end
-	-- CombatClient watches RRLoot attribute: when it sees any prompt fire it holsters the gun then draws it
-	-- back, causing visible stutter every 0.4 s during auto-pickup. Hide the attribute for the duration of
-	-- this trigger so CombatClient skips the holster/draw cycle entirely.
-	local lootAttr = pp:GetAttribute("RRLoot")
-	if lootAttr ~= nil then pcall(function() pp:SetAttribute("RRLoot", nil) end) end
 	if instant or hold <= 0 then
 		pp.HoldDuration = 0
 		local ok = pcall(fireproximityprompt, pp)
 		pp.HoldDuration = hold
-		if lootAttr ~= nil then pcall(function() pp:SetAttribute("RRLoot", lootAttr) end) end
 		if ok then return true end
 		pcall(function() pp:InputHoldBegin(); pp:InputHoldEnd() end)
 		return true
@@ -904,7 +898,6 @@ local function trigger(pp, instant)
 		task.wait(0.05)
 	end
 	pcall(function() pp:InputHoldEnd() end)
-	if lootAttr ~= nil then pcall(function() pp:SetAttribute("RRLoot", lootAttr) end) end
 	return true
 end
 
