@@ -1267,13 +1267,6 @@ local function fastExit(model)
 	local speed = chassis and (chassis.AssemblyLinearVelocity * Vector3.new(1, 0, 1)).Magnitude or 0
 	if not data or speed > 30 * car.kmh then return end   -- fast: the game already jumps out at once
 	car.busy = true
-	local pivot = model:GetPivot()
-	local spot
-	pcall(function()
-		local hrpSpot = data.DriverHRP
-		spot = pivot:ToObjectSpace(car.spots.beside(model, data, hrpSpot, hrpSpot.Z, ch, hum.HipHeight + hrp.Size.Y / 2))
-	end)
-	restoreCaps()
 	local t0 = os.clock()
 	pcall(function()
 		car.action:FireServer("door", model, true)
@@ -1283,14 +1276,9 @@ local function fastExit(model)
 	if hum.SeatPart then
 		car.last = "เกมไม่ให้ลงทันที (ใช้แบบปกติ)"
 	else
+		-- no client-side placement: the character is server-simulated now, so writing hrp.CFrame
+		-- made the server snap it back (visible jitter) and reads as a teleport to its anti-cheat
 		car.last = ("ลงรถใน %.2f วิ"):format(os.clock() - t0)
-		if spot then
-			local t1 = os.clock()
-			while os.clock() - t1 < 0.15 do
-				hrp.CFrame = (model.Parent and model:GetPivot() or pivot) * spot
-				RunService.Heartbeat:Wait()
-			end
-		end
 	end
 	car.busy = false
 end
