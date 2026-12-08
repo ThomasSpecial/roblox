@@ -1714,8 +1714,12 @@ local function bagVests()
 		local id, n = entry:match("^([^%*]+)%*?(%d*)$")
 		local it = id and vestItem(id)
 		if it then
-			list[#list + 1] = {slot = i, id = id, armor = tonumber(n) or it.armor, max = it.armor,
-				eff = (tonumber(n) or it.armor) / (1 - (it.resist or 0)), price = it.price or 0}
+			-- since the 2026-12-08 update the suffix packs wear too: armorLeft + 1000 * timesWorn (3 = BROKEN)
+			local packed = tonumber(n)
+			local armor = packed and packed % 1000 or it.armor
+			local wear = packed and math.clamp(packed // 1000, 0, 3) or 0
+			list[#list + 1] = {slot = i, id = id, armor = armor, max = it.armor, wear = wear,
+				eff = armor / (1 - (it.resist or 0)), price = it.price or 0}
 		end
 	end
 	return list
@@ -1725,7 +1729,7 @@ local function wornVest()
 	if type(w) ~= "string" or w == "" then return nil, 0, 0 end
 	return w, plr:GetAttribute("RRArmor") or 0, plr:GetAttribute("RRArmorMax") or 0
 end
-local function usable(v) return not e.vestDeny[v.id] and v.armor > v.max * e.vestAt / 100 end
+local function usable(v) return not e.vestDeny[v.id] and (v.wear or 0) < 3 and v.armor > v.max * e.vestAt / 100 end
 local function pickVest(cur)
 	local best
 	for _, v in ipairs(bagVests()) do
