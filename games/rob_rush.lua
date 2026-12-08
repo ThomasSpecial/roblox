@@ -1068,6 +1068,17 @@ local function unpatchAll()
 	steal.patched = {}
 end
 
+-- E pressed by the player on a prompt we made instant: judge it like an auto take, so a server that no longer
+-- accepts a 0-second hold flips us to real holds after 2 empty presses instead of leaving E dead
+local manualConn = _PPS.PromptTriggered:Connect(function(pp)
+	if not alive() or steal.patched[pp] == nil or not useInstant() then return end
+	steal.lastTry = os.clock()
+	checkInstant(steal.lastTry, pp.ObjectText)   -- windowed: our own fireproximityprompt lands here too, counted once
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	pcall(function() manualConn:Disconnect() end)
+end)
 local stealEvConn
 task.spawn(function()
 	local inv = rrFolder("Character", 30)
