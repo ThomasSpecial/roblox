@@ -1826,7 +1826,7 @@ local function vestCheck()
 	if not v then
 		if e.vestOutAlert and not vest.outWarned then
 			vest.outWarned = true
-			toast("vestout", "เกาะในกระเป๋าหมดแล้ว", worn and ("ที่ใส่อยู่เหลือ %d/%d"):format(cur // 1, max) or "ไม่ได้ใส่เกาะอยู่", COLORS.Criminal, 6)
+			toast("vestout", "เกราะในกระเป๋าหมดแล้ว", worn and ("ที่ใส่อยู่เหลือ %d/%d"):format(cur // 1, max) or "ไม่ได้ใส่เกราะอยู่", COLORS.Criminal, 6)
 		end
 		return
 	end
@@ -1840,7 +1840,7 @@ local function vestCheck()
 	if hum.SeatPart then line ..= " (ในรถ)" end
 	table.insert(vest.log, 1, line)
 	if #vest.log > 6 then table.remove(vest.log) end
-	toast("vestswap", "สลับเกาะแล้ว", line:sub(10), COLORS.Party, 3)
+	toast("vestswap", "สลับเกราะแล้ว", line:sub(10), COLORS.Party, 3)
 end
 local function vestStatus()
 	local worn, cur, max = wornVest()
@@ -1875,9 +1875,9 @@ local function refreshVestHud()
 		if byId[id] then parts[#parts + 1] = ("%s ×%d"):format(vestShort(id), byId[id]) end
 	end
 	local lines = {
-		worn and ('<b>เกาะ</b>  %s <font color="%s">%d/%d</font>%s'):format(vestShort(worn), pctColor(max > 0 and cur / max or 0), cur // 1, max,
+		worn and ('<b>เกราะ</b>  %s <font color="%s">%d/%d</font>%s'):format(vestShort(worn), pctColor(max > 0 and cur / max or 0), cur // 1, max,
 			(tonumber(plr:GetAttribute("RRWear_v")) or 0) > 0 and ('  <font color="#FFD24A">สึก %d/3</font>'):format(plr:GetAttribute("RRWear_v")) or "")
-			or '<b>เกาะ</b>  <font color="#FF5A5A">ไม่ได้ใส่</font>',
+			or '<b>เกราะ</b>  <font color="#FF5A5A">ไม่ได้ใส่</font>',
 		okN > 0 and ('สำรอง <font color="%s"><b>%d ตัว</b></font>  (รวม %d)'):format(okN <= 2 and "#FF5A5A" or okN <= 5 and "#FFD24A" or "#7CE38B", okN, okSum)
 			or '<font color="#FF5A5A"><b>สำรองหมดแล้ว</b></font>',
 	}
@@ -2059,7 +2059,7 @@ local Tabs = {
 	Alarm = TG:Tab({Name = "แจ้งเตือน", Image = "rbxassetid://10709769841"}),
 	Auto = TG:Tab({Name = "Auto", Image = "rbxassetid://10723346959"}),
 	Process = TG:Tab({Name = "Process", Image = "rbxassetid://10709769841"}),
-	Vest = TG:Tab({Name = "เกาะ", Image = "rbxassetid://10734950309"}),
+	Vest = TG:Tab({Name = "เกราะ", Image = "rbxassetid://10734950309"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 local function setText(lbl, txt) restoreCaps(); lbl:UpdateName(txt) end
@@ -2237,11 +2237,11 @@ PR:Header({Text = "บันทึก"})
 local launderLogLbl = PR:Label({Text = "-"})
 
 local VL = Tabs.Vest:Section({Side = "Left"})
-VL:Header({Text = "สลับเกาะอัตโนมัติ"})
-VL:Toggle({Name = "Auto สลับเกาะเมื่อใกล้พัง", Default = e.vestAuto, Callback = function(v) e.vestAuto = v; vest.outWarned = false; sv(); pcall(refreshVestHud) end}, "RRVestAuto")
-VL:Slider({Name = "สลับเมื่อเกาะเหลือ ≤ (%)", Default = e.vestAt, Minimum = 0, Maximum = 99, DisplayMethod = "Round", Precision = 0,
+VL:Header({Text = "สลับเกราะอัตโนมัติ"})
+VL:Toggle({Name = "Auto สลับเกราะเมื่อใกล้พัง", Default = e.vestAuto, Callback = function(v) e.vestAuto = v; vest.outWarned = false; sv(); pcall(refreshVestHud) end}, "RRVestAuto")
+VL:Slider({Name = "สลับเมื่อเกราะเหลือ ≤ (%)", Default = e.vestAt, Minimum = 0, Maximum = 99, DisplayMethod = "Round", Precision = 0,
 	Callback = function(v) e.vestAt = v; sv() end}, "RRVestAt")
-local VEST_PICK = {{"best", "ดีสุดก่อน (เกาะมากสุด)"}, {"cheap", "ถูกสุดก่อน (เก็บตัวแพงไว้)"}, {"worn", "ใช้ตัวช้ำก่อน (เหลือน้อยก่อน)"}}
+local VEST_PICK = {{"best", "ดีสุดก่อน (เกราะมากสุด)"}, {"cheap", "ถูกสุดก่อน (เก็บตัวแพงไว้)"}, {"worn", "ใช้ตัวช้ำก่อน (เหลือน้อยก่อน)"}}
 VL:Dropdown({Name = "เลือกตัวไหนมาใส่", Multi = false, Required = true,
 	Options = {VEST_PICK[1][2], VEST_PICK[2][2], VEST_PICK[3][2]},
 	Default = e.vestPick == "cheap" and 2 or e.vestPick == "worn" and 3 or 1,
@@ -2252,7 +2252,7 @@ VL:Dropdown({Name = "เลือกตัวไหนมาใส่", Multi = 
 	end}, "RRVestPick")
 local vestNames = {}
 for _, id in ipairs(VEST_IDS) do local it = vestItem(id); vestNames[#vestNames + 1] = it and ("%s (%d)"):format(it.name, it.armor) or id end
-VL:Dropdown({Name = "ใช้เกาะรุ่นไหนบ้าง", Multi = true, Required = false, Options = vestNames,
+VL:Dropdown({Name = "ใช้เกราะรุ่นไหนบ้าง", Multi = true, Required = false, Options = vestNames,
 	Default = (function() local d = {} for i, id in ipairs(VEST_IDS) do if not e.vestDeny[id] then d[#d + 1] = vestNames[i] end end return d end)(),
 	Callback = function(v)
 		local on = {}
@@ -2260,10 +2260,10 @@ VL:Dropdown({Name = "ใช้เกาะรุ่นไหนบ้าง", Mu
 		for i, id in ipairs(VEST_IDS) do e.vestDeny[id] = (not on[vestNames[i]]) or nil end
 		sv()
 	end}, "RRVestAllow")
-VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกาะอยู่ (เกาะพัง/เกิดใหม่) · ทำงานแม้ปิดสลับ", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
-VL:Toggle({Name = "แสดงแผงเกาะที่ขอบซ้าย (เฉพาะตอนเปิด Auto สลับ)", Default = e.vestHud, Callback = function(v) e.vestHud = v; sv(); pcall(refreshVestHud) end}, "RRVestHud")
-VL:Toggle({Name = "แจ้งเตือนเมื่อเกาะในกระเป๋าหมด", Default = e.vestOutAlert, Callback = function(v) e.vestOutAlert = v; sv() end}, "RRVestOutAlert")
-VL:Label({Text = "เกาะที่ถอดออกจะกลับเข้ากระเป๋าพร้อมค่าที่เหลือ\nตัวที่เหลือ ≤ % ที่ตั้งไว้จะไม่ถูกหยิบมาใส่อีก\nใส่ได้เฉพาะเกาะในกระเป๋า (ไม่ใช่ในตู้ที่บ้าน)"})
+VL:Toggle({Name = "ใส่ให้เองถ้าไม่ได้ใส่เกราะอยู่ (เกราะพัง/เกิดใหม่) · ทำงานแม้ปิดสลับ", Default = e.vestWearEmpty, Callback = function(v) e.vestWearEmpty = v; sv() end}, "RRVestWearEmpty")
+VL:Toggle({Name = "แสดงแผงเกราะที่ขอบซ้าย (เฉพาะตอนเปิด Auto สลับ)", Default = e.vestHud, Callback = function(v) e.vestHud = v; sv(); pcall(refreshVestHud) end}, "RRVestHud")
+VL:Toggle({Name = "แจ้งเตือนเมื่อเกราะในกระเป๋าหมด", Default = e.vestOutAlert, Callback = function(v) e.vestOutAlert = v; sv() end}, "RRVestOutAlert")
+VL:Label({Text = "เกราะที่ถอดออกจะกลับเข้ากระเป๋าพร้อมค่าที่เหลือ\nตัวที่เหลือ ≤ % ที่ตั้งไว้จะไม่ถูกหยิบมาใส่อีก\nใส่ได้เฉพาะเกราะในกระเป๋า (ไม่ใช่ในตู้ที่บ้าน)"})
 local VR = Tabs.Vest:Section({Side = "Right"})
 VR:Header({Text = "สถานะ"})
 local vestLbl = VR:Label({Text = "-"})
