@@ -1797,8 +1797,7 @@ DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
 -- vest panel: left edge, sitting right on top of the gold panel
 local vestHud = goldHud:Clone()
 for _, c in ipairs(vestHud:GetChildren()) do if c:IsA("Frame") then c.BackgroundColor3 = Color3.fromRGB(90, 170, 255) end end
-vestHud.AnchorPoint = Vector2.new(0, 1)
-vestHud.Position = UDim2.new(0, 12, 0, 324)
+vestHud.Position = UDim2.new(0, 12, 0, 330)
 vestHud.Visible = false
 vestHud.Parent = screen
 local function pctColor(p) return p > 0.6 and "#7CE38B" or p > 0.3 and "#FFD24A" or "#FF5A5A" end
@@ -1828,6 +1827,45 @@ local function refreshVestHud()
 	vestHud.Text = table.concat(lines, "\n")
 end
 DBG.vest.hud = vestHud
+
+-- left stack: the game's city minimap + party list (which slides under the minimap) come first, then vest, then gold
+local function shownOnScreen(g, stop)
+	while g and g ~= stop do
+		if g:IsA("GuiObject") and not g.Visible then return false end
+		g = g.Parent
+	end
+	return true
+end
+local function gameLeftBottom()
+	local pg = plr:FindFirstChildOfClass("PlayerGui")
+	if not pg then return 0 end
+	local bottom = 0
+	local mm = pg:FindFirstChild("RRCityMinimap")
+	local btn = mm and mm.Enabled and mm:FindFirstChild("OpenCityMap")
+	if btn and btn.Visible and btn.AbsoluteSize.Y > 0 then bottom = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y end
+	local party = pg:FindFirstChild("RRParty")
+	local mem = party and party.Enabled and party:FindFirstChild("Members")
+	if mem and mem.Visible then
+		for _, d in ipairs(mem:GetDescendants()) do
+			if d:IsA("GuiObject") and d.AbsoluteSize.X > 0 and d.AbsoluteSize.Y > 0 and shownOnScreen(d, mem) then
+				bottom = math.max(bottom, d.AbsolutePosition.Y + d.AbsoluteSize.Y)
+			end
+		end
+	end
+	return bottom
+end
+DBG.leftBottom = gameLeftBottom
+task.spawn(function()
+	while alive() do
+		pcall(function()
+			local y = math.max(gameLeftBottom() + 8, 60) - screen.AbsolutePosition.Y
+			vestHud.Position = UDim2.fromOffset(12, y)
+			if vestHud.Visible then y += vestHud.AbsoluteSize.Y + 6 end
+			goldHud.Position = UDim2.fromOffset(12, y)
+		end)
+		task.wait(0.3)
+	end
+end)
 do
 	local function run() pcall(vestCheck) end
 	local conns = {RunService.Heartbeat:Connect(run)}
