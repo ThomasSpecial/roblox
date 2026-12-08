@@ -1852,6 +1852,62 @@ local function vestStatus()
 end
 DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
 
+-- ------------------------------------------------------------------ armor numbers on bag vests (the game only labels the worn one)
+-- Bag cells sit on a 6-wide grid of 76px steps, so a cell's offset gives its RRInv slot.
+task.spawn(function()
+	local tags, items = {}, nil
+	local function newLabel(cell, name, anchor, pos, size)
+		local t = Instance.new("TextLabel")
+		t.Name = name
+		t.BackgroundTransparency = 1
+		t.AnchorPoint = anchor
+		t.Position = pos
+		t.Size = UDim2.fromOffset(70, size + 2)
+		t.Font = Enum.Font.GothamBold
+		t.TextSize = size
+		t.TextStrokeTransparency = 0.3
+		t.TextXAlignment = anchor.X == 1 and Enum.TextXAlignment.Right or Enum.TextXAlignment.Left
+		t.ZIndex = 25
+		t.Parent = cell
+		tags[t] = true
+		return t
+	end
+	while alive() do
+		if not (items and items.Parent) then
+			local g = plr.PlayerGui:FindFirstChild("RRInventory")
+			items = g and g:FindFirstChild("InventoryItems", true)
+		end
+		if items then
+			local bySlot = {}
+			for _, v in ipairs(bagVests()) do bySlot[v.slot] = v end
+			for _, cell in ipairs(items:GetChildren()) do
+				if cell.Name == "KeyboardMouseInventoryCellsItem" then
+					local slot = math.floor(cell.Position.Y.Offset / 76 + 0.5) * 6 + math.floor(cell.Position.X.Offset / 76 + 0.5) + 1
+					local v = bySlot[slot]
+					local num, wear = cell:FindFirstChild("RRVestNum"), cell:FindFirstChild("RRVestWear")
+					if v then
+						num = num or newLabel(cell, "RRVestNum", Vector2.new(1, 1), UDim2.new(1, -5, 1, -3), 16)
+						wear = wear or newLabel(cell, "RRVestWear", Vector2.new(0, 0), UDim2.fromOffset(5, 3), 12)
+						local frac = v.max > 0 and v.armor / v.max or 0
+						num.Text = v.wear >= 3 and "BROKEN" or tostring(v.armor)
+						num.TextColor3 = v.wear >= 3 and Color3.fromRGB(255, 80, 80)
+							or frac >= 0.99 and Color3.fromRGB(255, 255, 255)
+							or frac > 0.4 and Color3.fromRGB(255, 210, 90)
+							or Color3.fromRGB(255, 110, 90)
+						wear.Text = v.wear > 0 and v.wear < 3 and ("สึก %d/3"):format(v.wear) or ""
+						wear.TextColor3 = Color3.fromRGB(255, 170, 70)
+					else
+						if num then tags[num] = nil; num:Destroy() end
+						if wear then tags[wear] = nil; wear:Destroy() end
+					end
+				end
+			end
+		end
+		task.wait(0.4)
+	end
+	for t in pairs(tags) do pcall(t.Destroy, t) end
+end)
+
 -- vest panel: left edge, sitting right on top of the gold panel
 local vestHud = goldHud:Clone()
 for _, c in ipairs(vestHud:GetChildren()) do if c:IsA("Frame") then c.BackgroundColor3 = Color3.fromRGB(90, 170, 255) end end
