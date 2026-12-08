@@ -375,7 +375,7 @@ local function newMark(p)
 	return m
 end
 -- carried loot value: RRInv + RRPockets ("id*count" per slot), priced with the game's own Loot.sellPrice
--- (the "Price ~" shown in the inventory). Cash stacks are left out (that's the dirty-cash number).
+-- (the "Price ~" shown in the inventory). Cash stacks and the player's own gear are left out.
 local LootMod
 pcall(function() LootMod = require(RS:WaitForChild("RobRunCharacter", 10):WaitForChild("Loot", 10)) end)
 local lootCache = setmetatable({}, {__mode = "k"})
@@ -389,13 +389,12 @@ local function carriedLoot(p)
 			local id, n = item:match("^([^*]+)%*?(%d*)$")
 			if id and id ~= "" and id ~= "cash_1" then
 				n = tonumber(n) or 1
+				local def = LootMod.ITEMS[id]
+				-- only stealable loot counts: own gear (vests, guns, ammo, plates, grenades, keys) isn't loot,
+				-- and a vest's "*50" suffix is its armor left, not a stack count
+				local gear = def and (def.group == "gear" or def.kind == "carkey" or def.kind == "tool")
 				local ok, price = pcall(LootMod.sellPrice, id)
-				if ok and type(price) == "number" then
-					local def = LootMod.ITEMS[id]
-					-- ammo prices are per lot
-					local lot = def and def.kind == "ammo" and def.lot or 1
-					value += price * n / math.max(lot, 1)
-				end
+				if not gear and ok and type(price) == "number" then value += price * n end
 				if id:find("gold") then gold += n end
 			end
 		end
