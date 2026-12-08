@@ -1,7 +1,7 @@
 -- Rob Rush (Looty Sands 106029229464386 / Looty Bay) -- ESP แยกตำรวจ / โจร / พลเรือน + แจ้งเตือนสัญญาณกันขโมย.
 -- MacLib window, RightShift toggles it, settings persist (RobRush/esp_<userId>.json).
 --
--- How the game marks people (verified 2026-12-06, ReplicatedStorage.RobRunCharacter.Roles):
+-- How the game marks people (verified 2026-12-06, ReplicatedStorage.RobRushCharacter.Roles (was RobRun*)):
 --   Player attribute RRRole = "Police" | "Criminal" | "Civilian" (missing = Civilian). Roles.of(p) is just that.
 --   Character attribute RRState = "Arrested" | "Hidden" | "Surrender" | "Knocked" ; RRCargo ~= nil = carrying cargo.
 --   Player attributes RRDirtyCash (dirty cash, carried) / RRCash (bank) replicate for everyone.
@@ -46,6 +46,17 @@ local function restoreCaps() pcall(function() if setthreadidentity then setthrea
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
+-- the game renamed its folders RobRun* -> RobRush* (2026-12-08); accept either so an old/new build never hangs
+local function rrFolder(kind, timeout)
+	local f = RS:FindFirstChild("RobRush" .. kind) or RS:FindFirstChild("RobRun" .. kind)
+	if f then return f end
+	local t0 = os.clock()
+	repeat
+		task.wait(0.25)
+		f = RS:FindFirstChild("RobRush" .. kind) or RS:FindFirstChild("RobRun" .. kind)
+	until f or os.clock() - t0 > (timeout or 30)
+	return f
+end
 local HS = game:GetService("HttpService")
 local CS = game:GetService("CollectionService")
 local UIS = game:GetService("UserInputService")
@@ -377,7 +388,7 @@ end
 -- carried loot value: RRInv + RRPockets ("id*count" per slot), priced with the game's own Loot.sellPrice
 -- (the "Price ~" shown in the inventory). Cash stacks and the player's own gear are left out.
 local LootMod
-pcall(function() LootMod = require(RS:WaitForChild("RobRunCharacter", 10):WaitForChild("Loot", 10)) end)
+pcall(function() LootMod = require(rrFolder("Character", 10):WaitForChild("Loot", 10)) end)
 local lootCache = setmetatable({}, {__mode = "k"})
 local function carriedLoot(p)
 	local inv, pockets = p:GetAttribute("RRInv") or "", p:GetAttribute("RRPockets") or ""
@@ -471,7 +482,7 @@ end
 
 local evConn
 task.spawn(function()
-	local CE = RS:WaitForChild("RobRunCharacter", 30)
+	local CE = rrFolder("Character", 30)
 	CE = CE and CE:WaitForChild("CharacterEvent", 30)
 	if not CE or not alive() then return end
 	restoreCaps()
@@ -922,7 +933,7 @@ end
 
 local bagEvConn
 task.spawn(function()
-	local inv = RS:WaitForChild("RobRunCharacter", 30)
+	local inv = rrFolder("Character", 30)
 	inv = inv and inv:WaitForChild("Inventory", 30)
 	if not inv or not alive() then return end
 	restoreCaps()
@@ -1037,7 +1048,7 @@ end
 
 local stealEvConn
 task.spawn(function()
-	local inv = RS:WaitForChild("RobRunCharacter", 30)
+	local inv = rrFolder("Character", 30)
 	inv = inv and inv:WaitForChild("Inventory", 30)
 	if not inv or not alive() then return end
 	restoreCaps()
@@ -1203,7 +1214,7 @@ DBG.steal, DBG.bag = steal, bag
 -- ------------------------------------------------------------------ fast car exit (skip the door wait)
 local car = {busy = false, last = "-"}
 pcall(function()
-	local f = RS:WaitForChild("RobRunCars", 10)
+	local f = rrFolder("Cars", 10)
 	car.data = require(f:WaitForChild("CarData"))
 	car.spots = require(f:WaitForChild("CarSpots"))
 	car.kmh = require(f:WaitForChild("CarPhysics")).KMH or 1
@@ -1339,7 +1350,7 @@ getgenv().__RRShootFilter = function(args)
 	return shootFilter(args)
 end
 if not getgenv().__RRShootHook2 and hookmetamethod and getnamecallmethod then
-	local Combat = RS:WaitForChild("RobRunWeapons", 10)
+	local Combat = rrFolder("Weapons", 10)
 	Combat = Combat and Combat:WaitForChild("Combat", 10)
 	if Combat then
 		local old
@@ -1414,7 +1425,7 @@ task.spawn(function()
 end)
 local function cashSpace()
 	local stack = 25000
-	pcall(function() stack = require(RS.RobRunCharacter.Loot).CASH_STACK or stack end)
+	pcall(function() stack = require(rrFolder("Character").Loot).CASH_STACK or stack end)
 	local space, slots = 0, 0
 	for item in ((plr:GetAttribute("RRInv") or "") .. ","):gmatch("([^,]*),") do
 		slots += 1
@@ -1549,7 +1560,7 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 	end
 end)
 task.spawn(function()
-	local inv = RS:WaitForChild("RobRunCharacter", 30)
+	local inv = rrFolder("Character", 30)
 	inv = inv and inv:WaitForChild("Inventory", 30)
 	if not inv or not alive() then return end
 	restoreCaps()
@@ -1691,8 +1702,8 @@ end)
 -- bag entries carry what is left of a used vest: "vest1_m1*7"; no suffix = never worn (full)
 local VEST_IDS = {"vest1_m1", "vest2_m1", "vest3_m1", "vest4_m1", "vest5_m1"}
 local VestLoot
-pcall(function() VestLoot = require(RS.RobRunCharacter.Loot) end)
-local InvRemote = RS:WaitForChild("RobRunCharacter"):WaitForChild("Inventory")
+pcall(function() VestLoot = require(rrFolder("Character").Loot) end)
+local InvRemote = rrFolder("Character", 60):WaitForChild("Inventory", 30)
 local vest = {swaps = 0, misses = 0, outWarned = false, log = {}}
 local function vestItem(id) local it = VestLoot and VestLoot.ITEMS[id] return it and it.kind == "vest" and it or nil end
 local function vestShort(id) local it = vestItem(id) return it and (it.name:gsub(" Body Armor", "")) or tostring(id) end
@@ -1738,7 +1749,7 @@ end
 -- Looty Sands is the home base: vests get taken off to repair there, so never swap/wear anything at home
 local AT_HOME = game.PlaceId == 106029229464386
 local function vestCheck()
-	if AT_HOME or not alive() or not (e.vestAuto or e.vestWearEmpty) then return end
+	if AT_HOME or not InvRemote or not alive() or not (e.vestAuto or e.vestWearEmpty) then return end
 	local now = os.clock()
 	if now < (vest.backoff or 0) then return end
 	if vest.pending then
