@@ -900,6 +900,24 @@ local function unmutePromptHold(bc, ec)
 	for _, c in ec do pcall(function() c:Enable() end) end
 end
 
+-- since the 2026-12-08 update the game's RobRushScreens puts HoldDuration back to RRHoldTime the moment
+-- anything changes it (prompts with RRNeedCriminal / RRNeedItem: bank gold, gold bars). Mute that listener
+-- on prompts we patch, restore it when we let go.
+local holdMuted = setmetatable({}, {__mode = "k"})
+local function muteHoldReset(pp)
+	if holdMuted[pp] or not getconnections then return end
+	local ok, conns = pcall(getconnections, pp:GetPropertyChangedSignal("HoldDuration"))
+	if not ok or type(conns) ~= "table" then return end
+	for _, c in ipairs(conns) do pcall(function() c:Disable() end) end
+	holdMuted[pp] = conns
+end
+local function unmuteHoldReset(pp)
+	local conns = holdMuted[pp]
+	if not conns then return end
+	holdMuted[pp] = nil
+	for _, c in ipairs(conns) do pcall(function() c:Enable() end) end
+end
+
 local function trigger(pp, instant)
 	restoreCaps()
 	-- the real hold lives in RRHoldTime; HoldDuration may still be 0 from an instant patch
@@ -907,9 +925,12 @@ local function trigger(pp, instant)
 	if not instant and hold > 0 and pp.HoldDuration ~= hold then pp.HoldDuration = hold end
 	local bc, ec = mutePromptHold()
 	if instant or hold <= 0 then
+		local wasMuted = holdMuted[pp] ~= nil
+		muteHoldReset(pp)
 		pp.HoldDuration = 0
 		local ok = pcall(fireproximityprompt, pp)
-		pp.HoldDuration = hold
+		-- a prompt kept instant for E-presses stays at 0; otherwise give the game its hold back
+		if not wasMuted then pp.HoldDuration = hold; unmuteHoldReset(pp) end
 		unmutePromptHold(bc, ec)
 		if ok then return true end
 		pcall(function() pp:InputHoldBegin(); pp:InputHoldEnd() end)
@@ -1042,6 +1063,7 @@ end
 local function unpatchAll()
 	for pp, hold in pairs(steal.patched) do
 		if pp.Parent then pcall(function() pp.HoldDuration = hold end) end
+		unmuteHoldReset(pp)
 	end
 	steal.patched = {}
 end
@@ -1082,9 +1104,11 @@ task.spawn(function()
 		for _, l in ipairs(list) do
 			if useInstant() and wantSteal(l.node, l.pp) then
 				if steal.patched[l.pp] == nil then steal.patched[l.pp] = l.pp:GetAttribute("RRHoldTime") or l.pp.HoldDuration end
+				muteHoldReset(l.pp)
 				if l.pp.HoldDuration ~= 0 then l.pp.HoldDuration = 0 end
 			elseif steal.patched[l.pp] ~= nil then
 				l.pp.HoldDuration = steal.patched[l.pp]
+				unmuteHoldReset(l.pp)
 				steal.patched[l.pp] = nil
 			end
 		end
