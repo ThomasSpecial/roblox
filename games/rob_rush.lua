@@ -1999,6 +1999,10 @@ local function rejoin(msg)
 		afkLog("leaving via teleport (no rejoin): " .. tostring(msg))
 		return
 	end
+	if low:find("banned") or low:find("cheating") or low:find("ban ") then
+		afkLog("disconnected (BANNED, no rejoin): " .. tostring(msg))
+		return
+	end
 	if low:find("same account") or low:find("different device") or low:find("another device") then
 		afkLog("disconnected (other device, no rejoin): " .. tostring(msg))
 		return
