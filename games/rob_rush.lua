@@ -1736,8 +1736,10 @@ end
 local function vestStamp()
 	return tostring(plr:GetAttribute("RREq_vest")) .. "|" .. tostring(plr:GetAttribute("RRArmorMax")) .. "|" .. tostring(plr:GetAttribute("RRInv"))
 end
+-- Looty Sands is the home base: vests get taken off to repair there, so never swap/wear anything at home
+local AT_HOME = game.PlaceId == 106029229464386
 local function vestCheck()
-	if not alive() or not (e.vestAuto or e.vestWearEmpty) then return end
+	if AT_HOME or not alive() or not (e.vestAuto or e.vestWearEmpty) then return end
 	local now = os.clock()
 	if now < (vest.backoff or 0) then return end
 	if vest.pending then
@@ -1790,7 +1792,7 @@ local function vestStatus()
 	for _, v in ipairs(list) do if usable(v) then ok += 1; sum += v.armor end end
 	return ("ใส่อยู่: %s\nในกระเป๋า: %d ตัว · ใช้ได้ %d ตัว (รวม %d)\nสลับไปแล้ว %d ครั้ง · เซิร์ฟใส่ให้ใน %s · ping %dms%s"):format(
 		worn and ("%s %d/%d"):format(vestShort(worn), cur // 1, max) or "ไม่ได้ใส่",
-		#list, ok, sum, vest.swaps, vest.lastMs and (vest.lastMs .. "ms") or "-", plr:GetNetworkPing() * 1000 // 1, e.vestAuto and "" or " · สลับตอนใกล้พังปิดอยู่")
+		#list, ok, sum, vest.swaps, vest.lastMs and (vest.lastMs .. "ms") or "-", plr:GetNetworkPing() * 1000 // 1, AT_HOME and " · พักที่บ้าน (Looty Sands) ไม่สลับ/ไม่ใส่ให้" or e.vestAuto and "" or " · สลับตอนใกล้พังปิดอยู่")
 end
 DBG.vest = {state = vest, bag = bagVests, pick = pickVest, status = vestStatus}
 
@@ -1824,6 +1826,7 @@ local function refreshVestHud()
 	}
 	if #parts > 0 then lines[#lines + 1] = '<font color="#B8B8C0">' .. table.concat(parts, " · ") .. "</font>" end
 	if dead > 0 then lines[#lines + 1] = ('<font color="#7A7A85">ช้ำ/หมด %d ตัว</font>'):format(dead) end
+	if AT_HOME then lines[#lines + 1] = '<font color="#FFD24A">ที่บ้าน: หยุดสลับ (ซ่อมได้)</font>' end
 	vestHud.Text = table.concat(lines, "\n")
 end
 DBG.vest.hud = vestHud
