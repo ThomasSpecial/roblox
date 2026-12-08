@@ -1755,7 +1755,8 @@ local function vestCheck()
 			if vest.misses >= 6 then
 				vest.misses = 0
 				vest.backoff = now + 2
-				table.insert(vest.log, 1, os.date("%H:%M:%S") .. " เกมไม่ยอมให้ใส่ 6 ครั้ง (ล้ม/ตาย/ในรถ?) รอ 2 วิ")
+				local h = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+				table.insert(vest.log, 1, os.date("%H:%M:%S") .. (h and h.SeatPart and " ในรถ: เกมไม่ยอมให้ใส่ 6 ครั้ง รอ 2 วิ" or " เกมไม่ยอมให้ใส่ 6 ครั้ง (ล้ม/ตาย?) รอ 2 วิ"))
 				if #vest.log > 6 then table.remove(vest.log) end
 				return
 			end
@@ -1782,6 +1783,7 @@ local function vestCheck()
 	vest.swaps += 1
 	local line = worn and ("%s %s %d → %s %d"):format(os.date("%H:%M:%S"), vestShort(worn), cur // 1, vestShort(v.id), v.armor)
 		or ("%s ใส่ %s %d (ไม่ได้ใส่อยู่)"):format(os.date("%H:%M:%S"), vestShort(v.id), v.armor)
+	if hum.SeatPart then line ..= " (ในรถ)" end
 	table.insert(vest.log, 1, line)
 	if #vest.log > 6 then table.remove(vest.log) end
 	toast("vestswap", "สลับเกาะแล้ว", line:sub(10), COLORS.Party, 3)
