@@ -1846,6 +1846,8 @@ local function gameLeftBottom()
 	local party = pg:FindFirstChild("RRParty")
 	local mem = party and party.Enabled and party:FindFirstChild("Members")
 	if mem and mem.Visible then
+		-- keep the whole party box free even while solo, so members joining never land under our panels
+		bottom = math.max(bottom, mem.AbsolutePosition.Y + mem.AbsoluteSize.Y)
 		for _, d in ipairs(mem:GetDescendants()) do
 			if d:IsA("GuiObject") and d.AbsoluteSize.X > 0 and d.AbsoluteSize.Y > 0 and shownOnScreen(d, mem) then
 				bottom = math.max(bottom, d.AbsolutePosition.Y + d.AbsoluteSize.Y)
