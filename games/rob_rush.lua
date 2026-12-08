@@ -1920,9 +1920,25 @@ end)
 -- auto reconnect: kicked / lost connection -> keep rejoining; the loader is queued so the script comes back too
 local LOADER_URL = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/loader.lua"
 local rejoining = false
+-- a normal place hop (Looty Sands <-> city) also tears the client down with "DisconnectClientInitiated";
+-- rejoining on that drags the player back to the place they just left
+local teleporting = false
+pcall(function()
+	plr.OnTeleport:Connect(function(state)
+		if state == Enum.TeleportState.Failed then
+			teleporting = false
+		else
+			teleporting = true
+		end
+	end)
+end)
 local function rejoin(msg)
 	if rejoining or not alive() or not e.autoRejoin then return end
 	local low = tostring(msg or ""):lower()
+	if teleporting or low:find("clientinitiated") or low:find("teleport") then
+		afkLog("leaving via teleport (no rejoin): " .. tostring(msg))
+		return
+	end
 	if low:find("same account") or low:find("different device") or low:find("another device") then
 		afkLog("disconnected (other device, no rejoin): " .. tostring(msg))
 		return
@@ -1936,7 +1952,7 @@ local function rejoin(msg)
 	task.spawn(function()
 		task.wait(3)
 		local n = 0
-		while e.autoRejoin do
+		while e.autoRejoin and not teleporting do
 			n += 1
 			afkLog(("rejoin try %d"):format(n))
 			pcall(function()
