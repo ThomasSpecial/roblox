@@ -1384,7 +1384,8 @@ DBG.ff = ff
 -- carries RRPileCash = cash left. Every take pays 10.000$ (Inventory event ("sold", 10000, -1)).
 -- Fire it every 0.12 s while RRPileCash > 0. Out of reach, it tries a remote take once every 3 s and
 -- remembers whether the server accepted it (pickup.remote = true / false).
-local pickup = {got = 0, status = "-", last = 0, scan = 0, list = {}, remote = getgenv().__RRPileRemote, remoteAt = 0, busy = false}
+local pickup = {got = 0, status = "-", last = 0, scan = 0, list = {}, remote = getgenv().__RRPileRemote, remoteAt = 0, busy = false,
+	noPay = setmetatable({}, {__mode = "k"})}   -- pile -> os.clock() until which it is skipped (server paid nothing)
 -- The city map has hundreds of thousands of parts: never walk it on a frame. One sliced scan in the background
 -- (yields every 2000 instances), repeated every 90 s, plus DescendantAdded for piles that appear later.
 local pileSet = {}
@@ -1464,7 +1465,7 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 	local best, bestD
 	for _, pp in ipairs(pickup.list) do
 		local cash = tonumber(pp:GetAttribute("RRPileCash")) or 0
-		local pos = pp.Parent and pp.Enabled and cash > 0 and ppPos(pp)
+		local pos = pp.Parent and pp.Enabled and cash > 0 and (pickup.noPay[pp] or 0) < clock and ppPos(pp)
 		if pos then
 			local d = (pos - root.Position).Magnitude
 			if not bestD or d < bestD then best, bestD = pp, d end
@@ -1486,28 +1487,23 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 	-- the cash pile keeps its own instant check (gold may need a real hold while this pile doesn't)
 	if pickup.holdOnly and clock > pickup.retryAt then pickup.holdOnly, pickup.fails = false, 0 end
 	local inst = e.stealInstant and not pickup.holdOnly
-	-- only right after one of OUR deals (other players' piles / old piles: every take makes the game holster
-	-- and re-draw the gun = jerky character)
-	if clock - (pickup.dealAt or -1e9) > 900 and clock - (pickup.soldAt or -1e9) > 60 then
-		pickup.status = ("เงินบนโต๊ะ $%s · ไม่ใช่ดีลของเรา (ขายของก่อนแล้วจะโกยให้)"):format(fmtMoney(cash))
-		return
-	end
+	-- any pile on a table is tried. One that pays nothing for 2.5 s (someone else's deal) is skipped for 5 min,
+	-- so the holster/re-draw jerk of a dead take happens once per pile, not forever
+	local ours = clock - (pickup.dealAt or -1e9) <= 900 or clock - (pickup.soldAt or -1e9) <= 60
 	if (not far or (pickup.remote and bestD * M <= 60)) and inst then
 		-- burst: one take per 10.000$ left (max 5) every 0.1 s; whatever the server pays, the pile attribute
 		-- drops and the next burst re-sizes itself
-		pickup.status = ("กำลังโกย%s · เหลือบนโต๊ะ $%s"):format(far and "จากไกล" or "", fmtMoney(cash))
-		-- rejected: no payout for a while -> leave this pile alone for 60 s
-		if (pickup.noPayUntil or 0) > clock then
-			pickup.status = ("เงินบนโต๊ะ $%s · เกมไม่จ่าย (อาจไม่ใช่ของเรา) · รอ %ds"):format(fmtMoney(cash), (pickup.noPayUntil - clock) // 1 + 1)
-			return
-		end
+		pickup.status = ("กำลังโกย%s%s · เหลือบนโต๊ะ $%s"):format(far and "จากไกล" or "", ours and "" or " (ลองกองนี้)", fmtMoney(cash))
 		-- measured: the server pays one 10.000$ take every ~0.73 s however many are sent; one take every 0.4 s
 		-- never leaves a gap
 		if clock - pickup.last >= 0.4 then
 			pickup.last = clock
-			if (pickup.soldAt or 0) >= (pickup.firstFire or 0) then pickup.firstFire = clock end
+			if pickup.firePile ~= best or (pickup.soldAt or 0) >= (pickup.firstFire or 0) then
+				pickup.firePile, pickup.firstFire = best, clock
+			end
 			if clock - pickup.firstFire > 2.5 then
-				pickup.noPayUntil, pickup.firstFire = clock + 60, nil
+				pickup.noPay[best], pickup.firePile, pickup.firstFire = clock + 300, nil, nil
+				pickup.skipped = (pickup.skipped or 0) + 1
 				return
 			end
 			local was = best.MaxActivationDistance
@@ -1530,13 +1526,21 @@ local pickupConn = RunService.Heartbeat:Connect(function()
 			end
 		end
 	elseif not far then
-		pickup.status = ("กำลังเก็บ (กดค้างตามเกม) · เหลือบนโต๊ะ $%s"):format(fmtMoney(cash))
+		pickup.status = ("กำลังเก็บ (กดค้างตามเกม)%s · เหลือบนโต๊ะ $%s"):format(ours and "" or " (ลองกองนี้)", fmtMoney(cash))
 		if clock - pickup.last >= 0.85 and not pickup.busy then
 			pickup.last = clock
+			if pickup.firePile ~= best or (pickup.soldAt or 0) >= (pickup.firstFire or 0) then
+				pickup.firePile, pickup.firstFire = best, clock
+			end
+			if clock - pickup.firstFire > 4 then
+				pickup.noPay[best], pickup.firePile, pickup.firstFire = clock + 300, nil, nil
+				pickup.skipped = (pickup.skipped or 0) + 1
+				return
+			end
 			pickup.busy = true
 			task.spawn(function() trigger(best, false); pickup.busy = false end)
 		end
-	elseif bestD * M <= 60 and pickup.remote == nil then
+	elseif bestD * M <= 60 and pickup.remote == nil and ours then   -- judge remote reach only on a pile that is surely ours
 		pickup.status = ("เงินบนโต๊ะ $%s · ห่าง %dm · ลองเก็บจากไกล"):format(fmtMoney(cash), bestD * M // 1)
 		if clock - pickup.remoteAt >= 3 then
 			pickup.remoteAt = clock
@@ -1566,7 +1570,7 @@ task.spawn(function()
 	restoreCaps()
 	local c = inv.OnClientEvent:Connect(function(kind, a2, a3)
 		if alive() and kind == "sold" and a3 == -1 and type(a2) == "number" then pickup.got += a2; pickup.soldAt = os.clock() end
-		if alive() and kind == "sold" and a3 ~= -1 then pickup.dealAt = os.clock(); pickup.noPayUntil = nil end
+		if alive() and kind == "sold" and a3 ~= -1 then pickup.dealAt = os.clock(); table.clear(pickup.noPay) end
 		if alive() and kind == "full" then pickup.fullUntil = os.clock() + 3 end
 	end)
 	while alive() do task.wait(1) end
@@ -2168,7 +2172,7 @@ local ffLbl = BR:Label({Text = "-"})
 
 local PL = Tabs.Process:Section({Side = "Left"})
 PL:Header({Text = "เงินจากการขายของ"})
-PL:Toggle({Name = "เก็บเงินบนโต๊ะหลังขายอัตโนมัติ (ทุกกองพร้อมกัน)", Default = e.pickupCash, Callback = function(v) e.pickupCash = v; sv() end}, "RRPickupCash")
+PL:Toggle({Name = "เก็บกองเงินบนโต๊ะอัตโนมัติ (ทุกกองที่เกมจ่าย)", Default = e.pickupCash, Callback = function(v) e.pickupCash = v; sv() end}, "RRPickupCash")
 PL:Label({Text = "ขายของเสร็จ ยืนอยู่ที่โต๊ะ เงินทุกกองในระยะจะถูกเก็บทันที\nกองที่อยู่ไกลเกิน ~1.7m ต้องขยับเข้าไปใกล้ (เซิร์ฟเช็คระยะ)"})
 PL:Header({Text = "ฟอกเงิน (โต๊ะที่บ้าน)"})
 PL:Toggle({Name = "ฟอกเงินอัตโนมัติ (ใส่ → เริ่ม → โอน)", Default = e.launderAuto, Callback = function(v) e.launderAuto = v; sv() end}, "RRLaunderAuto")
