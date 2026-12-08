@@ -1603,6 +1603,7 @@ local function deskState()
 	local tier = tiers[math.clamp(plr:GetAttribute("LSTier") or 1, 1, math.max(#tiers, 1))] or {}
 	local rate = 60
 	pcall(function() rate = HomeData.DESK_RATE * (1 + HomeData.modBonus(plr:GetAttribute("LSMods"), tier.slots)) end)
+	rate *= tonumber(plr:GetAttribute("RRWashMul")) or 1   -- wash multiplier added in the 2026-12-08 update
 	local d, c, on = tonumber(t.d) or 0, tonumber(t.c) or 0, t.on == true
 	if on and d > 0 then
 		local done = math.clamp(math.floor((os.time() - (tonumber(t.t) or os.time())) * rate), 0, d)
@@ -1839,7 +1840,8 @@ local function refreshVestHud()
 		if byId[id] then parts[#parts + 1] = ("%s ×%d"):format(vestShort(id), byId[id]) end
 	end
 	local lines = {
-		worn and ('<b>เกาะ</b>  %s <font color="%s">%d/%d</font>'):format(vestShort(worn), pctColor(max > 0 and cur / max or 0), cur // 1, max)
+		worn and ('<b>เกาะ</b>  %s <font color="%s">%d/%d</font>%s'):format(vestShort(worn), pctColor(max > 0 and cur / max or 0), cur // 1, max,
+			(tonumber(plr:GetAttribute("RRWear_v")) or 0) > 0 and ('  <font color="#FFD24A">สึก %d/3</font>'):format(plr:GetAttribute("RRWear_v")) or "")
 			or '<b>เกาะ</b>  <font color="#FF5A5A">ไม่ได้ใส่</font>',
 		okN > 0 and ('สำรอง <font color="%s"><b>%d ตัว</b></font>  (รวม %d)'):format(okN <= 2 and "#FF5A5A" or okN <= 5 and "#FFD24A" or "#7CE38B", okN, okSum)
 			or '<font color="#FF5A5A"><b>สำรองหมดแล้ว</b></font>',
