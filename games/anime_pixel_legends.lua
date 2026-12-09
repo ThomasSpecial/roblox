@@ -73,7 +73,7 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
 	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true, raidDetour = true,
-	detourFor = {"Boss Rush", "บอสโลก"}, raidRetBoss = "same", raidRetDiff = 0, raidAutoJoin = false, raidJoinDelay = 60}
+	detourFor = {"Boss Rush", "บอสโลก"}, raidRetBoss = "same", raidRetDiff = 0, raidJoinDelay = 60}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -493,11 +493,22 @@ end) end)
 
 -- st.mode only changes on a Battle "state" push; after leaving a raid party the game can sit in the lobby without
 -- one, so a stale "raid" with no party counts as the normal wave lobby.
+-- so ask each mode's own UI module first (they all expose an "in fight" check); right after a reload st.mode is "-".
+local IN_MODE = {}
+for mode, spec in pairs({raid = {"RaidUI", "InRaid"}, dg = {"DungeonUI", "InFight"}, story = {"StoryUI", "InStory"},
+	rush = {"BossRushUI", "InRush"}, erush = {"ElemRushUI", "InFight"}, arena = {"ArenaUI", "InArena"},
+	duel = {"DuelUI", "InDuel"}, secret = {"SecretUI", "InFight"}, speed = {"SpeedUI", "InRun"}}) do
+	local m = RS.Client:FindFirstChild(spec[1])
+	local ok, mod = pcall(function() return m and require(m) end)
+	if ok and type(mod) == "table" and type(mod[spec[2]]) == "function" then IN_MODE[mode] = mod[spec[2]] end
+end
 local function curMode()
-	local ok, inRaid = pcall(RaidUI.InRaid)
-	if ok and inRaid then return "raid" end
-	if st.mode == "raid" and ok then return "wave" end
-	return st.mode
+	for mode, fn in pairs(IN_MODE) do
+		local ok, v = pcall(fn)
+		if ok and v then return mode end
+	end
+	if st.mode == "gboss" then return "gboss" end   -- world boss: no client-side check, trust the last state push
+	return "wave"
 end
 
 -- one fight per spawn: d.wb = {dmg, e = WorldBoss.Epoch of the spawn that damage belongs to}
@@ -761,8 +772,9 @@ local function detourTick()
 		if not inRaid() then
 			detour.inSince = nil
 			local m = curMode()
-			if not e.raidAutoJoin or m ~= "wave" or wbPending() or rushReady() then detour.lobbySince = nil; return end
-			detour.lobbySince = detour.lobbySince or clock
+			if not e.raidDetour or m ~= "wave" or wbPending() or rushReady() then detour.lobbySince = nil; return end
+			detour.lobbySince = detour.lobbySince or (detour.joinNow and clock - 1e6) or clock
+			detour.joinNow = nil
 			local left = (tonumber(e.raidJoinDelay) or 60) - (clock - detour.lobbySince)
 			if left > 0 then detourSay(("อยู่ล็อบบี้ · ลง Raid เองอีก %d วิ"):format(math.ceil(left))); return end
 			detour.lobbySince = nil
@@ -1069,7 +1081,10 @@ BL:Header({Text = "World Boss"})
 BL:Toggle({Name = "Auto World Boss (เกิด → เข้าไปตี 1 รอบต่อการเกิด)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "APLWorldBoss")
 BL:Label({Text = "บอสโลกเกิดทุก 6 ชม. อยู่ 1 ชม. · ตีรอบเดียวต่อการเกิด เก็บดาเมจรอบนั้นไว้\nถ้าอยู่ใน Dungeon / Story อยู่ จะรอให้ออกก่อน ไม่ดึงออกกลางทาง"})
 BL:Header({Text = "Raid"})
-BL:Toggle({Name = "พัก Raid ไปตีบอส แล้วกลับมาลง Raid", Default = e.raidDetour, Callback = function(v) e.raidDetour = v; sv() end}, "APLRaidDetour")
+BL:Toggle({Name = "Auto Raid (ลง Raid เอง + พักไปตีบอสแล้วกลับมา)", Default = e.raidDetour, Callback = function(v)
+	if v and not e.raidDetour then detour.joinNow = true end   -- switched on in the lobby: go now, don't wait out the delay
+	e.raidDetour = v; sv()
+end}, "APLRaidDetour")
 do
 	local fDef = {}
 	for _, n in ipairs(type(e.detourFor) == "table" and e.detourFor or {}) do fDef[#fDef + 1] = n end
@@ -1098,11 +1113,10 @@ do
 		local i = table.find(dOpts, firstPick(v)); if i then e.raidRetDiff = i - 1; sv() end
 	end}, "APLRaidRetDiff")
 end
-BL:Toggle({Name = "ยืนล็อบบี้อยู่ → สร้างห้อง Raid ลงเอง", Default = e.raidAutoJoin, Callback = function(v) e.raidAutoJoin = v; sv() end}, "APLRaidAutoJoin")
-presetDropdownIn(BL, "└ รอในล็อบบี้ก่อน", {15, 30, 60, 120, 300, 600}, function(v)
+presetDropdownIn(BL, "└ หลุด/อยู่ล็อบบี้ → รอก่อนลงใหม่", {15, 30, 60, 120, 300, 600}, function(v)
 	return v >= 60 and (tostring(v // 60) .. " นาที") or (tostring(v) .. " วิ")
 end, e.raidJoinDelay, "APLRaidJoinDelay", function(n) e.raidJoinDelay = n end)
-BL:Label({Text = "ลง Raid (Auto) ตามปกติ · บอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nรายชื่อบอส = บอสที่เกมเปิดให้ลงตอนนี้ (หมุนเวียนตามอัปเดต)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · ยืนล็อบบี้ = อยู่โหมด Wave เฉยๆ"})
+BL:Label({Text = "เปิดตอนอยู่ล็อบบี้ → สร้างห้อง Raid ตามที่เลือก + เปิด Auto ลงเลย\nบอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nรายชื่อบอส = บอสที่เกมเปิดให้ลงตอนนี้ (หมุนเวียนตามอัปเดต)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · อยู่ Story / Dungeon / Boss Rush อยู่ จะรอให้จบก่อน"})
 BL:Header({Text = "Boss Rush"})
 BL:Toggle({Name = "Auto Boss Rush (พร้อม → กด START เอง)", Default = e.rush, Callback = function(v) e.rush = v; sv() end}, "APLRush")
 do
