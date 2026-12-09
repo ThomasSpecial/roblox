@@ -63,6 +63,8 @@ local Tavern = require(RS.Shared.Tavern)
 local SecretUI = require(RS.Client.SecretUI)
 local BossRush = require(RS.Shared.BossRush)
 local BossRushUI = require(RS.Client.BossRushUI)
+local RaidUI = require(RS.Client.RaidUI)
+local RaidMod = require(RS.Shared.Raid)
 
 -- ------------------------------------------------------------------ settings
 local SF = ("AnimePixel/state_%d.json"):format(plr.UserId)
@@ -70,7 +72,7 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
-	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true}
+	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true, raidDetour = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -86,7 +88,7 @@ local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0,
 	byRarity = {}, notable = {}, err = "-", wd = "-",
 	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0,
 	sbStatus = "-", sbFights = 0, sbWins = 0, sbLoses = 0, sbLog = {}, wbStatus = "-", wbFights = 0, mode = "-",
-	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {},
+	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {}, detourStatus = "-", detourLog = {},
 	dupeApplied = 0, dupeLog = {}, dupeStatus = "-"}
 getgenv().__APLDBG = {e = e, st = st}
 
@@ -488,6 +490,27 @@ pcall(function() battleConn = Net.Event("Battle").OnClientEvent:Connect(function
 	end
 end) end)
 
+-- st.mode only changes on a Battle "state" push; after leaving a raid party the game can sit in the lobby without
+-- one, so a stale "raid" with no party counts as the normal wave lobby.
+local function curMode()
+	local ok, inRaid = pcall(RaidUI.InRaid)
+	if ok and inRaid then return "raid" end
+	if st.mode == "raid" and ok then return "wave" end
+	return st.mode
+end
+
+-- one fight per spawn: d.wb = {dmg, e = WorldBoss.Epoch of the spawn that damage belongs to}
+local function wbFoughtThisSpawn(now_)
+	local ep = WorldBoss.Epoch(now_)
+	local wb = D().wb
+	return e.wbDoneEpoch == ep or (type(wb) == "table" and wb.e == ep and (tonumber(wb.dmg) or 0) > 0)
+end
+local function wbPending()
+	if not e.worldBoss then return false end
+	local now_ = Tavern.Now()
+	return WorldBoss.Up(now_) and not wbFoughtThisSpawn(now_)
+end
+
 local wbBusyUntil, wbFightAt = 0, 0
 local function worldBossTick()
 	local now_ = Tavern.Now()
@@ -496,8 +519,15 @@ local function worldBossTick()
 		st.wbStatus = ("ยังไม่เกิด · มาอีก %d:%02d:%02d"):format(n // 3600, n % 3600 // 60, n % 60)
 		return
 	end
+	if curMode() == "gboss" then st.wbStatus = "กำลังตีบอสโลก"; return end
+	if wbFoughtThisSpawn(now_) then
+		local n = WorldBoss.NextIn(now_)
+		st.wbStatus = ("ตีรอบนี้ไปแล้ว (ดาเมจ %s) · รอบหน้าอีก %d:%02d:%02d"):format(short((D().wb or {}).dmg),
+			n // 3600, n % 3600 // 60, n % 60)
+		return
+	end
 	if os.clock() < wbBusyUntil then return end
-	local mode = st.mode
+	local mode = curMode()
 	if mode ~= "wave" and mode ~= "-" then
 		st.wbStatus = "บอสโลกเกิดอยู่ · รอคุณออกจาก " .. mode .. " ก่อน"
 		return
@@ -510,9 +540,11 @@ local function worldBossTick()
 	local ok2, res = pcall(function() return Net.Func("WorldBoss"):InvokeServer("fight") end)
 	if ok2 and type(res) == "table" and res.ok then
 		st.wbFights += 1
+		e.wbDoneEpoch = WorldBoss.Epoch(now_)
+		sv()
 		wbFightAt = os.clock()
 		wbBusyUntil = os.clock() + 25   -- give the fight time to start and the state to change
-		st.wbStatus = ("กำลังตีบอสโลก (ครั้งที่ %d · ดาเมจรวม %s)"):format(st.wbFights, short(view.mine))
+		st.wbStatus = "กำลังตีบอสโลก (1 รอบต่อการเกิด)"
 		pcall(function() UI.CloseAll() end)
 	else
 		st.wbStatus = "เข้าตีบอสโลกไม่ได้: " .. tostring(ok2 and type(res) == "table" and res.msg or res)
@@ -606,6 +638,17 @@ local function wrapRushEnd(a1, ...)
 end
 BossRushUI.OnWin, BossRushUI.OnEnd = wrapRushWin, wrapRushEnd
 
+local function bagFull(d)
+	local gearN = 0
+	for _ in pairs(d.gear or {}) do gearN += 1 end
+	return gearN >= Meta.BagCap(d), gearN
+end
+local function rushReady()
+	if not e.rush then return false end
+	local d = D()
+	return BossRush.RestLeft(d.rushClearAt, Defs.ServerNow()) <= 0 and os.clock() >= rushRetryAt and not bagFull(d)
+end
+
 local function rushTick()
 	local d = D()
 	local rest = BossRush.RestLeft(d.rushClearAt, Defs.ServerNow())
@@ -614,14 +657,15 @@ local function rushTick()
 		st.rushStatus = ("บอสพักอยู่ · กลับมาอีก %d:%02d"):format(n // 60, n % 60)
 		return
 	end
-	if st.mode == "rush" then return end
+	if curMode() == "rush" then return end
 	if os.clock() < rushBusyUntil then return end
+	if wbPending() then st.rushStatus = "Boss Rush พร้อม · ตีบอสโลกก่อน (อยู่แค่ 1 ชม.)"; return end
 	if os.clock() < rushRetryAt then
 		st.rushStatus = ("เพิ่งจบรอบ (ไม่ครบ) · เริ่มใหม่อีก %d วิ"):format(math.ceil(rushRetryAt - os.clock()))
 		return
 	end
-	if st.mode ~= "wave" and st.mode ~= "-" then
-		st.rushStatus = "Boss Rush พร้อม · รอคุณออกจาก " .. st.mode .. " ก่อน"
+	if curMode() ~= "wave" and curMode() ~= "-" then
+		st.rushStatus = "Boss Rush พร้อม · รอคุณออกจาก " .. curMode() .. " ก่อน"
 		return
 	end
 	local gearN = 0
@@ -654,8 +698,133 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ raid detour
+-- Raid on AUTO restarts itself after every result, so the lobby never comes and Boss Rush / World Boss wait forever.
+-- When either is ready: switch AUTO RAID off (same Setting the STOP AUTO button sends), let the running fight end,
+-- BACK + LEAVE the party, let the rush/world-boss ticks above do their thing, then rebuild the same raid
+-- (Net.Func("Raid") "create", diff, bossKey -> "start") and switch AUTO RAID back on.
+local detour = {phase = "idle", at = 0, ended = 0}
+-- the raid to come back to is saved, so a reload / rejoin mid-detour still returns to it
+if type(e.raidResume) == "table" and e.raidResume.boss then
+	detour.diff, detour.boss, detour.why = e.raidResume.diff, e.raidResume.boss, e.raidResume.why or "บอส"
+	detour.phase, detour.at = "boss", os.clock()
+end
+local function raidCall(...)
+	local args = table.pack(...)
+	local ok, res = pcall(function() return Net.Func("Raid"):InvokeServer(table.unpack(args, 1, args.n)) end)
+	if ok and type(res) == "table" then return res end
+	return {ok = false, msg = tostring(res)}
+end
+local function setRaidAuto(v)
+	pcall(function() D().raidAuto = v end)
+	pcall(function() Net.Event("Setting"):FireServer("raidAuto", v) end)
+end
+local function detourSay(txt, log)
+	st.detourStatus = txt
+	if log then bossLog(st.detourLog, txt) end
+end
+local function inRaid() local ok, v = pcall(RaidUI.InRaid); return ok and v end
+local function diffName(dv) local ok, n = pcall(function() return RaidMod.Diff(dv).name end); return ok and n or tostring(dv) end
+local function raidParty() local ok, p = pcall(RaidUI.Party); return ok and type(p) == "table" and p or nil end
+
+if RaidUI.__aplOrigOnEnd == nil then RaidUI.__aplOrigOnEnd = RaidUI.OnEnd end
+local origRaidEnd = RaidUI.__aplOrigOnEnd
+local function wrapRaidEnd(a1, ...)
+	local r = table.pack(origRaidEnd(a1, ...))
+	if alive() then detour.ended = os.clock(); detour.autoIn = type(a1) == "table" and a1.autoIn or nil end
+	return table.unpack(r, 1, r.n)
+end
+RaidUI.OnEnd = wrapRaidEnd
+
+local function detourTick()
+	local clock = os.clock()
+	if detour.phase == "idle" then
+		if not e.raidDetour or not inRaid() then return end
+		local party = raidParty()
+		if not party or party.leader ~= plr.UserId then detourSay("อยู่ใน Raid ของคนอื่น · ไม่พาออก"); return end
+		local why = wbPending() and "บอสโลก" or rushReady() and "Boss Rush" or nil
+		if not why then detourSay("ลง Raid ตามปกติ"); return end
+		detour.diff, detour.boss = party.diff, party.boss
+		detour.why, detour.phase, detour.at, detour.ended = why, "stopping", clock, 0
+		e.raidResume = {diff = party.diff, boss = party.boss, why = why}
+		sv()
+		setRaidAuto(false)
+		detourSay(("%s พร้อม → ปิด Auto Raid รอจบรอบนี้"):format(why), true)
+	elseif detour.phase == "stopping" then
+		if not inRaid() then detour.phase, detour.at = "boss", clock; return end
+		if detour.ended > 0 and clock - detour.ended > 1.5 then
+			if detour.autoIn then setRaidAuto(false) end   -- the result still counted down: press STOP AUTO again
+			raidCall("back")
+			task.wait(1)
+			raidCall("leave")
+			pcall(RaidUI.Exit)
+			pcall(function() UI.CloseAll() end)
+			detour.phase, detour.at = "leaving", clock
+			detourSay("Raid จบรอบ → ออกจากห้อง Raid")
+		else
+			local party = raidParty()
+			detourSay(("รอ Raid รอบนี้จบ (%s) แล้วไป %s"):format(tostring(party and party.state or "?"), detour.why))
+		end
+	elseif detour.phase == "leaving" then
+		if not inRaid() then
+			detour.phase, detour.at = "boss", clock
+			detourSay("ออกจาก Raid แล้ว → ไป " .. detour.why, true)
+		elseif clock - detour.at > 8 then
+			raidCall("leave")
+			pcall(RaidUI.Exit)
+			detour.at = clock
+		end
+	elseif detour.phase == "boss" then
+		local m = curMode()
+		local busy = m == "rush" or m == "gboss"
+		if busy then detour.at = clock; detourSay("กำลังตี " .. (m == "rush" and "Boss Rush" or "บอสโลก")); return end
+		if wbPending() or rushReady() then
+			if clock - detour.at > 180 then   -- ready but nothing started for 3 min: don't strand the raid
+				detourSay("รอเริ่มบอสนานเกิน 3 นาที → กลับ Raid", true)
+				detour.phase = "resume"
+			else
+				detourSay("รอเริ่ม " .. (wbPending() and "บอสโลก" or "Boss Rush"))
+			end
+			return
+		end
+		if clock - detour.at > 8 then detour.phase = "resume" end
+	elseif detour.phase == "resume" then
+		if inRaid() then
+			detour.phase = "idle"
+			e.raidResume = nil
+			sv()
+			setRaidAuto(true)
+			return
+		end
+		local r = raidCall("create", detour.diff, detour.boss)
+		if r.ok then
+			task.wait(1)
+			raidCall("start")
+			setRaidAuto(true)
+			detour.phase = "idle"
+			e.raidResume = nil
+			sv()
+			detourSay(("กลับลง Raid เดิมแล้ว (%s · %s)"):format(tostring(detour.boss), diffName(detour.diff)), true)
+			pcall(function() UI.CloseAll() end)
+		else
+			detourSay("สร้างห้อง Raid ใหม่ไม่ได้: " .. tostring(r.msg) .. " · ลองใหม่อีก 15 วิ")
+			task.wait(15)
+		end
+	end
+end
+
+task.spawn(function()
+	task.wait(8)
+	while alive() do
+		local ok, err = pcall(detourTick)
+		if not ok then st.detourStatus = "Error: " .. tostring(err) end
+		task.wait(1)
+	end
+end)
+
 task.spawn(function()
 	while alive() do task.wait(1) end
+	if RaidUI.OnEnd == wrapRaidEnd then RaidUI.OnEnd = origRaidEnd end
 	if battleConn then pcall(function() battleConn:Disconnect() end) end
 	if SecretUI.OnEvent == wrapOnEvent then SecretUI.OnEvent = origOnEvent end
 	if SecretUI.OnEnd == wrapOnEnd then SecretUI.OnEnd = origOnEnd end
@@ -850,8 +1019,11 @@ BL:Toggle({Name = "Auto Fight Secret Boss (โผล่มา → กด FIGHT �
 BL:Toggle({Name = "└ ตีด้วยตอนอยู่ในด่าน Story", Default = e.secretStory, Callback = function(v) e.secretStory = v; sv() end}, "APLSecretStory")
 BL:Label({Text = "บอสลับปรับพลังตามทีมเรา (แนะนำ = พลังเรา x1.05) ตีหนักทุกเลเวล\nแพ้ = กลับล็อบบี้เริ่ม Wave 1 ใหม่ (Best Wave ไม่หาย) · ใน Story แพ้ = หลุดออกจากด่าน\nชนะ = 500 เพชร + มีลุ้นของ Secret"})
 BL:Header({Text = "World Boss"})
-BL:Toggle({Name = "Auto World Boss (เกิด → เข้าไปตีเอง ตีซ้ำจนบอสตาย/หนี)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "APLWorldBoss")
-BL:Label({Text = "บอสโลกเกิดทุก 6 ชม. อยู่ 1 ชม. · ดาเมจรวมยิ่งเยอะยิ่งได้ถุงเยอะ\nถ้าคุณอยู่ใน Raid / Dungeon / Story / Rush อยู่ จะรอให้ออกก่อน ไม่ดึงออกกลางทาง"})
+BL:Toggle({Name = "Auto World Boss (เกิด → เข้าไปตี 1 รอบต่อการเกิด)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "APLWorldBoss")
+BL:Label({Text = "บอสโลกเกิดทุก 6 ชม. อยู่ 1 ชม. · ตีรอบเดียวต่อการเกิด เก็บดาเมจรอบนั้นไว้\nถ้าอยู่ใน Dungeon / Story อยู่ จะรอให้ออกก่อน ไม่ดึงออกกลางทาง"})
+BL:Header({Text = "Raid"})
+BL:Toggle({Name = "พัก Raid ไปตี Boss Rush / บอสโลก แล้วกลับมา Raid เดิม", Default = e.raidDetour, Callback = function(v) e.raidDetour = v; sv() end}, "APLRaidDetour")
+BL:Label({Text = "ลง Raid (Auto) ตามปกติ · Boss Rush พร้อม หรือบอสโลกเกิด → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ด่าน/ความยากเดิม + เปิด Auto ให้\nใช้ได้เฉพาะตอนเราเป็นหัวห้อง Raid"})
 BL:Header({Text = "Boss Rush"})
 BL:Toggle({Name = "Auto Boss Rush (พร้อม → กด START เอง)", Default = e.rush, Callback = function(v) e.rush = v; sv() end}, "APLRush")
 do
@@ -877,6 +1049,8 @@ BR:Header({Text = "บอสลับล่าสุด"})
 local sbLogLbl = BR:Label({Text = "-"})
 BR:Header({Text = "Boss Rush ล่าสุด"})
 local rushLogLbl = BR:Label({Text = "-"})
+BR:Header({Text = "Raid ↔ บอส ล่าสุด"})
+local detourLogLbl = BR:Label({Text = "-"})
 
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
@@ -935,6 +1109,7 @@ task.spawn(function()
 					"โหมดตอนนี้: " .. tostring(st.mode),
 					("บอสลับ: %s"):format(st.sbStatus),
 					("ตีไป %d · ชนะ %d · แพ้ %d (รวมทั้งบัญชีชนะ %s)"):format(st.sbFights, st.sbWins, st.sbLoses, tostring(d.secretWins or 0)),
+					("Raid: %s"):format(st.detourStatus),
 					("บอสโลก: %s"):format(st.wbStatus),
 					("เข้าตีไป %d ครั้ง · ดาเมจรอบนี้ %s · ถุงบอสโลก %d"):format(st.wbFights, short(wb.dmg), Pets.Eggs(d, "wbbag")),
 					("Boss Rush: %s"):format(st.rushStatus),
@@ -942,6 +1117,7 @@ task.spawn(function()
 				}, "\n"))
 				setText(sbLogLbl, #st.sbLog > 0 and table.concat(st.sbLog, "\n") or "-")
 				setText(rushLogLbl, #st.rushLog > 0 and table.concat(st.rushLog, "\n") or "-")
+				setText(detourLogLbl, #st.detourLog > 0 and table.concat(st.detourLog, "\n") or "-")
 			end)
 		end)
 		st.uiErr = okUi and "-" or tostring(errUi)
