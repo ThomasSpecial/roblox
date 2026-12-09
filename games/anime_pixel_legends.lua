@@ -72,7 +72,8 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	stopOn = {}, stopNew = false, freeDaily = true, antiAfk = true, reconnect = true,
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
-	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true, raidDetour = true}
+	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true, raidDetour = true,
+	detourFor = {"Boss Rush", "บอสโลก"}, raidRetBoss = "same", raidRetDiff = 0, raidAutoJoin = false, raidJoinDelay = 60}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -726,6 +727,19 @@ end
 local function inRaid() local ok, v = pcall(RaidUI.InRaid); return ok and v end
 local function diffName(dv) local ok, n = pcall(function() return RaidMod.Diff(dv).name end); return ok and n or tostring(dv) end
 local function raidParty() local ok, p = pcall(RaidUI.Party); return ok and type(p) == "table" and p or nil end
+local function detourOn(name) return type(e.detourFor) == "table" and table.find(e.detourFor, name) ~= nil end
+local function detourWhy()
+	if detourOn("บอสโลก") and wbPending() then return "บอสโลก" end
+	if detourOn("Boss Rush") and rushReady() then return "Boss Rush" end
+end
+-- the raid to (re)build: picked boss/difficulty in the menu, else the room we left, else the last room we led
+local function raidTarget(fromBoss, fromDiff)
+	local last = type(e.lastRaid) == "table" and e.lastRaid or {}
+	local boss = e.raidRetBoss ~= "same" and RaidMod.Bosses[e.raidRetBoss] and e.raidRetBoss or fromBoss or last.boss
+	local diff = (tonumber(e.raidRetDiff) or 0) > 0 and tonumber(e.raidRetDiff) or fromDiff or last.diff or 1
+	return boss, diff
+end
+local function bossName(k) local b = k and RaidMod.Bosses[k]; return b and b.name or tostring(k) end
 
 if RaidUI.__aplOrigOnEnd == nil then RaidUI.__aplOrigOnEnd = RaidUI.OnEnd end
 local origRaidEnd = RaidUI.__aplOrigOnEnd
@@ -739,10 +753,28 @@ RaidUI.OnEnd = wrapRaidEnd
 local function detourTick()
 	local clock = os.clock()
 	if detour.phase == "idle" then
-		if not e.raidDetour or not inRaid() then return end
+		if not inRaid() then
+			detour.inSince = nil
+			local m = curMode()
+			if not e.raidAutoJoin or m ~= "wave" or wbPending() or rushReady() then detour.lobbySince = nil; return end
+			detour.lobbySince = detour.lobbySince or clock
+			local left = (tonumber(e.raidJoinDelay) or 60) - (clock - detour.lobbySince)
+			if left > 0 then detourSay(("อยู่ล็อบบี้ · ลง Raid เองอีก %d วิ"):format(math.ceil(left))); return end
+			detour.lobbySince = nil
+			detour.boss, detour.diff = nil, nil
+			detour.why, detour.phase = "ลง Raid เอง", "resume"
+			return
+		end
+		detour.lobbySince = nil
 		local party = raidParty()
+		if party and party.leader == plr.UserId and party.boss
+			and (type(e.lastRaid) ~= "table" or e.lastRaid.boss ~= party.boss or e.lastRaid.diff ~= party.diff) then
+			e.lastRaid = {boss = party.boss, diff = party.diff}
+			sv()
+		end
+		if not e.raidDetour then detourSay("ลง Raid ตามปกติ (ปิดการพักไว้)"); return end
 		if not party or party.leader ~= plr.UserId then detourSay("อยู่ใน Raid ของคนอื่น · ไม่พาออก"); return end
-		local why = wbPending() and "บอสโลก" or rushReady() and "Boss Rush" or nil
+		local why = detourWhy()
 		if not why then detourSay("ลง Raid ตามปกติ"); return end
 		detour.diff, detour.boss = party.diff, party.boss
 		detour.why, detour.phase, detour.at, detour.ended = why, "stopping", clock, 0
@@ -778,12 +810,12 @@ local function detourTick()
 		local m = curMode()
 		local busy = m == "rush" or m == "gboss"
 		if busy then detour.at = clock; detourSay("กำลังตี " .. (m == "rush" and "Boss Rush" or "บอสโลก")); return end
-		if wbPending() or rushReady() then
+		if detourWhy() then
 			if clock - detour.at > 180 then   -- ready but nothing started for 3 min: don't strand the raid
 				detourSay("รอเริ่มบอสนานเกิน 3 นาที → กลับ Raid", true)
 				detour.phase = "resume"
 			else
-				detourSay("รอเริ่ม " .. (wbPending() and "บอสโลก" or "Boss Rush"))
+				detourSay("รอเริ่ม " .. tostring(detourWhy()))
 			end
 			return
 		end
@@ -796,7 +828,15 @@ local function detourTick()
 			setRaidAuto(true)
 			return
 		end
-		local r = raidCall("create", detour.diff, detour.boss)
+		local boss, diff = raidTarget(detour.boss, detour.diff)
+		if not boss then
+			detour.phase = "idle"
+			e.raidResume = nil
+			sv()
+			detourSay("ไม่รู้ว่าจะลง Raid ห้องไหน · เลือกบอสในเมนู (กลับไปลง Raid)", true)
+			return
+		end
+		local r = raidCall("create", diff, boss)
 		if r.ok then
 			task.wait(1)
 			raidCall("start")
@@ -804,7 +844,7 @@ local function detourTick()
 			detour.phase = "idle"
 			e.raidResume = nil
 			sv()
-			detourSay(("กลับลง Raid เดิมแล้ว (%s · %s)"):format(tostring(detour.boss), diffName(detour.diff)), true)
+			detourSay(("ลง Raid แล้ว (%s · %s)"):format(bossName(boss), diffName(diff)), true)
 			pcall(function() UI.CloseAll() end)
 		else
 			detourSay("สร้างห้อง Raid ใหม่ไม่ได้: " .. tostring(r.msg) .. " · ลองใหม่อีก 15 วิ")
@@ -943,7 +983,7 @@ L:Dropdown({Name = "3. สุ่มครั้งละ", Multi = false, Requir
 -- Preset dropdowns, not Input/Slider: in this script MacLib's Input and Slider both throw "cannot access 'Instance'
 -- (lacking capability Plugin)" while sizing themselves under Real, and the error aborted the rest of the window
 -- (the Settings tab came up empty). Dropdowns/toggles/keybinds build fine.
-local function presetDropdown(name, values, fmt, current, flag, set)
+local function presetDropdownIn(sec, name, values, fmt, current, flag, set)
 	local opts, byLabel, def = {}, {}, nil
 	local list = table.clone(values)
 	if not table.find(list, current) then list[#list + 1] = current; table.sort(list) end
@@ -953,9 +993,11 @@ local function presetDropdown(name, values, fmt, current, flag, set)
 		byLabel[label] = v
 		if v == current then def = i end
 	end
-	L:Dropdown({Name = name, Multi = false, Required = true, Options = opts, Default = def or 1,
+	restoreCaps()
+	sec:Dropdown({Name = name, Multi = false, Required = true, Options = opts, Default = def or 1,
 		Callback = function(v) local n = byLabel[firstPick(v)]; if n then set(n); sv() end end}, flag)
 end
+local function presetDropdown(...) presetDropdownIn(L, ...) end
 presetDropdown("4. จำนวนครั้งที่กด", {0, 1, 3, 5, 10, 20, 30, 50, 100, 200, 500, 1000},
 	function(v) return v == 0 and "ไม่จำกัด" or (tostring(v) .. " ครั้ง") end,
 	e.maxRolls, "APLMax", function(n) e.maxRolls = n end)
@@ -1022,8 +1064,43 @@ BL:Header({Text = "World Boss"})
 BL:Toggle({Name = "Auto World Boss (เกิด → เข้าไปตี 1 รอบต่อการเกิด)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "APLWorldBoss")
 BL:Label({Text = "บอสโลกเกิดทุก 6 ชม. อยู่ 1 ชม. · ตีรอบเดียวต่อการเกิด เก็บดาเมจรอบนั้นไว้\nถ้าอยู่ใน Dungeon / Story อยู่ จะรอให้ออกก่อน ไม่ดึงออกกลางทาง"})
 BL:Header({Text = "Raid"})
-BL:Toggle({Name = "พัก Raid ไปตี Boss Rush / บอสโลก แล้วกลับมา Raid เดิม", Default = e.raidDetour, Callback = function(v) e.raidDetour = v; sv() end}, "APLRaidDetour")
-BL:Label({Text = "ลง Raid (Auto) ตามปกติ · Boss Rush พร้อม หรือบอสโลกเกิด → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ด่าน/ความยากเดิม + เปิด Auto ให้\nใช้ได้เฉพาะตอนเราเป็นหัวห้อง Raid"})
+BL:Toggle({Name = "พัก Raid ไปตีบอส แล้วกลับมาลง Raid", Default = e.raidDetour, Callback = function(v) e.raidDetour = v; sv() end}, "APLRaidDetour")
+do
+	local fDef = {}
+	for _, n in ipairs(type(e.detourFor) == "table" and e.detourFor or {}) do fDef[#fDef + 1] = n end
+	restoreCaps()
+	BL:Dropdown({Name = "└ พักไปตี (เลือกได้หลายอัน)", Multi = true, Required = false, Options = {"Boss Rush", "บอสโลก"}, Default = fDef,
+		Callback = function(v) e.detourFor = picked(v); sv() end}, "APLDetourFor")
+
+	local bOpts, bKeyOf, bCur = {"ห้องเดิม (ห้องที่ลงอยู่)"}, {}, 1
+	bKeyOf[bOpts[1]] = "same"
+	local keys = {}
+	for k in pairs(RaidMod.Bosses) do if k ~= (RaidMod.Secret and RaidMod.Secret.key) then keys[#keys + 1] = k end end
+	table.sort(keys, function(a, b) return bossName(a) < bossName(b) end)
+	for _, k in ipairs(keys) do
+		bOpts[#bOpts + 1] = bossName(k); bKeyOf[bossName(k)] = k
+		if k == e.raidRetBoss then bCur = #bOpts end
+	end
+	restoreCaps()
+	BL:Dropdown({Name = "└ กลับไปลง Raid บอส", Options = bOpts, Default = bCur, Callback = function(v)
+		local k = bKeyOf[firstPick(v)]; if k then e.raidRetBoss = k; sv() end
+	end}, "APLRaidRetBoss")
+
+	local dOpts, dCur = {"ความยากเดิม"}, 1
+	for i, d in ipairs(RaidMod.Diffs) do
+		dOpts[#dOpts + 1] = tostring(type(d) == "table" and d.name or d)
+		if i == tonumber(e.raidRetDiff) then dCur = i + 1 end
+	end
+	restoreCaps()
+	BL:Dropdown({Name = "└ ความยาก", Options = dOpts, Default = dCur, Callback = function(v)
+		local i = table.find(dOpts, firstPick(v)); if i then e.raidRetDiff = i - 1; sv() end
+	end}, "APLRaidRetDiff")
+end
+BL:Toggle({Name = "ยืนล็อบบี้อยู่ → สร้างห้อง Raid ลงเอง", Default = e.raidAutoJoin, Callback = function(v) e.raidAutoJoin = v; sv() end}, "APLRaidAutoJoin")
+presetDropdownIn(BL, "└ รอในล็อบบี้ก่อน", {15, 30, 60, 120, 300, 600}, function(v)
+	return v >= 60 and (tostring(v // 60) .. " นาที") or (tostring(v) .. " วิ")
+end, e.raidJoinDelay, "APLRaidJoinDelay", function(n) e.raidJoinDelay = n end)
+BL:Label({Text = "ลง Raid (Auto) ตามปกติ · บอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · ยืนล็อบบี้ = อยู่โหมด Wave เฉยๆ"})
 BL:Header({Text = "Boss Rush"})
 BL:Toggle({Name = "Auto Boss Rush (พร้อม → กด START เอง)", Default = e.rush, Callback = function(v) e.rush = v; sv() end}, "APLRush")
 do
