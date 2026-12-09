@@ -733,9 +733,14 @@ local function detourWhy()
 	if detourOn("Boss Rush") and rushReady() then return "Boss Rush" end
 end
 -- the raid to (re)build: picked boss/difficulty in the menu, else the room we left, else the last room we led
+-- Raid.List = the bosses the game offers right now (rotates; Raid.Bosses still holds the old ones)
+local function raidOpen(k) return k ~= nil and (type(RaidMod.List) ~= "table" or table.find(RaidMod.List, k) ~= nil) end
 local function raidTarget(fromBoss, fromDiff)
 	local last = type(e.lastRaid) == "table" and e.lastRaid or {}
-	local boss = e.raidRetBoss ~= "same" and RaidMod.Bosses[e.raidRetBoss] and e.raidRetBoss or fromBoss or last.boss
+	local boss = raidOpen(e.raidRetBoss) and e.raidRetBoss
+		or raidOpen(fromBoss) and fromBoss
+		or raidOpen(last.boss) and last.boss
+		or type(RaidMod.List) == "table" and RaidMod.List[1] or nil
 	local diff = (tonumber(e.raidRetDiff) or 0) > 0 and tonumber(e.raidRetDiff) or fromDiff or last.diff or 1
 	return boss, diff
 end
@@ -1074,10 +1079,7 @@ do
 
 	local bOpts, bKeyOf, bCur = {"ห้องเดิม (ห้องที่ลงอยู่)"}, {}, 1
 	bKeyOf[bOpts[1]] = "same"
-	local keys = {}
-	for k in pairs(RaidMod.Bosses) do if k ~= (RaidMod.Secret and RaidMod.Secret.key) then keys[#keys + 1] = k end end
-	table.sort(keys, function(a, b) return bossName(a) < bossName(b) end)
-	for _, k in ipairs(keys) do
+	for _, k in ipairs(type(RaidMod.List) == "table" and RaidMod.List or {}) do
 		bOpts[#bOpts + 1] = bossName(k); bKeyOf[bossName(k)] = k
 		if k == e.raidRetBoss then bCur = #bOpts end
 	end
@@ -1100,7 +1102,7 @@ BL:Toggle({Name = "ยืนล็อบบี้อยู่ → สร้า�
 presetDropdownIn(BL, "└ รอในล็อบบี้ก่อน", {15, 30, 60, 120, 300, 600}, function(v)
 	return v >= 60 and (tostring(v // 60) .. " นาที") or (tostring(v) .. " วิ")
 end, e.raidJoinDelay, "APLRaidJoinDelay", function(n) e.raidJoinDelay = n end)
-BL:Label({Text = "ลง Raid (Auto) ตามปกติ · บอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · ยืนล็อบบี้ = อยู่โหมด Wave เฉยๆ"})
+BL:Label({Text = "ลง Raid (Auto) ตามปกติ · บอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nรายชื่อบอส = บอสที่เกมเปิดให้ลงตอนนี้ (หมุนเวียนตามอัปเดต)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · ยืนล็อบบี้ = อยู่โหมด Wave เฉยๆ"})
 BL:Header({Text = "Boss Rush"})
 BL:Toggle({Name = "Auto Boss Rush (พร้อม → กด START เอง)", Default = e.rush, Callback = function(v) e.rush = v; sv() end}, "APLRush")
 do
