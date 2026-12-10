@@ -49,6 +49,7 @@ local HudMod = opt(function() return require(Client.Hud) end)
 local AdminPortal = opt(function() return require(Client.AdminPortal) end)
 local Combat = opt(function() return require(Client.Combat) end)
 local Economy = opt(function() return require(RS.Shared.Economy) end)
+local Dungeon = opt(function() return require(RS.Shared.Dungeon) end)
 local CampWorld = opt(function() return require(Client.CampWorld) end)
 
 -- ------------------------------------------------------------------ settings
@@ -61,6 +62,11 @@ local DEFAULTS = {
 	autoSkill = true,              -- cast every ready skill when something is in reach
 	autoBank = true,               -- bag full while farming → Back to the lobby to bank, Auto Farm returns
 	instantLoot = true,            -- ask for every bag drop as soon as it lands
+	lootMin = "",                  -- Instant Loot: skip drops below this rarity ("" = take every rarity)
+	lootMuts = {},                 -- ...but always take these mutations (gilded/frozen/molten/void/admin)
+	lootChase = true,              -- fly over a wanted drop the server didn't hand over from afar (pickup 9 studs)
+	farmMuts = {},
+	farmPush = false,              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
 	claimOff = {},   -- reward keys switched off in Settings (new kinds default on)
 	antiAfk = true, autoRejoin = true,
 	-- everything that spends or sells starts OFF: the user turns these on themselves
@@ -156,6 +162,49 @@ local farmPauseUntil = 0
 local function pauseFarm(sec) farmPauseUntil = math.max(farmPauseUntil, os.clock() + sec) end
 local function releaseFarm() farmPauseUntil = 0 end
 local function stopFarm() pcall(function() if AF.on() then AF.stop() end end) end
+-- mutation weather (Shared.Weather.weatherAt(now) → {kind, tier, name, endsAt}): golden→gilded, blizzard→frozen,
+-- meteor→molten, redmoon→void (7 min each, every hour on a fixed rotation), admin→admin; rain = Loot Surge, no tier
+local WeatherS = opt(function() return require(RS.Shared.Weather) end)
+local MUT_TIERS = {
+	{tier = "gilded", label = "Gilded (Golden Hour)"},
+	{tier = "frozen", label = "Frozen (Blizzard)"},
+	{tier = "molten", label = "Molten (Meteor Shower)"},
+	{tier = "void", label = "Void (Red Moon)"},
+	{tier = "admin", label = "Admin (ADMIN Weather)"},
+}
+local function weatherNow()
+	if not WeatherS then return nil end
+	local ok, w = pcall(function() return WeatherS.weatherAt(WeatherS.now()) end)
+	return ok and type(w) == "table" and w or nil
+end
+local function listSet(list)
+	local set = {}
+	for _, v in ipairs(type(list) == "table" and list or {}) do set[v] = true end
+	return set
+end
+-- nil = no mutation filter; true/false = the picked mutation weather is up right now
+local function farmMutOk()
+	local set = listSet(e.farmMuts)
+	if next(set) == nil then return nil end
+	local w = weatherNow()
+	return w ~= nil and w.tier ~= nil and set[w.tier] == true
+end
+-- the next picked mutation weather on the fixed rotation (called weathers aren't known ahead)
+local function nextFarmMut()
+	local set = listSet(e.farmMuts)
+	if not WeatherS or next(set) == nil then return nil end
+	local ok, res = pcall(function()
+		local T = WeatherS.Tuning
+		local now = WeatherS.now()
+		local slot = WeatherS.slotAt(now)
+		for i = 1, 24 do
+			local kind = WeatherS.kindOf(slot + i)
+			local def = WeatherS.Kinds[kind]
+			if def and def.tier and set[def.tier] then return {name = def.name, inSec = T.at + (slot + i) * T.every - now} end
+		end
+	end)
+	return ok and res or nil
+end
 -- set by the busy watchdog when the game's Spire/arena flags are stuck on after the phase is over
 local staleFlags = false
 local function busy() return os.clock() < holdUntil or (not staleFlags and (climbing() or inArena())) end
@@ -258,6 +307,11 @@ local function pickMode()
 		if e.train then return "train" end
 		return nil
 	end
+	if e.farm then
+		local mutOk = farmMutOk()
+		if mutOk == true then return "farm" end          -- picked mutation is up: farm it
+		if mutOk == false then return e.train and "train" or nil end
+	end
 	if e.train then return "train" end
 	if e.farm then return "farm" end
 	return nil
@@ -273,6 +327,18 @@ local function farmTick()
 	local forAA = mode == "farm" and not e.farm
 	local on = false
 	pcall(function() on = AF.on() end)
+	if mode ~= "farm" and e.farm and farmMutOk() == false and on then
+		pcall(AF.stop, "leave")
+		if ready("mutStop", 20) then
+			log("ไม่มีมิวเทชันที่เลือก → หยุดฟาม" .. (e.train and " ไป Auto Train" or " กลับแคมป์"))
+			task.delay(0.5, function()
+				local where = "other"
+				pcall(function() where = AF.where() end)
+				if alive() and where == "stages" and Combat then pcall(Combat.warp, 0) end
+			end)
+		end
+		return
+	end
 	if mode ~= "farm" then
 		-- run is over: hand Auto Farm back the way the player had it
 		if farmForAA then
@@ -329,6 +395,25 @@ local function liveMobs()
 end
 
 local hover = {at = nil, pickAt = 0}
+-- standing height on the current stage: Combat's stage table carries the floor (stages[i].y, 606.05 in W2) and the
+-- archer's root stands ~3.5 above it. The old "remember where we last stood" could keep a camp/arena height and
+-- park us 600 studs over the stage (still shooting, but no drop in pickup range).
+local function stageFloor(run, x, z)
+	local stages = run and type(run.stages) == "table" and run.stages
+	if not stages then return nil end
+	local st = stages[run.section or 0]
+	if type(st) ~= "table" or not st.y then
+		local best, bd
+		for _, s2 in pairs(stages) do
+			if type(s2) == "table" and s2.y and s2.gz then
+				local d = (s2.gx and (s2.gx - x) ^ 2 or 0) + (s2.gz - z) ^ 2
+				if not bd or d < bd then best, bd = s2, d end
+			end
+		end
+		st = best
+	end
+	return st and tonumber(st.y) and st.y + 3.5 or nil
+end
 -- the spot over the pack: centre of the live mobs within 30 studs of the one nearest to us
 local function hoverSpot(hrp, mobs)
 	local p = hrp.Position
@@ -346,7 +431,8 @@ local function hoverSpot(hrp, mobs)
 	end
 	-- mob floorY is in the mob sim's own frame (606 where the archer stands at 631), so measure height
 	-- from where the archer last stood on the stage floor instead
-	return Vector3.new(sx / n, (hover.ground or p.Y) + (tonumber(e.hoverAlt) or 25), sz / n)
+	local floor = stageFloor(fightRun(), sx / n, sz / n) or hover.ground or p.Y
+	return Vector3.new(sx / n, floor + (tonumber(e.hoverAlt) or 25), sz / n)
 end
 local function hoverTick()
 	local was = hover.at
@@ -466,29 +552,105 @@ local function dropRank(d)
 	end
 	return rank * 100 + math.clamp(mut, 0, 99)
 end
+-- what to take: sacks / materials / Loot.alwaysFits items never use a bag slot, so always; otherwise a picked
+-- "always take" mutation (MutationKeys.tierOf(item)), else rarity ≥ the floor (e.lootMin, "" = every rarity)
+local LootS = opt(function() return require(RS.Shared.Loot) end)
+local function rarityIdx(name)
+	local r = CraftS and CraftS.Rarity and CraftS.Rarity[name]
+	return type(r) == "table" and tonumber(r.index) or 0
+end
+local function dropTier(d)
+	if type(d.item) ~= "string" or not MutKeys then return nil end
+	local ok, t = pcall(MutKeys.tierOf, d.item)
+	return ok and type(t) == "string" and t ~= "" and t or nil
+end
+local function freeSlot(d)
+	local def = type(d.def) == "table" and d.def or nil
+	if def and (def.sack or def.mat) then return true end
+	if LootS and type(LootS.alwaysFits) == "function" and d.item ~= nil then
+		local ok, r = pcall(LootS.alwaysFits, d.item)
+		if ok and r == true then return true end
+	end
+	return false
+end
+local function wantDrop(d)
+	if freeSlot(d) then return true end
+	local tier = dropTier(d)
+	if tier and listSet(e.lootMuts)[tier] then return true end
+	local floor = rarityIdx(e.lootMin)
+	if floor <= 1 then return true end
+	local def = type(d.def) == "table" and d.def or nil
+	return def ~= nil and rarityIdx(def.rarity) >= floor
+end
+-- where a drop lies: its model when the client has built one, else the drop table's pos
+local function dropPos(d)
+	local m = d.model
+	if typeof(m) == "Instance" and m.Parent then
+		local ok, cf = pcall(function() return m:IsA("Model") and m:GetPivot() or m.CFrame end)
+		if ok and typeof(cf) == "CFrame" then return cf.Position end
+	end
+	return typeof(d.pos) == "Vector3" and d.pos or nil
+end
+-- the server hands a drop over only inside pickup range (Loot.Tuning.pickupRange 9 studs): asking from afar
+-- does nothing, so a wanted drop still lying there 1.2 s after the first ask is one we have to go to
+local loot = {chase = nil, chaseAt = 0}
 local function lootTick()
-	if not e.instantLoot then return end
+	if not e.instantLoot then loot.chase = nil return end
 	local drops = lootTable()
-	if not drops or next(drops) == nil then return end
+	if not drops or next(drops) == nil then loot.chase = nil return end
 	local n, size = bagCount()
 	local room = (n and size) and (size - n) or 99
-	if room <= 0 then return end
 	local now = os.clock()
-	local ready_ = {}
+	local slotted, free = {}, {}
 	for id, d in pairs(drops) do
-		if type(d) == "table" and (d.t or 0) >= 0.45 and now - (d.asked or 0) > 0.6 then
-			ready_[#ready_ + 1] = {id = d.id or id, d = d, rank = dropRank(d)}
+		if type(d) == "table" and (d.t or 0) >= 0.45 and wantDrop(d) then
+			local x = {id = d.id or id, d = d, rank = dropRank(d)}
+			if freeSlot(d) then free[#free + 1] = x else slotted[#slotted + 1] = x end
 		end
 	end
-	table.sort(ready_, function(a, b)
+	table.sort(slotted, function(a, b)
 		if a.rank ~= b.rank then return a.rank > b.rank end
 		return (a.d.t or 0) > (b.d.t or 0)   -- same worth: the one that's been lying there longest
 	end)
-	for i = 1, math.min(room, #ready_) do
-		local x = ready_[i]
-		x.d.asked = now
-		send("Collect", x.id, false)
+	local asking = {}
+	for _, x in ipairs(free) do asking[#asking + 1] = x end
+	for i = 1, math.min(math.max(room, 0), #slotted) do asking[#asking + 1] = slotted[i] end
+	local far
+	for _, x in ipairs(asking) do
+		local d = x.d
+		if now - (d.asked or 0) > 0.6 then
+			d.asked = now
+			d.bfFirst = d.bfFirst or now
+			send("Collect", x.id, false)
+		end
+		if d.bfFirst and now - d.bfFirst > 1.2 and not d.bfGaveUp and (not far or x.rank > far.rank) then far = x end
 	end
+	loot.chase = far and far.d or nil
+end
+-- go stand on the wanted drop the server wouldn't hand over (only while the game's Auto Farm is in a stage);
+-- 4 s on one drop without it going away → give up on that one
+local function chaseTick()
+	loot.target = nil
+	local d = loot.chase
+	if not (d and e.lootChase and e.instantLoot) or busy() then loot.visit = nil return end
+	local on, where = false, nil
+	pcall(function() on = AF.on(); where = AF.where() end)
+	if not on or where ~= "stages" then loot.visit = nil return end
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum or hum.Health <= 0 then return end
+	local pos = dropPos(d)
+	if not pos or (Vector2.new(pos.X, pos.Z) - Vector2.new(hrp.Position.X, hrp.Position.Z)).Magnitude > 400 then
+		d.bfGaveUp = true
+		return
+	end
+	if loot.visit ~= d then loot.visit, loot.visitAt = d, os.clock() end
+	if os.clock() - loot.visitAt > 4 then
+		d.bfGaveUp, loot.visit = true, nil
+		return
+	end
+	-- height from where the archer stands on this floor (drop pos may sit in the sim's own frame)
+	loot.target = Vector3.new(pos.X, (stageFloor(fightRun(), pos.X, pos.Z) or hover.ground or hrp.Position.Y) + 0.5, pos.Z)
 end
 local hoverConn
 hoverConn = RunService.Heartbeat:Connect(function()
@@ -501,8 +663,9 @@ hoverConn = RunService.Heartbeat:Connect(function()
 		pcall(hoverTick)
 		pcall(skillTick)
 		pcall(lootTick)
+		pcall(chaseTick)
 	end
-	local at = hover.at
+	local at = loot.target or hover.at
 	if not at then return end
 	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	if not hrp then return end
@@ -1197,12 +1360,26 @@ local function aaPlan()
 	return table.concat(out, "\n")
 end
 
+-- push mode: keep the game's farm stage on the furthest stage reached inside the world we're in, so each new
+-- stage it opens becomes the next farm stage (the damage-based auto pick stays far behind while hovering)
+local function pushTick(p)
+	if not (e.farmPush and e.farm) or busy() or not Dungeon then return end
+	local w = tonumber(p.world2At) or 1
+	local first, last = 1, 30
+	if not pcall(function() first, last = Dungeon.worldStages(w) end) then return end
+	local target = math.min(tonumber(p.furthest) or 0, last)
+	if target < first or (tonumber(p.farmStage) or 0) == target or not ready("farmPush", 5) then return end
+	p.farmStage = target
+	if send("FarmStage", target) then log(("ดันด่าน → ฟามด่าน %d"):format(target)) end
+end
+
 -- ------------------------------------------------------------------ main loop
 task.spawn(function()
 	while alive() do
 		local p, L = State.profile, State.live
 		if type(p) == "table" then
 			pcall(farmTick)
+			pcall(pushTick, p)
 			pcall(rebirthTick, p)
 			pcall(bowTick, p)
 			pcall(armourTick, p)
@@ -1300,6 +1477,24 @@ local function single(section, settings, flag)
 	return dd
 end
 
+-- multi dropdown over MUT_TIERS that stores a list of tier keys in e[key]
+local function mutMulti(section, name, key, flag)
+	local labels, keyOf, def = {}, {}, {}
+	for _, x in ipairs(MUT_TIERS) do
+		labels[#labels + 1] = x.label; keyOf[x.label] = x.tier
+		if table.find(type(e[key]) == "table" and e[key] or {}, x.tier) then def[#def + 1] = x.label end
+	end
+	section:Dropdown({Name = name, Multi = true, Required = false, Options = labels, Default = def,
+		Callback = function(v)
+			local on = {}
+			for k, x in pairs(type(v) == "table" and v or {}) do
+				local label = type(k) == "number" and x or (x and k)
+				if type(label) == "string" and keyOf[label] then on[#on + 1] = keyOf[label] end
+			end
+			e[key] = on; sv()
+		end}, flag)
+end
+
 local A = Tab:Section({Side = "Left"})
 A:Header({Text = "Auto"})
 A:Toggle({Name = "Auto Farm (คุม Auto Farm ของเกม)", Default = e.farm, Callback = function(v)
@@ -1311,7 +1506,6 @@ end}, "BFFarm")
 -- (profile.world2At; Dungeon.WORLDS: W1 1-30, W2 31-54, W3 55-78), so a stage in another world first sails
 -- there: Cmd "Sail", w (WorldsUi: open once furthest ≥ the previous world's last stage and Soon.opens(w) has
 -- passed; all three camps are in this same place, no teleport).
-local Dungeon = opt(function() return require(RS.Shared.Dungeon) end)
 local Soon = opt(function() return require(RS.Shared.Soon) end)
 local function worldOfStage(n)
 	if not Dungeon then return 1 end
@@ -1386,7 +1580,8 @@ do
 	local hereW = tonumber(p.world2At) or 1
 	local lastW = Dungeon and tonumber(Dungeon.LAST_WORLD) or 3
 	local AUTO_HERE = "อัตโนมัติ (โลกที่อยู่ตอนนี้ · ด่านสูงสุดที่ไหว)"
-	local options, pick = {AUTO_HERE}, {[AUTO_HERE] = {w = 0, n = 0}}
+	local PUSH = "ดันด่าน (ด่านไกลสุดที่ไปถึง · ใช้คู่กับลอย)"
+	local options, pick = {AUTO_HERE, PUSH}, {[AUTO_HERE] = {w = 0, n = 0}, [PUSH] = {push = true}}
 	for w = 1, lastW do
 		local a = ("โลก %d · อัตโนมัติ"):format(w)
 		options[#options + 1] = a
@@ -1404,7 +1599,8 @@ do
 	end
 	local cur = tonumber(p.farmStage) or 0
 	local def = 1
-	if cur > 0 then
+	if e.farmPush then def = 2
+	elseif cur > 0 then
 		for idx, label in ipairs(options) do if pick[label].n == cur then def = idx end end
 	end
 	local building = true   -- MacLib may poke options while it builds the list: never send then
@@ -1412,11 +1608,19 @@ do
 		if building then return end
 		local x = pick[v]
 		if not x then return end
+		if x.push then
+			e.farmPush = true; sv()
+			log("ด่านฟาม: ดันด่าน (ไปด่านไกลสุดเรื่อยๆ)")
+			return
+		end
+		if e.farmPush then e.farmPush = false; sv() end
 		local w = x.w == 0 and (tonumber((State.profile or {}).world2At) or hereW) or x.w
 		goFarmStage(w, x.n)
 	end}, "BFFarmStage")
 	building = false
 end
+mutMulti(A, "ฟามเฉพาะตอนมีมิวเทชัน (ไม่เลือก = ฟามตลอด)", "farmMuts", "BFFarmMuts")
+local mutLbl = A:Label({Text = "-"})
 A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มาก่อน)", Default = e.train, Callback = function(v)
 	e.train = v; sv()
 	if not v then train.range = nil end
@@ -1427,6 +1631,31 @@ A:Slider({Name = "ความสูงที่ลอย", Minimum = 8, Maximum
 A:Toggle({Name = "Auto Skill (ใช้สกิลทุกอันที่พร้อม)", Default = e.autoSkill, Callback = function(v) e.autoSkill = v; sv() end}, "BFAutoSkill")
 A:Toggle({Name = "กระเป๋าเต็ม → กลับฝาก แล้ววนกลับมาฟาม", Default = e.autoBank, Callback = function(v) e.autoBank = v; sv() end}, "BFAutoBank")
 A:Toggle({Name = "เก็บของทันที (Instant Loot)", Default = e.instantLoot, Callback = function(v) e.instantLoot = v; sv() end}, "BFInstantLoot")
+do
+	-- Craft.Rarity order (index 1..33); read live so new rarities show up, this list is only the fallback
+	local LOOT_RARITIES = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Eternal", "Secret", "Ancient", "Infinite", "Astral", "Seraphic", "Starborn", "Spirit", "Sacred", "Shadow", "Phantom", "Tempest", "Titan", "Lunar", "Imperial", "Divine", "Relic", "Tidal", "Coral", "Corsair", "Drowned", "Luminous", "Abyssal", "Atlantean", "Leviathan", "Tideborn", "Primordial"}
+	if CraftS and type(CraftS.Rarity) == "table" then
+		local live = {}
+		for name, r in pairs(CraftS.Rarity) do if type(r) == "table" and r.index then live[#live + 1] = {name, r.index} end end
+		table.sort(live, function(a, b) return a[2] < b[2] end)
+		if #live > 0 then
+			LOOT_RARITIES = {}
+			for _, x in ipairs(live) do LOOT_RARITIES[#LOOT_RARITIES + 1] = x[1] end
+		end
+	end
+	local ALL = "ทุกระดับ"
+	local opts = {ALL}
+	for _, r in ipairs(LOOT_RARITIES) do opts[#opts + 1] = r .. " ขึ้นไป" end
+	local def = 1
+	for i, r in ipairs(LOOT_RARITIES) do if r == e.lootMin then def = i + 1 end end
+	single(A, {Name = "เก็บตั้งแต่ระดับ", Options = opts, Default = def, Callback = function(v)
+		if v == ALL then e.lootMin = "" else e.lootMin = (type(v) == "string" and v:gsub(" ขึ้นไป$", "")) or "" end
+		sv()
+	end}, "BFLootMin")
+	mutMulti(A, "มิวเทชันที่เก็บเสมอ (ต่อให้ต่ำกว่าระดับ)", "lootMuts", "BFLootMuts")
+	A:Toggle({Name = "บินไปเก็บของที่อยู่ไกล (ตอน Auto Farm)", Default = e.lootChase, Callback = function(v) e.lootChase = v; sv() end}, "BFLootChase")
+	A:Label({Text = "ถุง/วัตถุดิบเก็บเสมอ (ไม่กินช่อง) · ของที่ไม่ผ่านเงื่อนไขปล่อยทิ้งไว้"})
+end
 A:Toggle({Name = "Auto Rebirth", Default = e.rebirth, Callback = function(v) e.rebirth = v; sv() end}, "BFRebirth")
 A:Toggle({Name = "ใส่ของดีสุดเอง (ธนู + เกราะ)", Default = e.equip, Callback = function(v) e.equip = v; sv() end}, "BFEquip")
 A:Toggle({Name = "Auto รับรางวัล (ทุกอย่าง)", Default = e.claim, Callback = function(v) e.claim = v; sv() end}, "BFClaim")
@@ -1600,13 +1829,27 @@ task.spawn(function()
 				busy() and "Spire/บอส"
 					or train.range and ("เทรน " .. train.range .. " x" .. tostring(Economy and Economy.Ranges[train.range] and Economy.Ranges[train.range].mult or "?"))
 					or farmOn and "Auto Farm" or "ว่าง",
-				p.level or 0, p.rebirthLevel or 0, p.rebirths or 0, p.canRebirth and " · พร้อม" or "",
+				(Economy and opt(function() return Economy.level(State.damage or p.damage) end)) or p.level or 0,
+				(Economy and opt(function() return Economy.rebirthLevel(p.rebirths) end)) or p.rebirthLevel or 0,
+				p.rebirths or 0, rebirthReady(p) and " · พร้อม" or "",
 				fmt(p.coins), fmt(tonumber(State.damage) or p.damage),
 				tostring(bow.name or "-"), fmt(bow.power),
 				stats.rebirths, stats.claims, stats.equips))
 		end
 		setText(logLbl, #logs > 0 and table.concat(logs, "\n") or "-")
 		setText(aaNowLbl, e.admin and aaStatus() or "ปิดอยู่")
+		do
+			local w = weatherNow()
+			local txt = "สภาพอากาศ: " .. (w and (tostring(w.name) .. (w.endsAt and WeatherS and
+				(" (เหลือ %d นาที)"):format(math.max(0, math.floor((w.endsAt - WeatherS.now()) / 60))) or "")) or "ปกติ")
+			if next(listSet(e.farmMuts)) then
+				local ok = farmMutOk()
+				local nx = nextFarmMut()
+				txt ..= ok and "\nมิวเทชันที่เลือกมาแล้ว → ฟาม" or ("\nรอมิวเทชันที่เลือก" .. (nx and
+					(" · %s อีก %d นาที"):format(nx.name, math.floor(nx.inSec / 60)) or "") .. (e.train and " (ระหว่างนี้ Auto Train)" or ""))
+			end
+			setText(mutLbl, txt)
+		end
 		do
 			local open = RS:GetAttribute("StormOpen") == true
 			local st = RS:GetAttribute("StormState")
