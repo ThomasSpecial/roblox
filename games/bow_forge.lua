@@ -603,7 +603,7 @@ local function lootTick()
 	local now = os.clock()
 	local slotted, free = {}, {}
 	for id, d in pairs(drops) do
-		if type(d) == "table" and (d.t or 0) >= 0.45 and wantDrop(d) then
+		if type(d) == "table" and (d.t or 0) >= 0.3 and wantDrop(d) then
 			local x = {id = d.id or id, d = d, rank = dropRank(d)}
 			if freeSlot(d) then free[#free + 1] = x else slotted[#slotted + 1] = x end
 		end
@@ -615,15 +615,23 @@ local function lootTick()
 	local asking = {}
 	for _, x in ipairs(free) do asking[#asking + 1] = x end
 	for i = 1, math.min(math.max(room, 0), #slotted) do asking[#asking + 1] = slotted[i] end
-	local far
+	-- in range (9 studs): ask every 0.3 s until the server takes it. Out of range: asking does nothing, so go
+	-- there straight away, nearest first (the route through a pile is short hops, not back-and-forth by rarity)
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	local here = hrp and hrp.Position
+	local far, farD
 	for _, x in ipairs(asking) do
 		local d = x.d
-		if now - (d.asked or 0) > 0.6 then
+		local pos = dropPos(d)
+		local dist = (here and pos) and (Vector2.new(pos.X, pos.Z) - Vector2.new(here.X, here.Z)).Magnitude or 0
+		if dist <= 8 and now - (d.asked or 0) > 0.3 then
 			d.asked = now
-			d.bfFirst = d.bfFirst or now
+			send("Collect", x.id, false)
+		elseif dist > 8 and now - (d.asked or 0) > 1.5 then
+			d.asked = now   -- a long shot every 1.5 s costs nothing (some drops may be handed over from afar)
 			send("Collect", x.id, false)
 		end
-		if d.bfFirst and now - d.bfFirst > 1.2 and not d.bfGaveUp and (not far or x.rank > far.rank) then far = x end
+		if dist > 8 and not d.bfGaveUp and (not farD or dist < farD) then far, farD = x, dist end
 	end
 	loot.chase = far and far.d or nil
 end
@@ -645,7 +653,7 @@ local function chaseTick()
 		return
 	end
 	if loot.visit ~= d then loot.visit, loot.visitAt = d, os.clock() end
-	if os.clock() - loot.visitAt > 4 then
+	if os.clock() - loot.visitAt > 2.5 then
 		d.bfGaveUp, loot.visit = true, nil
 		return
 	end
@@ -662,6 +670,9 @@ hoverConn = RunService.Heartbeat:Connect(function()
 		pcall(stuckTick)
 		pcall(hoverTick)
 		pcall(skillTick)
+	end
+	if now >= (loot.tickAt or 0) then
+		loot.tickAt = now + 0.1
 		pcall(lootTick)
 		pcall(chaseTick)
 	end
