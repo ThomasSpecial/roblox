@@ -1219,6 +1219,53 @@ A:Toggle({Name = "Auto Farm (คุม Auto Farm ของเกม)", Default =
 	e.farm = v; sv()
 	if not v then pcall(function() if AF.on() then AF.stop("leave") end end) end
 end}, "BFFarm")
+-- farm stage: the game's own setting (Settings → Auto Farm start; Cmd "FarmStage", n, 0 = auto: the highest
+-- stage your damage meets). It lives in profile.farmStage on the server, so this dropdown just mirrors it.
+do
+	local p = State.profile or {}
+	local Dungeon = opt(function() return require(RS.Shared.Dungeon) end)
+	local first, last = 1, Dungeon and Dungeon.WORLD1_LAST or 30
+	if Dungeon and (p.world2At == 2 or p.world2At == 3) then
+		pcall(function() first, last = Dungeon.worldStages(p.world2At) end)
+	end
+	local run = fightRun()
+	local stages = run and type(run.stages) == "table" and run.stages or {}
+	local function short(n)
+		n = tonumber(n) or 0
+		for _, u in ipairs({{1e18, "Qi"}, {1e15, "Qa"}, {1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do
+			if n >= u[1] then return ("%.3g%s"):format(n / u[1], u[2]) end
+		end
+		return tostring(math.floor(n))
+	end
+	local AUTO = "อัตโนมัติ (ด่านสูงสุดที่ดาเมจไหว)"
+	local options, stageOf = {AUTO}, {[AUTO] = 0}
+	for i = first, last do
+		local st = stages[i]
+		local label = ("%d · %s (%s)"):format(i, st and st.name or "?", short(st and (st.shown or st.rec)))
+		options[#options + 1] = label
+		stageOf[label] = i
+	end
+	local cur = tonumber(p.farmStage) or 0
+	local def = 1
+	for idx, label in ipairs(options) do if stageOf[label] == cur then def = idx end end
+	local building = true   -- MacLib may poke options while it builds the list: never send then
+	single(A, {Name = "ด่านที่ฟาม", Options = options, Default = def, Callback = function(v)
+		if building then return end
+		local n = stageOf[v]
+		local prof = State.profile
+		if n == nil or not prof then return end
+		if n > 0 and n > (tonumber(prof.furthest) or 0) then
+			log(("ยังไปไม่ถึงด่าน %d (ไกลสุดตอนนี้ด่าน %s) → ไม่เปลี่ยน"):format(n, tostring(prof.furthest)))
+			return
+		end
+		if (tonumber(prof.farmStage) or 0) == n then return end
+		prof.farmStage = n ~= 0 and n or nil
+		if send("FarmStage", n) then
+			log(n == 0 and "ด่านฟาม: อัตโนมัติ" or ("ด่านฟาม: %d"):format(n))
+		end
+	end}, "BFFarmStage")
+	building = false
+end
 A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มาก่อน)", Default = e.train, Callback = function(v)
 	e.train = v; sv()
 	if not v then train.range = nil end
