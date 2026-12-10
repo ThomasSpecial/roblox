@@ -109,6 +109,7 @@ local PLACE_SCRIPTS = {
     -- Rob Rush universe: home (Looty Sands) and the city (Looty Bay) share one script
     [106029229464386] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/rob_rush.lua",      -- Rob Rush: Looty Sands (home)
     [134478737307892] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/rob_rush.lua",      -- Rob Rush: Looty Bay (city)
+    [85664262792712]  = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/bow_forge.lua",     -- +1 Bow Forge
 }
 
 local url = PLACE_SCRIPTS[game.PlaceId]

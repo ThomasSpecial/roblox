@@ -1,0 +1,1270 @@
+-- +1 Bow Forge (place 85664262792712) -- Auto Farm keeper + Auto Rebirth + Auto rewards + Auto equip best.
+-- MacLib window, RightShift toggles it, settings persist (BowForge/cfg_<userId>.json). Local only, not in RobloxScripts yet.
+-- Auto Reconnect re-runs this script after a rejoin from the executor workspace copy BowForge/bow_forge.lua
+--   (AppData/Local/Real/workspace/BowForge) -- re-sync that copy after every edit.
+--
+-- How the game works (verified 2026-12-10):
+--   Every client action is ReplicatedStorage.Remotes.Cmd:FireServer(name, ...)  (Shared.Net.Cmd).
+--   Client state: PlayerScripts.Client.State -> .profile (coins, level, rebirths, canRebirth, kept = bows,
+--     armour = cloaks/quivers, bow = equipped bow, cloak / quiver = equipped armour uid) and .live (daily stuff).
+--   Auto Farm is the game's own (Client.AutoFarm: on/start/stop), free for group members (attr GroupMember),
+--     works "in a fight or from the lobby", sends Cmd("FarmState", bool). The game fires Cmd("Fire") itself.
+--   Rebirth   Cmd("Rebirth")                    when profile.canRebirth
+--   Bows      Cmd("EquipBow", uid)              profile.kept[i] = {uid, power, name, ...}
+--   Armour    Cmd("EquipArmour", uid)           profile.armour[i] = {uid, slot = Cloak|Quiver, defence, dmg}
+--   Rewards   CheckIn (live.checkin.ready) · DailyClaim (live.daily28.free) · ClaimGoal(id) (live.goals.shown[i].ready)
+--             ClaimQuest(i) / ClaimQuestBonus (live.quests, live.bonusClaimed)
+--             ClaimGift(i) (live.gifts[i].minutes <= live.online / 60) · ClaimMilestone (live.indexClaimable > 0)
+--   Season    State.season: SeasonClaim() = the pass's "Claim all" (tier k claimable when k <= season.tier and k not in
+--             season.free / season.prem (prem only with season.premium)) · SeasonChest (season.chestsReady > 0)
+--             SeasonQuest(i) (season.quests.list[i] progress >= target, not claimed) · SeasonSpin (season.spins.held > 0)
+--   Upgrade(key)  profile.upgrades[key] = {cost, level, max}, paid in profile.coins
+--   SellUpTo(rarity)  sells stored loot (profile.storage) up to and including that Craft.Rarity
+--   UsePotion(kind)   profile.potions[kind] count, active while profile.boosts[kind].untilTime > server time
+--   Pets      State.pets: PetHatch(eggId, 1) (pets.eggs[id] = {price, currency coins|tokens, open, worldOk}),
+--             PetEquipBest, PetMergeAll (pets.mergesReady > 0). All of these work from anywhere.
+--   Admin Abuse  Shared.Events.aaAt(now) phases · BoostVote(kind) · AscentUi.startAdmin() (Admin Spire) ·
+--             StormUi.enter() (World/Admin Boss arena) · SpireGiveUp when downed (Revive is never pressed).
+--             AARsvp needs a real Roblox event RSVP (SocialService prompt), so it is left to the player.
+
+getgenv().__BOWF = (getgenv().__BOWF or 0) + 1
+local G = getgenv().__BOWF
+pcall(function() if getgenv().__BOWFW then getgenv().__BOWFW:Unload() end end)
+local function alive() return getgenv().__BOWF == G end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HS = game:GetService("HttpService")
+local plr = Players.LocalPlayer
+local Client = plr:WaitForChild("PlayerScripts"):WaitForChild("Client")
+local Cmd = RS:WaitForChild("Remotes"):WaitForChild("Cmd")
+local State = require(Client:WaitForChild("State"))
+local AF = require(Client:WaitForChild("AutoFarm"))
+local function opt(f) local ok, m = pcall(f) return ok and m or nil end
+local Events = opt(function() return require(RS.Shared.Events) end)
+local AAmod = opt(function() return require(RS.Shared.AdminAbuse) end)
+local AscentUi = opt(function() return require(Client.AscentUi) end)
+local StormUi = opt(function() return require(Client.StormUi) end)
+local HudMod = opt(function() return require(Client.Hud) end)
+local AdminPortal = opt(function() return require(Client.AdminPortal) end)
+local Combat = opt(function() return require(Client.Combat) end)
+local Economy = opt(function() return require(RS.Shared.Economy) end)
+local CampWorld = opt(function() return require(Client.CampWorld) end)
+
+-- ------------------------------------------------------------------ settings
+local SF = ("BowForge/cfg_%d.json"):format(plr.UserId)
+local DEFAULTS = {
+	v = 2,
+	farm = true, rebirth = true, equip = true, claim = true,
+	train = false,   -- stand on the best open range (beats Auto Farm; Admin Abuse beats both)
+	hover = true, hoverAlt = 25,   -- while Auto Farm fights a stage: float this high over the pack
+	autoSkill = true,              -- cast every ready skill when something is in reach
+	autoBank = true,               -- bag full while farming → Back to the lobby to bank, Auto Farm returns
+	instantLoot = true,            -- ask for every bag drop as soon as it lands
+	claimOff = {},   -- reward keys switched off in Settings (new kinds default on)
+	antiAfk = true, autoRejoin = true,
+	-- everything that spends or sells starts OFF: the user turns these on themselves
+	upgrade = false,              -- buy every Upgrades row (BagSize, TrainBoost, LuckBoost, WalkSpeed) when coins allow
+	sell = false, sellUpTo = "Common",  -- Grub's "Sell below": sells stored loot up to and including this rarity
+	potion = false, potions = {"gain", "luck"},
+	pets = false, egg = "Frostfall",    -- hatch this egg whenever affordable, then equip best + merge
+	-- Admin Abuse tab: master switch + one switch per part
+	admin = true,
+	aaSpire = true,                         -- climb the Admin Spire while its portal is open
+	aaVote = true, vote1 = "luck", vote2 = "train",
+	aaBoss = true,                          -- walk into the Admin Boss arena
+	worldBoss = false,                      -- Auto World Boss: go in every opening (every 30 min)
+	wbPick = true,                          -- turn a reward card after any boss (free)
+	wbBack = true,                          -- World Boss over -> back to Auto Train/Farm
+	aaFarm = true,                          -- keep the game's Auto Farm on for the whole run (ADMIN weather loot)
+	aaGiveUp = true, aaGiveUpSec = 12,      -- downed in the Spire: give up after N s (Revive is never pressed)
+	aaBack = true,                          -- after the Spire / boss results, go back and keep farming
+	aaPotions = {},                         -- potions to drink during the run (player picks; none by default)
+	aaPotWhen = "weather",                  -- "weather" = only in ADMIN weather, "all" = the whole run
+}
+local SELL_RARITIES = {"Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic"}
+-- one "Auto รับรางวัล" switch covers all of these; Settings picks which
+local REWARDS = {
+	{key = "checkin", label = "Check-in รายวัน"},
+	{key = "daily", label = "ปฏิทิน 28 วัน"},
+	{key = "goals", label = "Goals"},
+	{key = "quests", label = "Quests + โบนัส"},
+	{key = "gifts", label = "ของขวัญออนไลน์"},
+	{key = "index", label = "Index milestone"},
+	{key = "season", label = "Season Pass (Tier + Chest)"},
+	{key = "squests", label = "Season quests"},
+	{key = "spin", label = "หมุนวงล้อ Season ฟรี"},
+}
+local e = {}
+pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
+if e.v ~= 2 then e = {} end   -- v1 had one switch per item
+for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
+if type(e.claimOff) ~= "table" then e.claimOff = {} end
+if type(e.potions) ~= "table" then e.potions = {"gain", "luck"} end
+if type(e.aaPotions) ~= "table" then e.aaPotions = {} end
+local function want(key) return e.claim and not table.find(e.claimOff, key) end
+local function sv()
+	pcall(function()
+		if makefolder and not isfolder("BowForge") then makefolder("BowForge") end
+		writefile(SF, HS:JSONEncode(e))
+	end)
+end
+
+-- ------------------------------------------------------------------ log / throttle
+local logs = {}
+local stats = {rebirths = 0, claims = 0, equips = 0, farmStarts = 0}
+local function log(msg)
+	table.insert(logs, 1, os.date("%H:%M:%S ") .. msg)
+	if #logs > 10 then logs[#logs] = nil end
+end
+local last = {}
+local function ready(key, gap)
+	local t = os.clock()
+	if last[key] and t - last[key] < gap then return false end
+	last[key] = t
+	return true
+end
+local function send(...)
+	local ok, err = pcall(Cmd.FireServer, Cmd, ...)
+	if not ok then log("ส่งไม่ได้: " .. tostring(err)) end
+	return ok
+end
+
+local aaLive   -- set below: true while an Admin Abuse run is live
+local aaAt     -- set below: the live run's phase table (Events.aaAt) or nil
+
+-- in a Spire climb or the World Boss arena: Auto Farm must not pull us out
+local function climbing()
+	local c = false
+	pcall(function() c = AscentUi.isClimbing() or AscentUi.isAdmin() or AscentUi.resultsUp() end)
+	return c
+end
+local function inArena()
+	local a = false
+	pcall(function() a = StormUi.inArena() end)
+	return a
+end
+-- right after asking to enter the Spire / arena the game takes a few seconds (party gather, travel) before
+-- isClimbing / inArena turn true: hold Auto Train / Auto Farm off for that window so they can't pull us back
+local holdUntil = 0
+local function hold(sec) holdUntil = math.max(holdUntil, os.clock() + sec) end
+-- set by the busy watchdog when the game's Spire/arena flags are stuck on after the phase is over
+local staleFlags = false
+local function busy() return os.clock() < holdUntil or (not staleFlags and (climbing() or inArena())) end
+
+-- ------------------------------------------------------------------ Auto Train
+-- Standing on a range's Stand part makes the game's own combat loop train there (Combat: train(range),
+-- Cmd "Train" at the bow's normal fire interval). So Auto Train only gets the archer onto the best open
+-- range: Economy.Ranges[id] = {mult, rebirths, pass?}, open per CampWorld.rangeOpen(def) (errors if locked),
+-- stands at Workspace.Map.Camp.Stations.Ranges.<id>.Stand. Out of a stage: Combat.warp(0) back to camp.
+local train = {range = nil}
+local function bestRange()
+	if not (Economy and CampWorld) then return nil end
+	local folder = opt(function() return workspace.Map.Camp.Stations.Ranges end)
+	if not folder then return nil end
+	local best
+	for id, def in pairs(Economy.Ranges or {}) do
+		local model = folder:FindFirstChild(id)
+		local stand = model and model:FindFirstChild("Stand")
+		local ok, open = pcall(CampWorld.rangeOpen, def)
+		if stand and ok and open == true and (not best or (def.mult or 0) > (best.def.mult or 0)) then
+			best = {id = id, def = def, stand = stand}
+		end
+	end
+	return best
+end
+
+local function trainTick()
+	local r = bestRange()
+	if not r then
+		if ready("trainNone", 60) then log("Auto Train: ไม่เจอสนามที่เปิดอยู่") end
+		return
+	end
+	pcall(function() if AF.on() then AF.stop() end end)
+	local where = "other"
+	pcall(function() where = AF.where() end)
+	if where == "stages" then
+		if Combat and ready("trainWarp", 8) then
+			pcall(Combat.warp, 0)
+			log("Auto Train: กลับแคมป์")
+		end
+		return
+	end
+	if where ~= "camp" then return end
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (hum and hrp) or hum.Health <= 0 then return end
+	if train.range ~= r.id then
+		train.range = r.id
+		log(("Auto Train: ไป %s (x%s)"):format(tostring(r.def.name or r.id), tostring(r.def.mult)))
+	end
+	local flat = (hrp.Position - r.stand.Position) * Vector3.new(1, 0, 1)
+	if flat.Magnitude > 2.5 and ready("trainTp", 2) then
+		-- teleport is fine here (player OK'd it 2026-12-10): stand on the Stand part, facing the same way it does
+		local look = r.stand.CFrame.LookVector * Vector3.new(1, 0, 1)
+		local at = r.stand.Position + Vector3.new(0, r.stand.Size.Y / 2 + 3, 0)
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.CFrame = look.Magnitude > 0.1 and CFrame.lookAt(at, at + look) or CFrame.new(at)
+	end
+end
+
+-- what the archer should be doing right now: "train", "farm" or nil (leave it alone)
+local function pickMode()
+	local at = e.admin and aaAt and aaAt() or nil
+	if at then
+		local adminWeather = type(at.weather) == "table" and at.weather.kind == "admin"
+		local trainBoost = type(at.boost) == "table" and at.boost.kind == "train"
+		if e.train and trainBoost and not adminWeather then return "train" end   -- x10 Training: be on the range
+		if e.aaFarm or e.farm then return "farm" end                             -- ADMIN weather loot / boosts
+		if e.train then return "train" end
+		return nil
+	end
+	if e.train then return "train" end
+	if e.farm then return "farm" end
+	return nil
+end
+
+-- ------------------------------------------------------------------ Auto Farm keeper
+local farmForAA = false   -- Auto Farm was switched on only for the Admin Abuse run
+local function farmTick()
+	if busy() then return end
+	local mode = pickMode()
+	if mode == "train" then trainTick() return end
+	train.range = nil
+	local forAA = mode == "farm" and not e.farm
+	local on = false
+	pcall(function() on = AF.on() end)
+	if mode ~= "farm" then
+		-- run is over: hand Auto Farm back the way the player had it
+		if farmForAA then
+			farmForAA = false
+			if on then pcall(AF.stop) end
+			log("Admin Abuse จบ → ปิด Auto Farm คืน")
+		end
+		return
+	end
+	if forAA and on then farmForAA = true end
+	if on or not ready("farm", 4) then return end
+	if plr:GetAttribute("GroupMember") ~= true then
+		if ready("farmNote", 60) then log("Auto Farm ของเกมต้องอยู่ในกลุ่มก่อน") end
+		return
+	end
+	local ok, res = pcall(AF.start)
+	if ok and res ~= false then
+		stats.farmStarts += 1
+		log("เปิด Auto Farm ของเกมให้แล้ว")
+	end
+end
+
+-- ------------------------------------------------------------------ Sky Hover + Auto Skill
+-- Combat keeps its live fight in a private table (modeId, stages, section, fighting, stats.range,
+-- stats.abilities); Combat.fighting closes over it, so read it from there. Mobs.all() holds the
+-- client's mobs {x, z, floorY, predHp, def = {radius, height}}; the game aims and picks targets by
+-- flat (x, z) distance only (Mobs.targets), so hovering straight above the pack still shoots normally
+-- while melee mobs can't reach. Hover only while a stage still has live mobs: once it's cleared we let
+-- go so the game's Auto Farm walks over the loot and through the next gate itself.
+local Mobs = opt(function() return require(Client.Mobs) end)
+local RunService = game:GetService("RunService")
+local runIdx
+local function fightRun()
+	if not Combat or type(Combat.fighting) ~= "function" then return nil end
+	if runIdx then
+		local t = debug.getupvalue(Combat.fighting, runIdx)
+		if t == nil or (type(t) == "table" and rawget(t, "modeId") ~= nil) then return t end
+		runIdx = nil
+	end
+	for i, uv in ipairs(debug.getupvalues(Combat.fighting)) do
+		if type(uv) == "table" and rawget(uv, "modeId") ~= nil then runIdx = i return uv end
+	end
+	return nil
+end
+local function liveMobs()
+	local list = {}
+	if not Mobs then return list end
+	for _, m in pairs(Mobs.all()) do
+		if type(m) == "table" and (m.predHp or 0) > 0 and m.x and m.z and not (Mobs.rising and Mobs.rising(m)) then
+			list[#list + 1] = m
+		end
+	end
+	return list
+end
+
+local hover = {at = nil, pickAt = 0}
+-- the spot over the pack: centre of the live mobs within 30 studs of the one nearest to us
+local function hoverSpot(hrp, mobs)
+	local p = hrp.Position
+	local near, nd
+	for _, m in ipairs(mobs) do
+		local d = (m.x - p.X) ^ 2 + (m.z - p.Z) ^ 2
+		if not nd or d < nd then near, nd = m, d end
+	end
+	if not near then return nil end
+	local sx, sz, n = 0, 0, 0
+	for _, m in ipairs(mobs) do
+		if (m.x - near.x) ^ 2 + (m.z - near.z) ^ 2 <= 900 then
+			sx += m.x; sz += m.z; n += 1
+		end
+	end
+	-- mob floorY is in the mob sim's own frame (606 where the archer stands at 631), so measure height
+	-- from where the archer last stood on the stage floor instead
+	return Vector3.new(sx / n, (hover.ground or p.Y) + (tonumber(e.hoverAlt) or 25), sz / n)
+end
+local function hoverTick()
+	local was = hover.at
+	hover.at = nil
+	-- remember the floor height (HRP Y) whenever the archer is standing, not floating
+	local chr = plr.Character
+	local h0 = chr and chr:FindFirstChildOfClass("Humanoid")
+	local r0 = chr and chr:FindFirstChild("HumanoidRootPart")
+	if not was and h0 and r0 and h0.FloorMaterial ~= Enum.Material.Air then hover.ground = r0.Position.Y end
+	if not e.hover or busy() then hover.ground = nil return end
+	local on, where = false, nil
+	pcall(function() on = AF.on(); where = AF.where() end)
+	if not on or where ~= "stages" then return end
+	local run = fightRun()
+	if not run or not run.fighting then return end
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum or hum.Health <= 0 then return end
+	local mobs = liveMobs()
+	if #mobs == 0 then return end
+	hover.at = hoverSpot(hrp, mobs)
+end
+local function skillTick()
+	if not e.autoSkill or not HudMod or type(HudMod.ready) ~= "function" or type(HudMod.onAbility) ~= "function" then return end
+	local run = fightRun()
+	if not run or not run.fighting or type(run.stats) ~= "table" or type(run.stats.abilities) ~= "table" then return end
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	local inReach = inArena()
+	if not inReach and Mobs and Mobs.targets then
+		local ok, t = pcall(Mobs.targets, hrp.Position, (run.stats.range or 40))
+		inReach = ok and type(t) == "table" and #t > 0
+	end
+	if not inReach then return end
+	for slot in pairs(run.stats.abilities) do
+		local ok, isReady = pcall(HudMod.ready, slot)
+		if ok and isReady then pcall(HudMod.onAbility, slot) end
+	end
+end
+-- bag: HUD shows "n/size". Full while farming → Back to the lobby (Combat.warp(0)); the server banks the
+-- bag there ("Banked" event) and the game's Auto Farm travels straight back to its stage by itself.
+local LootC = opt(function() return require(Client.Loot) end)
+local function bagCount()
+	local n, size
+	pcall(function()
+		local t = plr.PlayerGui.UI_HUD.Canvas.Safe.Stats.Bag.Value.Text
+		n, size = t:match("(%d+)%s*/%s*(%d+)")
+		n, size = tonumber(n), tonumber(size)
+	end)
+	return n, size
+end
+-- Back while the game's Auto Farm is still on races it: the server banks + warps us to the lobby, Auto Farm
+-- instantly asks to Travel back, and the lobby teleport lands after that, leaving the archer at the stage-1
+-- door with section = 22 (walks into a wall forever). So: Auto Farm off → Back → wait in the lobby → the
+-- farm keeper turns Auto Farm on again once the hold is over, and it travels to its stage cleanly.
+local function resetFarm(msg)
+	hover.at = nil
+	hold(7)
+	pcall(AF.stop, nil)
+	task.delay(0.5, function() if alive() and Combat then pcall(Combat.warp, 0) end end)
+	log(msg)
+end
+local bank = {at = 0}
+local function bankTick()
+	if not e.autoBank or busy() then return end
+	local on, where = false, nil
+	pcall(function() on = AF.on(); where = AF.where() end)
+	if not on or where ~= "stages" then return end
+	local n, size = bagCount()
+	if not n or not size or n < size or os.clock() - bank.at < 20 then return end
+	bank.at = os.clock()
+	stats.banks = (stats.banks or 0) + 1
+	resetFarm(("กระเป๋าเต็ม %d/%d → กลับล็อบบี้ฝากของ แล้ววนกลับมาฟาม"):format(n, size))
+end
+-- stuck guard: Auto Farm on in the stages, not fighting, far (> 400 studs) from its own stage and not
+-- moving for 12 s → same reset
+local stuck = {pos = nil, since = 0}
+local function stuckTick()
+	local on, where = false, nil
+	pcall(function() on = AF.on(); where = AF.where() end)
+	local run = fightRun()
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if busy() or not on or where ~= "stages" or not run or run.fighting or not hrp then stuck.pos = nil return end
+	local st = type(run.stages) == "table" and run.stages[run.section or 0]
+	if type(st) ~= "table" or not st.gz then stuck.pos = nil return end
+	local p = hrp.Position
+	if (Vector2.new(p.X, p.Z) - Vector2.new(st.gx or p.X, st.gz)).Magnitude < 400 then stuck.pos = nil return end
+	if not stuck.pos or (Vector2.new(p.X, p.Z) - stuck.pos).Magnitude > 6 then
+		stuck.pos, stuck.since = Vector2.new(p.X, p.Z), os.clock()
+		return
+	end
+	if os.clock() - stuck.since >= 12 then
+		stuck.pos = nil
+		resetFarm(("Auto Farm ค้าง (ด่าน %s แต่ตัวอยู่ไกล) → กลับล็อบบี้แล้วเริ่มใหม่"):format(tostring(run.section)))
+	end
+end
+-- instant loot: every bag drop the game knows about (Client.Loot's drop table, entries {id, pos, t, asked})
+-- is asked for straight away with the same Cmd("Collect", id, false) the hold-to-pick prompt sends.
+local function lootTable()
+	if not LootC or type(LootC.anyLeft) ~= "function" then return nil end
+	local t = debug.getupvalue(LootC.anyLeft, 1)
+	return type(t) == "table" and t or nil
+end
+local function lootTick()
+	if not e.instantLoot then return end
+	local drops = lootTable()
+	if not drops or next(drops) == nil then return end
+	local n, size = bagCount()
+	local room = (n and size) and (size - n) or 99
+	local now = os.clock()
+	for id, d in pairs(drops) do
+		if room <= 0 then break end
+		if type(d) == "table" and (d.t or 0) >= 0.45 and now - (d.asked or 0) > 0.6 then
+			d.asked = now
+			send("Collect", d.id or id, false)
+			room -= 1
+		end
+	end
+end
+local hoverConn
+hoverConn = RunService.Heartbeat:Connect(function()
+	if not alive() then hoverConn:Disconnect() return end
+	local now = os.clock()
+	if now >= hover.pickAt then
+		hover.pickAt = now + 0.25
+		pcall(bankTick)
+		pcall(stuckTick)
+		pcall(hoverTick)
+		pcall(skillTick)
+		pcall(lootTick)
+	end
+	local at = hover.at
+	if not at then return end
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	local look = hrp.CFrame.LookVector * Vector3.new(1, 0, 1)
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.CFrame = look.Magnitude > 0.1 and CFrame.lookAt(at, at + look) or CFrame.new(at)
+end)
+
+-- ------------------------------------------------------------------ Auto Rebirth
+local function rebirthTick(p)
+	if not e.rebirth or not p.canRebirth or not ready("rebirth", 8) then return end
+	if send("Rebirth") then
+		stats.rebirths += 1
+		log(("Rebirth → %d"):format((p.rebirths or 0) + 1))
+	end
+end
+
+-- ------------------------------------------------------------------ Auto equip best
+local function bowTick(p)
+	if not e.equip or type(p.kept) ~= "table" then return end
+	local best
+	for _, b in pairs(p.kept) do
+		if type(b) == "table" and b.uid and (not best or (b.power or 0) > (best.power or 0)) then best = b end
+	end
+	local cur = p.bow
+	if not best or (cur and cur.uid == best.uid) then return end
+	if cur and (cur.power or 0) >= (best.power or 0) then return end
+	if ready("bow" .. tostring(best.uid), 15) and send("EquipBow", best.uid) then
+		stats.equips += 1
+		log(("ใส่ธนู %s (%d)"):format(tostring(best.name), best.power or 0))
+	end
+end
+
+local function armourScore(a) return (a.dmg or 0) * 1e6 + (a.defence or 0) end
+local function armourTick(p)
+	if not e.equip or type(p.armour) ~= "table" then return end
+	local bestBySlot = {}
+	for _, a in pairs(p.armour) do
+		if type(a) == "table" and a.uid and a.slot then
+			local b = bestBySlot[a.slot]
+			if not b or armourScore(a) > armourScore(b) then bestBySlot[a.slot] = a end
+		end
+	end
+	for slot, best in pairs(bestBySlot) do
+		local worn = p[slot:lower()]
+		if worn ~= best.uid then
+			local cur
+			for _, a in pairs(p.armour) do if type(a) == "table" and a.uid == worn then cur = a end end
+			if (not cur or armourScore(best) > armourScore(cur)) and ready("arm" .. tostring(best.uid), 15) and send("EquipArmour", best.uid) then
+				stats.equips += 1
+				log(("ใส่เกราะ %s: %s"):format(slot, tostring(best.name)))
+			end
+		end
+	end
+end
+
+-- ------------------------------------------------------------------ Auto rewards
+local function claim(key, label, ...)
+	if not ready("c:" .. key, 6) then return end
+	if send(...) then
+		stats.claims += 1
+		log("รับ " .. label)
+	end
+end
+local function rewardsTick(L)
+	if type(L) ~= "table" then return end
+	if want("checkin") and type(L.checkin) == "table" and L.checkin.ready then claim("checkin", "Check-in", "CheckIn") end
+	if want("daily") and type(L.daily28) == "table" and L.daily28.free then claim("daily", "Daily", "DailyClaim") end
+	if want("goals") and type(L.goals) == "table" and type(L.goals.shown) == "table" then
+		for _, g in pairs(L.goals.shown) do
+			if type(g) == "table" and g.ready and g.id then claim("goal" .. g.id, "Goal: " .. tostring(g.text), "ClaimGoal", g.id) end
+		end
+	end
+	if want("quests") and type(L.quests) == "table" then
+		local all = true
+		for i, q in ipairs(L.quests) do
+			if type(q) == "table" then
+				if not q.claimed then
+					all = false
+					if (q.progress or 0) >= (q.target or math.huge) then claim("quest" .. i, "Quest: " .. tostring(q.text), "ClaimQuest", i) end
+				end
+			end
+		end
+		if all and #L.quests > 0 and L.bonusClaimed == false then claim("qbonus", "โบนัสเควส", "ClaimQuestBonus") end
+	end
+	if want("gifts") and type(L.gifts) == "table" and type(L.online) == "number" then
+		local mins = L.online / 60
+		for i, g in ipairs(L.gifts) do
+			if type(g) == "table" and not g.claimed and (g.minutes or math.huge) <= mins then
+				claim("gift" .. i, ("ของขวัญ %d นาที"):format(g.minutes), "ClaimGift", i)
+			end
+		end
+	end
+	if want("index") and (L.indexClaimable or 0) > 0 then claim("index", "Index milestone", "ClaimMilestone") end
+end
+
+local function seasonTick(S)
+	if type(S) ~= "table" or S.on == false then return end
+	if want("season") then
+		local tier, pending = S.tier or 0, false
+		for k = 1, tier do
+			if type(S.free) == "table" and not table.find(S.free, k) then pending = true break end
+			if S.premium and type(S.prem) == "table" and not table.find(S.prem, k) then pending = true break end
+		end
+		if pending then claim("season", ("Season Pass (tier %d)"):format(tier), "SeasonClaim") end
+		if (S.chestsReady or 0) > 0 then claim("schest", "Season chest", "SeasonChest") end
+	end
+	if want("squests") and type(S.quests) == "table" and type(S.quests.list) == "table" then
+		for i, q in ipairs(S.quests.list) do
+			if type(q) == "table" and not q.claimed and (q.progress or 0) >= (q.target or math.huge) then
+				claim("squest" .. i, "Season quest: " .. tostring(q.text), "SeasonQuest", i)
+			end
+		end
+	end
+	if want("spin") and type(S.spins) == "table" and (S.spins.held or 0) > 0 then
+		claim("sspin", "หมุนวงล้อ Season ฟรี", "SeasonSpin")
+	end
+end
+
+-- ------------------------------------------------------------------ Auto upgrade / sell / potion / pets
+-- all four remotes work from anywhere (verified 2026-12-10)
+local function upgradeTick(p)
+	if not e.upgrade or type(p.upgrades) ~= "table" then return end
+	local cheapest, key
+	for k, u in pairs(p.upgrades) do
+		if type(u) == "table" and u.cost and (not u.max or (u.level or 0) < u.max) and (not cheapest or u.cost < cheapest) then
+			cheapest, key = u.cost, k
+		end
+	end
+	if key and (p.coins or 0) >= cheapest and ready("upg", 0.6) and send("Upgrade", key) then
+		log(("อัป %s → Lv %d"):format(key, (p.upgrades[key].level or 0) + 1))
+	end
+end
+
+local function sellTick(p)
+	if not e.sell or type(p.storage) ~= "table" or not ready("sell", 20) then return end
+	local cap = table.find(SELL_RARITIES, e.sellUpTo) and e.sellUpTo or "Common"
+	if next(p.storage) then send("SellUpTo", cap) end
+end
+
+local function potionTick(p)
+	if not e.potion or type(p.potions) ~= "table" then return end
+	local now = workspace:GetServerTimeNow()
+	local boosts = type(p.boosts) == "table" and p.boosts or {}
+	for _, kind in ipairs(e.potions) do
+		local b = boosts[kind]
+		local active = type(b) == "table" and (b.untilTime or 0) > now + 5
+		if not active and (p.potions[kind] or 0) > 0 and ready("pot" .. kind, 10) and send("UsePotion", kind) then
+			log(("ใช้ยา %s (เหลือ %d)"):format(kind, p.potions[kind] - 1))
+		end
+	end
+end
+
+local function petTick(P, p)
+	if not e.pets or type(P) ~= "table" then return end
+	local egg = type(P.eggs) == "table" and P.eggs[e.egg]
+	if type(egg) == "table" and egg.open and egg.worldOk and (egg.price or 0) > 0 then
+		local wallet = egg.currency == "tokens" and (P.tokens or 0) or egg.currency == "coins" and (p.coins or 0) or 0
+		if wallet >= egg.price and ready("hatch", 1.5) and send("PetHatch", e.egg, 1) then
+			log(("ฟักไข่ %s"):format(e.egg))
+			last.petBest = nil
+		end
+	end
+	if (P.mergesReady or 0) > 0 and ready("merge", 10) then send("PetMergeAll"); last.petBest = nil end
+	if ready("petBest", 8) then send("PetEquipBest") end
+end
+
+-- ------------------------------------------------------------------ Auto Admin Abuse
+-- Events.aaAt(now) -> {portal = {id}, vote = {key, i, options}, boss = {endsAt}, weather, boost} for the live run.
+-- Wednesday run: 2:00 Admin Spire portal (10 min, once per portal: player attr AdminClimb == portal.id),
+-- 12:15 vote 1 (its boost runs through the 15 min ADMIN weather), 30:00 Admin Boss (5 min), 35:00 vote 2,
+-- 41:00 Admin Crate for everyone online. Admin Loot only drops in ADMIN weather, so Auto Farm runs stages then.
+local BOOSTS = {"luck", "train", "golden", "mutation"}
+local BOOST_TH = {luck = "x10 Loot Luck", train = "x10 Training", golden = "Gilded Hordes", mutation = "Mutation Rush"}
+local aa = {voted = {}, climbed = false, fought = false}
+local function aaNow()
+	if not Events then return nil end
+	local ok, at = pcall(Events.aaAt, Events.now())
+	return ok and type(at) == "table" and at or nil
+end
+local function stopFarm() pcall(function() if AF.on() then AF.stop() end end) end
+
+local function voteRound(at)
+	local steps = type(at.def) == "table" and at.def.steps
+	if type(steps) ~= "table" then return (at.vote.i or 0) > 12 and 2 or 1 end
+	local n = 1
+	for i, st in ipairs(steps) do if i < at.vote.i and type(st) == "table" and st.what == "vote" then n += 1 end end
+	return n
+end
+
+aaLive = function() return aaNow() ~= nil end
+aaAt = aaNow
+
+-- potions during the run: gain / luck via UsePotion (active while profile.boosts[kind].untilTime > now),
+-- mutation via MutationPotionUse (State.mutations.potion.held). Each lasts 15 min; never start one with
+-- under 2 min of the window left, and never on top of one still running.
+local AA_POTIONS = {
+	{key = "luck", label = "Luck (x2 Loot Luck)"},
+	{key = "gain", label = "Gain (x2 Training)"},
+	{key = "mutation", label = "Mutation (x3 Mutation)"},
+}
+local function aaPotionTick(at)
+	if #e.aaPotions == 0 then return end
+	local now = workspace:GetServerTimeNow()
+	local windowEnd
+	if e.aaPotWhen == "all" then
+		windowEnd = tonumber(at.endsAt)
+	elseif type(at.weather) == "table" and at.weather.kind == "admin" then
+		windowEnd = tonumber(at.weather.endsAt)
+	end
+	if not windowEnd or windowEnd - now < 120 then return end
+	local p = State.profile
+	if type(p) ~= "table" then return end
+	for _, kind in ipairs(e.aaPotions) do
+		if kind == "mutation" then
+			local mp = type(State.mutations) == "table" and State.mutations.potion
+			local held = type(mp) == "table" and tonumber(mp.held) or 0
+			local untilT = type(mp) == "table" and tonumber(mp.untilTime or mp.endsAt or mp.ends) or aa.mutUntil or 0
+			if held > 0 and untilT < now + 5 and ready("aaPotMut", 10) and send("MutationPotionUse") then
+				aa.mutUntil = now + (tonumber(mp.minutes) or 15) * 60
+				log(("Admin Abuse: ใช้ยา Mutation (เหลือ %d)"):format(held - 1))
+			end
+		else
+			local b = type(p.boosts) == "table" and p.boosts[kind]
+			local active = type(b) == "table" and (b.untilTime or 0) > now + 5
+			local held = type(p.potions) == "table" and p.potions[kind] or 0
+			if not active and held > 0 and ready("aaPot" .. kind, 10) and send("UsePotion", kind) then
+				log(("Admin Abuse: ใช้ยา %s (เหลือ %d)"):format(kind, held - 1))
+			end
+		end
+	end
+end
+
+local function aaTick()
+	local at = e.admin and aaNow() or nil
+	local stormOpen = RS:GetAttribute("StormOpen") == true
+
+	-- boost votes: one per vote key
+	if at and e.aaVote and type(at.vote) == "table" and at.vote.key and type(at.vote.options) == "table" and not aa.voted[at.vote.key] then
+		local mine = AAmod and type(AAmod.live) == "table" and type(AAmod.live.votes) == "table" and AAmod.live.votes[at.vote.key]
+		if mine then
+			aa.voted[at.vote.key] = true
+		elseif ready("aaVote", 3) then
+			local want = voteRound(at) >= 2 and e.vote2 or e.vote1
+			local pick = table.find(at.vote.options, want) and want
+			if not pick then for _, k in ipairs(BOOSTS) do if table.find(at.vote.options, k) then pick = k break end end end
+			if pick and send("BoostVote", pick) then
+				aa.voted[at.vote.key] = true
+				log("โหวต " .. (BOOST_TH[pick] or pick))
+			end
+		end
+	end
+
+	if at then aaPotionTick(at) end
+
+	-- Admin Spire: free climb + Admin Bow, once per portal
+	if at and e.aaSpire and type(at.portal) == "table" and at.portal.id and not at.boss and AscentUi
+		and plr:GetAttribute("AdminClimb") ~= at.portal.id and not busy() and ready("aaSpire", 12) then
+		stopFarm()
+		pcall(function() if AdminPortal and AdminPortal.leaveRun then AdminPortal.leaveRun() end end)
+		hold(20)
+		if pcall(AscentUi.startAdmin) then
+			aa.climbed = true
+			log("เข้า Admin Spire")
+		end
+	end
+
+	-- downed in the Admin Spire: never press Revive, give up after N s so the run can go on
+	if aa.climbed then
+		local down = opt(function() return plr.PlayerGui.UI_Ascent.Canvas.Safe.Climb.Down end)
+		if down and down.Visible and e.aaGiveUp then
+			aa.downAt = aa.downAt or os.clock()
+			if os.clock() - aa.downAt > (tonumber(e.aaGiveUpSec) or 12) and ready("aaGiveUp", 10) then
+				send("SpireGiveUp"); log("ตายใน Spire → จบรอบ")
+			end
+		else
+			aa.downAt = nil
+		end
+		local results = false
+		pcall(function() results = AscentUi.resultsUp() end)
+		if results then
+			aa.resultsAt = aa.resultsAt or os.clock()
+			if e.aaBack and os.clock() - aa.resultsAt > 6 and ready("aaSpireBack", 8) then
+				pcall(function() HudMod.onBack() end)
+				log("Spire จบ → กลับไปฟาร์ม")
+			end
+		else
+			aa.resultsAt = nil
+			if not climbing() then aa.climbed = false; hold(8) end   -- let the game finish leaving before Auto Farm/Train move us
+		end
+	end
+
+	-- Admin Boss: walk into the arena (leaving it afterwards is arenaTick's, shared with the World Boss)
+	-- NB: StormUi.over() is NOT a query: it ends the arena client-side. Never call it.
+	if at and e.aaBoss and at.boss ~= nil and StormUi and not busy() and ready("aaBoss", 10) then
+		stopFarm()
+		hold(20)
+		if pcall(StormUi.enter) then
+			aa.fought, aa.fightAt = true, os.clock()
+			log("เข้า Admin Boss")
+		end
+	end
+end
+
+-- ------------------------------------------------------------------ World Boss
+-- ReplicatedStorage attrs: StormAt (next opening, game-clock stamp = Clock.stamp(now) + Events.shift(now)),
+-- StormOpen, StormState ("fight" once it started), StormArena. Shared.WorldBoss.Tuning: period 1800 (every 30 min),
+-- gather 30, maxFight 480, unlock = Rebirth 4. Main sets StormUi.enter = play("beginner", "storm"), the same call
+-- walking into the camp gate makes. After the fight the Reward screen (UI_Storm...Safe.Reward) deals hidden cards:
+-- Cards.Timer shows only while it's our turn to pick, Cmd("StormPick", i) turns card i (one whose Face.Front is
+-- still hidden); the game itself takes us back to camp ~2.6 s after our pick.
+local Clock = opt(function() return require(RS.Shared.Clock) end)
+local WBdef = opt(function() return require(RS.Shared.WorldBoss) end)
+local wb = {fought = false, fightAt = 0, lastEnter = -1e9, enteredFor = nil, enters = 0, picks = 0}
+local function gameNow()
+	local now = workspace:GetServerTimeNow()
+	local ok, v = pcall(function() return Clock.stamp(now) + Events.shift(now) end)
+	return ok and type(v) == "number" and v or now
+end
+local function wbNextIn()
+	local at = tonumber(RS:GetAttribute("StormAt"))
+	return at and math.max(0, at - gameNow()) or nil
+end
+local function rewardUi() return opt(function() return plr.PlayerGui.UI_Storm.Canvas.Safe.Reward end) end
+
+local function cardTick()
+	if not e.wbPick then return end
+	local reward = rewardUi()
+	local cards = reward and reward.Visible and reward:FindFirstChild("Cards")
+	local timer = cards and cards:FindFirstChild("Timer")
+	if not (cards and cards.Visible and timer and timer.Visible) or not ready("wbPick", 1.2) then return end
+	local free = {}
+	for i = 1, 12 do
+		local c = cards.Grid:FindFirstChild("Card" .. i)
+		local front = c and opt(function() return c.Face.Front end)
+		if c and c.Visible and front and not front.Visible then free[#free + 1] = i end
+	end
+	if #free == 0 then return end
+	local i = free[math.random(#free)]
+	if send("StormPick", i) and ready("wbPickLog", 15) then
+		wb.picks += 1
+		log(("บอส: เปิดการ์ดรางวัลใบที่ %d"):format(i))
+	end
+end
+
+local function wbTick()
+	local open = RS:GetAttribute("StormOpen") == true
+	local at = aaNow()
+	if not (e.worldBoss and open and StormUi) or (at and at.boss) then return end   -- Admin Boss is aaTick's
+	local stamp = RS:GetAttribute("StormAt")
+	if wb.enteredFor == stamp or os.clock() - wb.lastEnter < 12 * 60 then return end   -- once per opening
+	if busy() or not ready("wbEnter", 10) then return end
+	local where = "other"
+	pcall(function() where = AF.where() end)
+	stopFarm()
+	if where == "stages" then   -- the gate is a camp thing: go home first, enter next tick
+		hold(4)
+		pcall(Combat.warp, 0)
+		return
+	end
+	hold(20)
+	if pcall(StormUi.enter) then
+		wb.fought, wb.fightAt, wb.lastEnter, wb.enteredFor = true, os.clock(), os.clock(), stamp
+		wb.enters += 1
+		log("เข้า World Boss")
+	end
+end
+
+-- after either boss: the game walks us home on its own once we've picked; this only covers the cases where it
+-- doesn't (no card for us, cards never dealt, the boss gone) so Auto Train/Farm can go on
+local function arenaTick()
+	local mine = aa.fought or wb.fought
+	if not mine then return end
+	local since = os.clock() - math.max(aa.fightAt or 0, wb.fightAt or 0)
+	if not inArena() then
+		if since > 25 then   -- give the trip in time to land first
+			aa.fought, wb.fought, aa.overAt = false, false, nil
+			hold(8)
+		end
+		return
+	end
+	local back = (aa.fought and e.aaBack) or (wb.fought and e.wbBack)
+	local reward = rewardUi()
+	local rewardUp = reward and reward.Visible
+	local fightLive = RS:GetAttribute("StormOpen") == true or RS:GetAttribute("StormState") == "fight" or (aaNow() and aaNow().boss ~= nil)
+	if rewardUp or not fightLive then
+		aa.overAt = aa.overAt or os.clock()
+		local cards = rewardUp and reward:FindFirstChild("Cards")
+		local pickPending = cards and cards.Visible and cards:FindFirstChild("Timer") and cards.Timer.Visible
+		local waitFor = pickPending and 45 or 15
+		if back and os.clock() - aa.overAt > waitFor and ready("arenaBack", 10) then
+			pcall(function() StormUi.toCamp() end)
+			log("บอสจบ → กลับไปทำต่อ")
+		end
+	else
+		aa.overAt = nil
+	end
+end
+
+-- ------------------------------------------------------------------ busy watchdog
+-- 2026-12-10 Admin Abuse: after the Admin Spire the game's flags (AscentUi.isAdmin/isClimbing, StormUi.inArena)
+-- stayed on with the archer frozen in the Spire from 09:02 to 15:03, so busy() blocked Auto Farm/Train for 6 h.
+-- If we're held "busy" by those flags while no Spire/boss phase is live (or longer than any phase lasts) and
+-- the archer hasn't moved, leave the way the Back button does (Main's back = RaidUi.back), warp to camp as a
+-- fallback, and stop trusting the flags until they clear by themselves.
+local RaidUi = opt(function() return require(Client.RaidUi) end)
+local bw = {since = nil, pos = nil, movedAt = 0, tries = 0, nextTry = 0}
+local function bwTick()
+	local flags = climbing() or inArena()
+	if not flags then
+		if staleFlags then log("ธงค้างของเกมหายแล้ว → กลับมาทำงานปกติ") end
+		staleFlags = false
+		bw.since, bw.pos, bw.tries = nil, nil, 0
+		return
+	end
+	if staleFlags then return end
+	local isAdmin = false
+	pcall(function() isAdmin = AscentUi.isAdmin() end)
+	if not (aa.climbed or aa.fought or wb.fought or isAdmin) then return end   -- a climb/fight the player started: leave it alone
+	local now = os.clock()
+	bw.since = bw.since or now
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if hrp then
+		if not bw.pos or (hrp.Position - bw.pos).Magnitude > 4 then bw.pos, bw.movedAt = hrp.Position, now end
+	end
+	local at = aaNow()
+	local phaseLive = at and (at.portal ~= nil or at.boss ~= nil) or ((RS:GetAttribute("StormOpen") == true or RS:GetAttribute("StormState") == "fight") and (aa.fought or wb.fought))
+	local still = now - bw.movedAt
+	local busyFor = now - bw.since
+	local stuckNow = (not phaseLive and still >= 90 and busyFor >= 90) or (busyFor >= 15 * 60 and still >= 90)
+	if not stuckNow or now < bw.nextTry then return end
+	local whereNow = "other"
+	pcall(function() whereNow = AF.where() end)
+	if whereNow == "camp" or whereNow == "stages" then
+		-- already out (Back here would start a stage run): only the flags are stale
+		staleFlags, holdUntil = true, 0
+		log("ออกมาแล้วแต่ธง Spire/อารีน่าของเกมค้าง → ไม่สนธงนี้ กลับไป Auto Train/Farm ต่อ")
+		return
+	end
+	bw.tries += 1
+	bw.nextTry = now + 45
+	log(("ค้างใน Spire/อารีน่า %d นาที (เฟสจบแล้ว) → ออกเอง ครั้งที่ %d"):format(math.floor(busyFor / 60), bw.tries))
+	aa.resultsAt, aa.overAt = nil, nil
+	pcall(function() if inArena() then StormUi.toCamp() end end)
+	pcall(function() RaidUi.back() end)
+	task.delay(4, function()
+		if not alive() then return end
+		local where = "other"
+		pcall(function() where = AF.where() end)
+		if where ~= "camp" and where ~= "stages" and Combat then pcall(Combat.warp, 0) end
+	end)
+	if bw.tries >= 2 and not staleFlags then
+		staleFlags = true
+		holdUntil = 0
+		log("ธงของเกมยังค้าง → ไม่สนธงนี้แล้ว กลับไป Auto Train/Farm ต่อ")
+	end
+end
+
+local function aaStatus()
+	if not Events then return "-" end
+	local at = aaNow()
+	if at then
+		if at.boss then return "Admin Boss" end
+		if at.vote then return "กำลังโหวต" end
+		if at.portal then return "Admin Spire เปิด" end
+		if type(at.weather) == "table" and at.weather.kind == "admin" then return "ADMIN Weather" end
+		return "กำลังจัด"
+	end
+	local ok, nx = pcall(Events.aaNext, Events.now())
+	if ok and type(nx) == "number" then
+		local s = math.max(0, math.floor(nx - Events.now()))
+		return ("อีก %d:%02d:%02d"):format(s // 3600, s % 3600 // 60, s % 60)
+	end
+	return "-"
+end
+
+-- the run's plan in local time: the live run, else the next one
+local STEP_TH = {portal = "Admin Spire เปิด", vote = "โหวต Boost", weather = "Weather", boss = "Admin Boss", crate = "Admin Crate (ทุกคน)"}
+local function aaPlan()
+	if not (Events and AAmod) then return "-" end
+	local now = Events.now()
+	local run = opt(function() return AAmod.at(now) end)
+	if type(run) ~= "table" or type(run.run) ~= "table" then
+		local nx = opt(function() return Events.aaNext(now) end)
+		run = nx and opt(function() return AAmod.at(nx + 5) end)
+	end
+	if type(run) ~= "table" or type(run.run) ~= "table" or type(run.def) ~= "table" then return "-" end
+	local t0, out, n = run.run.startsAt or 0, {}, 0
+	for _, st in ipairs(run.def.steps or {}) do
+		local name = type(st) == "table" and STEP_TH[st.what]
+		if name and not (st.what == "weather" and st.kind ~= "admin") then
+			if st.what == "vote" then n += 1; name = ("โหวตรอบ %d → %s"):format(n, BOOST_TH[n >= 2 and e.vote2 or e.vote1] or "-") end
+			if st.what == "weather" then name = "ADMIN Weather (ของ Admin ดรอป)" end
+			out[#out + 1] = (now >= t0 + st.at and "✓ " or "  ") .. os.date("%H:%M", t0 + st.at) .. "  " .. name
+		end
+	end
+	local pots = {}
+	for _, k in ipairs(e.aaPotions) do pots[#pots + 1] = k end
+	out[#out + 1] = "ยา: " .. (#pots > 0 and table.concat(pots, ", ") .. (e.aaPotWhen == "all" and " (ตลอดงาน)" or " (ช่วง ADMIN Weather)") or "ไม่ใช้")
+	return table.concat(out, "\n")
+end
+
+-- ------------------------------------------------------------------ main loop
+task.spawn(function()
+	while alive() do
+		local p, L = State.profile, State.live
+		if type(p) == "table" then
+			pcall(farmTick)
+			pcall(rebirthTick, p)
+			pcall(bowTick, p)
+			pcall(armourTick, p)
+			pcall(rewardsTick, L)
+			pcall(seasonTick, State.season)
+			pcall(upgradeTick, p)
+			pcall(sellTick, p)
+			pcall(potionTick, p)
+			pcall(petTick, State.pets, p)
+		end
+		local okA, errA = pcall(aaTick)
+		if not okA and ready("aaErr", 30) then log("Admin Abuse error: " .. tostring(errA)) end
+		for _, f in ipairs({wbTick, cardTick, arenaTick}) do
+			local okB, errB = pcall(f)
+			if not okB and ready("wbErr", 30) then log("World Boss error: " .. tostring(errB)) end
+		end
+		local okW, errW = pcall(bwTick)
+		if not okW and ready("bwErr", 30) then log("watchdog error: " .. tostring(errW)) end
+		task.wait(0.5)
+	end
+end)
+
+-- anti-AFK: Roblox kicks after 20 min idle
+local idleConn = plr.Idled:Connect(function()
+	if not alive() or not e.antiAfk then return end
+	pcall(function()
+		local VU = game:GetService("VirtualUser")
+		VU:CaptureController()
+		VU:ClickButton2(Vector2.new())
+	end)
+end)
+
+-- auto reconnect: kicked / lost connection -> keep rejoining, this script is queued to run again after the hop
+local SELF = "BowForge/bow_forge.lua"
+local rejoining, teleporting = false, false
+pcall(function()
+	plr.OnTeleport:Connect(function(state) teleporting = state ~= Enum.TeleportState.Failed end)
+end)
+local function rejoin(msg)
+	if rejoining or not alive() or not e.autoRejoin then return end
+	local low = tostring(msg or ""):lower()
+	if teleporting or low:find("clientinitiated") or low:find("teleport") then return end
+	if low:find("banned") or low:find("cheating") or low:find("ban ") then log("ถูกเตะ (แบน) ไม่เข้าใหม่: " .. tostring(msg)) return end
+	if low:find("same account") or low:find("different device") or low:find("another device") then log("มีคนล็อกอินที่อื่น ไม่เข้าใหม่") return end
+	rejoining = true
+	log("หลุด: " .. tostring(msg) .. " → กำลังเข้าใหม่")
+	local qot = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport)
+	if qot and isfile and isfile(SELF) then pcall(qot, ('loadstring(readfile("%s"))()'):format(SELF)) end
+	local TPS = game:GetService("TeleportService")
+	local place, job = game.PlaceId, game.JobId
+	task.spawn(function()
+		task.wait(3)
+		local n = 0
+		while e.autoRejoin and not teleporting do
+			n += 1
+			pcall(function()
+				if n <= 2 and job ~= "" then TPS:TeleportToPlaceInstance(place, job, plr) else TPS:Teleport(place, plr) end
+			end)
+			task.wait(n <= 5 and 10 or 30)
+		end
+		rejoining = false
+	end)
+end
+pcall(function()
+	game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg) if msg ~= "" then rejoin(msg) end end)
+end)
+pcall(function()
+	game:GetService("CoreGui").RobloxPromptGui.promptOverlay.ChildAdded:Connect(function(c)
+		if c.Name == "ErrorPrompt" then task.wait(1); rejoin(game:GetService("GuiService"):GetErrorMessage()) end
+	end)
+end)
+
+-- ---------------------------------------------------------------------- UI
+local okL, Lib = pcall(function()
+	return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+end)
+if not okL or not Lib then warn("[BowForge] MacLib failed: " .. tostring(Lib)) return end
+if not alive() then return end
+local Win = Lib:Window({Title = "+1 Bow Forge", Subtitle = "Farm · Rebirth · Upgrade · Pets", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
+getgenv().__BOWFW = Win
+local TG = Win:TabGroup()
+local Tab = TG:Tab({Name = "หลัก", Image = "rbxassetid://10723346959"})
+local AATab = TG:Tab({Name = "Admin Abuse", Image = "rbxassetid://10723407389"})
+local WBTab = TG:Tab({Name = "Auto World Boss", Image = "rbxassetid://10734943902"})
+local SetTab = TG:Tab({Name = "ตั้งค่า", Image = "rbxassetid://10734950309"})
+local function setText(lbl, txt) pcall(function() lbl:UpdateName(txt) end) end
+-- MacLib single dropdowns take Default as the option's INDEX (a label string shows nothing selected)
+local function pickIndex(options, label, fallback) return table.find(options, label) or fallback end
+-- MacLib bug: while building a single dropdown, every option added after the default runs Toggle(opt, false),
+-- which resets Selected = {} -> the header reads "Name..." although the saved value is fine. Re-draw it.
+local function single(section, settings, flag)
+	local dd = section:Dropdown(settings, flag)
+	local label = settings.Options[settings.Default]
+	if label then pcall(function() dd:UpdateName(settings.Name .. " • " .. label) end) end
+	return dd
+end
+
+local A = Tab:Section({Side = "Left"})
+A:Header({Text = "Auto"})
+A:Toggle({Name = "Auto Farm (คุม Auto Farm ของเกม)", Default = e.farm, Callback = function(v)
+	e.farm = v; sv()
+	if not v then pcall(function() if AF.on() then AF.stop("leave") end end) end
+end}, "BFFarm")
+A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มาก่อน)", Default = e.train, Callback = function(v)
+	e.train = v; sv()
+	if not v then train.range = nil end
+end}, "BFTrain")
+A:Toggle({Name = "ลอยฟามบนหัวมอน (ตอน Auto Farm)", Default = e.hover, Callback = function(v) e.hover = v; sv() end}, "BFHover")
+A:Slider({Name = "ความสูงที่ลอย", Minimum = 8, Maximum = 40, Default = tonumber(e.hoverAlt) or 25, Precision = 0,
+	DisplayMethod = "Value", Suffix = " stud", Callback = function(v) e.hoverAlt = v; sv() end}, "BFHoverAlt")
+A:Toggle({Name = "Auto Skill (ใช้สกิลทุกอันที่พร้อม)", Default = e.autoSkill, Callback = function(v) e.autoSkill = v; sv() end}, "BFAutoSkill")
+A:Toggle({Name = "กระเป๋าเต็ม → กลับฝาก แล้ววนกลับมาฟาม", Default = e.autoBank, Callback = function(v) e.autoBank = v; sv() end}, "BFAutoBank")
+A:Toggle({Name = "เก็บของทันที (Instant Loot)", Default = e.instantLoot, Callback = function(v) e.instantLoot = v; sv() end}, "BFInstantLoot")
+A:Toggle({Name = "Auto Rebirth", Default = e.rebirth, Callback = function(v) e.rebirth = v; sv() end}, "BFRebirth")
+A:Toggle({Name = "ใส่ของดีสุดเอง (ธนู + เกราะ)", Default = e.equip, Callback = function(v) e.equip = v; sv() end}, "BFEquip")
+A:Toggle({Name = "Auto รับรางวัล (ทุกอย่าง)", Default = e.claim, Callback = function(v) e.claim = v; sv() end}, "BFClaim")
+A:Header({Text = "ปั้นตัว"})
+A:Toggle({Name = "Auto Upgrade (ซื้ออัปเกรดทุกช่อง)", Default = e.upgrade, Callback = function(v) e.upgrade = v; sv() end}, "BFUpgrade")
+A:Toggle({Name = "Auto ขายของ (ตามระดับที่ตั้งไว้)", Default = e.sell, Callback = function(v) e.sell = v; sv() end}, "BFSell")
+A:Toggle({Name = "Auto ใช้ยา (ต่อเวลาเองตอนหมด)", Default = e.potion, Callback = function(v) e.potion = v; sv() end}, "BFPotion")
+A:Toggle({Name = "Auto สัตว์เลี้ยง (ฟัก + ใส่ดีสุด + รวม)", Default = e.pets, Callback = function(v) e.pets = v; sv() end}, "BFPets")
+A:Label({Text = "ไข่ / ระดับขาย / ยา / รางวัล ตั้งได้ที่แท็บ ตั้งค่า"})
+
+local B = Tab:Section({Side = "Right"})
+B:Header({Text = "สถานะ"})
+local statLbl = B:Label({Text = "-"})
+B:Header({Text = "ล่าสุด"})
+local logLbl = B:Label({Text = "-"})
+
+local AL = AATab:Section({Side = "Left"})
+AL:Header({Text = "เปิด/ปิด"})
+AL:Toggle({Name = "Auto Admin Abuse (สวิตช์หลัก)", Default = e.admin, Callback = function(v) e.admin = v; sv() end}, "BFAdmin")
+AL:Toggle({Name = "ไต่ Admin Spire (ได้ Admin Bow)", Default = e.aaSpire, Callback = function(v) e.aaSpire = v; sv() end}, "BFAASpire")
+AL:Toggle({Name = "โหวต Boost", Default = e.aaVote, Callback = function(v) e.aaVote = v; sv() end}, "BFAAVote")
+AL:Toggle({Name = "เข้า Admin Boss", Default = e.aaBoss, Callback = function(v) e.aaBoss = v; sv() end}, "BFAABoss")
+AL:Toggle({Name = "เปิด Auto Farm ตลอดงาน (เก็บของ Admin)", Default = e.aaFarm, Callback = function(v) e.aaFarm = v; sv() end}, "BFAAFarm")
+AL:Toggle({Name = "จบ Spire/บอส แล้วกลับไปฟาร์มเอง", Default = e.aaBack, Callback = function(v) e.aaBack = v; sv() end}, "BFAABack")
+AL:Header({Text = "โหวต"})
+do
+	local labels, keyOf, labelOf = {}, {}, {}
+	for _, k in ipairs(BOOSTS) do labels[#labels + 1] = BOOST_TH[k]; keyOf[BOOST_TH[k]] = k; labelOf[k] = BOOST_TH[k] end
+	single(AL, {Name = "รอบ 1 (ช่วง ADMIN Weather)", Options = labels, Default = pickIndex(labels, labelOf[e.vote1], 1),
+		Callback = function(v) if keyOf[v] then e.vote1 = keyOf[v]; sv() end end}, "BFVote1")
+	single(AL, {Name = "รอบ 2 (หลังบอส)", Options = labels, Default = pickIndex(labels, labelOf[e.vote2], 2),
+		Callback = function(v) if keyOf[v] then e.vote2 = keyOf[v]; sv() end end}, "BFVote2")
+	AL:Label({Text = "ถ้าตัวที่เลือกไม่อยู่ในรอบนั้น จะเลือก Luck > Training > Gilded > Mutation"})
+end
+AL:Header({Text = "ยาช่วง Admin Abuse"})
+do
+	local labels, keyOf, def = {}, {}, {}
+	for _, x in ipairs(AA_POTIONS) do
+		labels[#labels + 1] = x.label; keyOf[x.label] = x.key
+		if table.find(e.aaPotions, x.key) then def[#def + 1] = x.label end
+	end
+	AL:Dropdown({Name = "ยาที่จะใช้ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = labels, Default = def,
+		Callback = function(v)
+			local on = {}
+			for k, x in pairs(type(v) == "table" and v or {}) do
+				local label = type(k) == "number" and x or (x and k)
+				if type(label) == "string" and keyOf[label] then on[#on + 1] = keyOf[label] end
+			end
+			e.aaPotions = on; sv()
+		end}, "BFAAPotions")
+	local WHEN = {weather = "เฉพาะ ADMIN Weather (แนะนำ)", all = "ตลอดงาน"}
+	single(AL, {Name = "ใช้ตอนไหน", Options = {WHEN.weather, WHEN.all}, Default = e.aaPotWhen == "all" and 2 or 1,
+		Callback = function(v) e.aaPotWhen = v == WHEN.all and "all" or "weather"; sv() end}, "BFAAPotWhen")
+	AL:Label({Text = "ยาอยู่ได้ 15 นาที ไม่ซ้อนตอนยาเดิมยังไม่หมด และไม่เปิดขวดใหม่ถ้าเหลือเวลาไม่ถึง 2 นาที"})
+end
+local potLbl = AL:Label({Text = "-"})
+AL:Header({Text = "ตายใน Spire"})
+AL:Toggle({Name = "ยอมแพ้เอง (ไม่กด Revive)", Default = e.aaGiveUp, Callback = function(v) e.aaGiveUp = v; sv() end}, "BFAAGiveUp")
+AL:Slider({Name = "รอกี่วินาทีก่อนยอมแพ้", Minimum = 5, Maximum = 60, Default = tonumber(e.aaGiveUpSec) or 12, Precision = 0,
+	DisplayMethod = "Value", Suffix = " วิ",
+	Callback = function(v) e.aaGiveUpSec = math.floor(tonumber(v) or 12); sv() end}, "BFAAGiveUpSec")
+
+local AR = AATab:Section({Side = "Right"})
+AR:Header({Text = "ตอนนี้"})
+local aaNowLbl = AR:Label({Text = "-"})
+AR:Header({Text = "ตารางงาน (เวลาเครื่อง)"})
+local aaPlanLbl = AR:Label({Text = "-"})
+AR:Label({Text = "Admin Crate แจกตอนท้ายให้ทุกคนที่ออนไลน์ เปิดกันหลุด AFK + Auto Reconnect ไว้ (แท็บ ตั้งค่า)"})
+
+local WL = WBTab:Section({Side = "Left"})
+WL:Header({Text = "World Boss (เปิดทุก 30 นาที)"})
+WL:Toggle({Name = "Auto World Boss (เข้าทุกรอบ)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "BFWorldBoss")
+WL:Toggle({Name = "เปิดการ์ดรางวัลเอง (World/Admin Boss)", Default = e.wbPick, Callback = function(v) e.wbPick = v; sv() end}, "BFWBPick")
+WL:Toggle({Name = "บอสจบ → กลับไป Train/Farm ต่อ", Default = e.wbBack, Callback = function(v) e.wbBack = v; sv() end}, "BFWBBack")
+WL:Label({Text = "ตอนบอสเปิดจะหยุด Train/Farm เข้าอารีน่า ยิงด้วยระบบของเกม + Auto Skill พอจบจะเปิดการ์ด 1 ใบแล้วกลับไปทำต่อ · Admin Boss ตอน Admin Abuse ใช้สวิตช์ในแท็บ Admin Abuse"})
+
+local WR = WBTab:Section({Side = "Right"})
+WR:Header({Text = "ตอนนี้"})
+local wbLbl = WR:Label({Text = "-"})
+
+local SL = SetTab:Section({Side = "Left"})
+SL:Header({Text = "รับรางวัลอะไรบ้าง"})
+do
+	local labels, keyOf, def = {}, {}, {}
+	for _, r in ipairs(REWARDS) do
+		labels[#labels + 1] = r.label; keyOf[r.label] = r.key
+		if not table.find(e.claimOff, r.key) then def[#def + 1] = r.label end
+	end
+	SL:Dropdown({Name = "รายการ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = labels, Default = def,
+		Callback = function(v)
+			local on = {}
+			for k, x in pairs(type(v) == "table" and v or {}) do
+				local label = type(k) == "number" and x or (x and k)
+				if type(label) == "string" and keyOf[label] then on[keyOf[label]] = true end
+			end
+			local off = {}
+			for _, r in ipairs(REWARDS) do if not on[r.key] then off[#off + 1] = r.key end end
+			e.claimOff = off; sv()
+		end}, "BFClaimWhat")
+end
+SL:Header({Text = "ปั้นตัว"})
+single(SL, {Name = "ขายของถึงระดับ (รวมระดับนี้)", Options = SELL_RARITIES, Default = pickIndex(SELL_RARITIES, e.sellUpTo, 1),
+	Callback = function(v) if type(v) == "string" then e.sellUpTo = v; sv() end end}, "BFSellUpTo")
+do
+	local eggs, labelOf, eggOf = {}, {}, {}
+	local P = State.pets
+	for id, egg in pairs(type(P) == "table" and type(P.eggs) == "table" and P.eggs or {}) do
+		if type(egg) == "table" and egg.open and (egg.price or 0) > 0 and (egg.currency == "coins" or egg.currency == "tokens") then
+			eggs[#eggs + 1] = {id = id, price = egg.price, cur = egg.currency, ok = egg.worldOk}
+		end
+	end
+	table.sort(eggs, function(a, b)
+		if a.cur ~= b.cur then return a.cur == "tokens" end
+		return a.price < b.price
+	end)
+	local labels = {}
+	local function short(n)
+		for _, u in ipairs({{1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do if n >= u[1] then return ("%g%s"):format(n / u[1], u[2]) end end
+		return tostring(n)
+	end
+	for _, x in ipairs(eggs) do
+		local label = ("%s · %s %s%s"):format(x.id, short(x.price), x.cur == "tokens" and "โทเคน" or "เหรียญ", x.ok and "" or " (โลกอื่น)")
+		labels[#labels + 1] = label; labelOf[x.id] = label; eggOf[label] = x.id
+	end
+	if #labels > 0 then
+		single(SL, {Name = "ไข่ที่จะฟัก", Options = labels, Default = pickIndex(labels, labelOf[e.egg], 1),
+			Callback = function(v) if eggOf[v] then e.egg = eggOf[v]; sv() end end}, "BFEgg")
+	end
+end
+SL:Dropdown({Name = "ยาที่จะใช้", Multi = true, Required = false, Options = {"gain", "luck"},
+	Default = type(e.potions) == "table" and e.potions or {"gain", "luck"},
+	Callback = function(v)
+		local on = {}
+		for k, x in pairs(type(v) == "table" and v or {}) do
+			local name = type(k) == "number" and x or (x and k)
+			if name == "gain" or name == "luck" then on[#on + 1] = name end
+		end
+		e.potions = on; sv()
+	end}, "BFPotions")
+local SR = SetTab:Section({Side = "Right"})
+SR:Header({Text = "ปุ่มลัด"})
+SR:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
+	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "BFToggleUI")
+SR:Header({Text = "กันหลุด"})
+SR:Toggle({Name = "กันหลุด AFK", Default = e.antiAfk, Callback = function(v) e.antiAfk = v; sv() end}, "BFAntiAfk")
+SR:Toggle({Name = "Auto Reconnect (โดนเตะ/เน็ตหลุด → เข้าใหม่ + รันสคริปต์ต่อ)", Default = e.autoRejoin, Callback = function(v) e.autoRejoin = v; sv() end}, "BFAutoRejoin")
+SR:Header({Text = "สคริปต์"})
+SR:Button({Name = "ปิดสคริปต์", Callback = function() pcall(function() Win:Unload() end) end})
+
+task.delay(0.3, function() pcall(function() Tab:Select() end) end)
+
+local function fmt(n)
+	n = tonumber(n) or 0
+	for _, u in ipairs({{1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do
+		if n >= u[1] then return ("%.2f%s"):format(n / u[1], u[2]) end
+	end
+	return tostring(math.floor(n))
+end
+
+task.spawn(function()
+	while alive() do
+		local p = State.profile
+		if type(p) == "table" then
+			local farmOn = false
+			pcall(function() farmOn = AF.on() end)
+			local bow = p.bow or {}
+			setText(statLbl, ("Admin Abuse: %s\nตอนนี้: %s\nเลเวล %d / %d (Rebirth %d%s)\nเหรียญ %s · ดาเมจ %s\nธนู: %s (%s)\nRebirth %d · รับรางวัล %d · เปลี่ยนของ %d"):format(
+				e.admin and aaStatus() or "ปิด",
+				busy() and "Spire/บอส"
+					or train.range and ("เทรน " .. train.range .. " x" .. tostring(Economy and Economy.Ranges[train.range] and Economy.Ranges[train.range].mult or "?"))
+					or farmOn and "Auto Farm" or "ว่าง",
+				p.level or 0, p.rebirthLevel or 0, p.rebirths or 0, p.canRebirth and " · พร้อม" or "",
+				fmt(p.coins), fmt(tonumber(State.damage) or p.damage),
+				tostring(bow.name or "-"), fmt(bow.power),
+				stats.rebirths, stats.claims, stats.equips))
+		end
+		setText(logLbl, #logs > 0 and table.concat(logs, "\n") or "-")
+		setText(aaNowLbl, e.admin and aaStatus() or "ปิดอยู่")
+		do
+			local open = RS:GetAttribute("StormOpen") == true
+			local st = RS:GetAttribute("StormState")
+			local nx = wbNextIn(); nx = nx and math.floor(nx)
+			local where = inArena() and (rewardUi() and rewardUi().Visible and "หน้ารางวัล" or "ในอารีน่า")
+				or open and (st == "fight" and "กำลังสู้ (เข้าได้)" or "เปิดแล้ว รอเริ่ม")
+				or nx and ("เปิดอีก %d:%02d"):format(nx // 60, nx % 60) or "-"
+			setText(wbLbl, ("Auto World Boss: %s\nบอส: %s\nเข้าไปแล้ว %d รอบ · เปิดการ์ด %d ใบ"):format(
+				e.worldBoss and "เปิด" or "ปิด", where, wb.enters, wb.picks))
+		end
+		if ready("aaPlanUi", 5) then
+			setText(aaPlanLbl, aaPlan())
+			local pp = type(State.profile) == "table" and type(State.profile.potions) == "table" and State.profile.potions or {}
+			local mp = type(State.mutations) == "table" and type(State.mutations.potion) == "table" and State.mutations.potion or {}
+			setText(potLbl, ("มีอยู่: Luck %d · Gain %d · Mutation %d"):format(pp.luck or 0, pp.gain or 0, tonumber(mp.held) or 0))
+		end
+		task.wait(0.5)
+	end
+	pcall(function() idleConn:Disconnect() end)
+end)
+
+pcall(function()
+	Win.onUnloaded(function() if getgenv().__BOWF == G then getgenv().__BOWF = G + 1 end end)
+end)
+-- read-only window for an outside watchdog (live tables, not copies)
+getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
+	mode = function() return busy() and "busy" or pickMode() end, phase = aaStatus}
+log("โหลดแล้ว")
