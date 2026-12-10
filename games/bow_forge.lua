@@ -1222,12 +1222,15 @@ local function dodgeTick()
 		return
 	end
 	local p = hrp.Position
-	if not dodge.at and hum.FloorMaterial ~= Enum.Material.Air then dodge.ground = p.Y end
-	local groundY = dodge.ground
-	if not groundY then
-		local c = RS:GetAttribute("StormArena")
-		groundY = typeof(c) == "Vector3" and c.Y + 1.5 or p.Y
+	-- only once the archer is physically in the arena: inArena() turns true at the gate while the game is still
+	-- carrying us there (gather), and gliding toward the arena from a stage 8000 studs away fights that trip
+	local c = RS:GetAttribute("StormArena")
+	if typeof(c) ~= "Vector3" or (Vector2.new(p.X, p.Z) - Vector2.new(c.X, c.Z)).Magnitude > 300 or math.abs(p.Y - c.Y) > 120 then
+		dodge.at, dodge.ground = nil, nil
+		return
 	end
+	if not dodge.at and hum.FloorMaterial ~= Enum.Material.Air then dodge.ground = p.Y end
+	local groundY = dodge.ground or c.Y + 1.5
 	local boss = arenaBoss()
 	if not boss then dodge.at = nil return end
 	local lookAt = Vector3.new(boss.x, groundY, boss.z)
