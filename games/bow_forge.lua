@@ -1395,17 +1395,37 @@ local function aaPlan()
 	return table.concat(out, "\n")
 end
 
--- push mode: keep the game's farm stage on the furthest stage reached inside the world we're in, so each new
--- stage it opens becomes the next farm stage (the damage-based auto pick stays far behind while hovering)
-local function pushTick(p)
-	if not (e.farmPush and e.farm) or busy() or not Dungeon then return end
-	local w = tonumber(p.world2At) or 1
-	local first, last = 1, 30
-	if not pcall(function() first, last = Dungeon.worldStages(w) end) then return end
-	local target = math.min(tonumber(p.furthest) or 0, last)
-	if target < first or (tonumber(p.farmStage) or 0) == target or not ready("farmPush", 5) then return end
-	p.farmStage = target
-	if send("FarmStage", target) then log(("ดันด่าน → ฟามด่าน %d"):format(target)) end
+-- push mode: the game's Auto Farm goal (Shared.AutoFarm.goal) only walks past the furthest stage when our damage
+-- meets the next stage's door (stages[i].shown), and otherwise travels back down: entering 46 with less damage
+-- than its door sent us straight back to 45. Hovering, the door number doesn't matter, so in push mode the goal
+-- is the stage after the furthest one reached (stages[i].reached, live; profile.furthest lags), inside the
+-- world we're in. A defeat still caps it the game's way (AutoFarm.defeat → capped): then the game decides.
+-- Combat calls AutoFarm.goal through the module table, so wrapping the field is enough; the original is kept in
+-- getgenv so a reload never wraps a wrapper.
+local AFS = opt(function() return require(RS.Shared.AutoFarm) end)
+if AFS and type(AFS.goal) == "function" then
+	local G0 = getgenv()
+	G0.__BOWF_AFGOAL = G0.__BOWF_AFGOAL or AFS.goal
+	local origGoal = G0.__BOWF_AFGOAL
+	AFS.goal = function(state, stages, dmg, furthest, rebirths, first, ...)
+		if alive() and e.farm and e.farmPush and type(stages) == "table" and Dungeon then
+			local ok, target = pcall(function()
+				local p = State.profile or {}
+				local wFirst, wLast = Dungeon.worldStages(tonumber(p.world2At) or 1)
+				if type(state) == "table" and AFS.capped(state, dmg, rebirths) then return nil end
+				local top = math.min(tonumber(furthest) or 0, wLast)
+				for i = wFirst, wLast do
+					if type(stages[i]) == "table" and stages[i].reached and i > top then top = i end
+				end
+				if top < wFirst then return nil end
+				local nxt = math.min(top + 1, wLast, #stages)
+				if type(stages[nxt]) == "table" and not stages[nxt].locked then return nxt end
+				return top
+			end)
+			if ok and type(target) == "number" then return target end
+		end
+		return origGoal(state, stages, dmg, furthest, rebirths, first, ...)
+	end
 end
 
 -- the game's Auto Click: GroupUi keeps its on/off in the first upvalue of GroupUi.autoClicking (the HUD button
@@ -1429,7 +1449,6 @@ task.spawn(function()
 		local p, L = State.profile, State.live
 		if type(p) == "table" then
 			pcall(farmTick)
-			pcall(pushTick, p)
 			pcall(clickTick)
 			pcall(rebirthTick, p)
 			pcall(bowTick, p)
@@ -1631,7 +1650,7 @@ do
 	local hereW = tonumber(p.world2At) or 1
 	local lastW = Dungeon and tonumber(Dungeon.LAST_WORLD) or 3
 	local AUTO_HERE = "อัตโนมัติ (โลกที่อยู่ตอนนี้ · ด่านสูงสุดที่ไหว)"
-	local PUSH = "ดันด่าน (ด่านไกลสุดที่ไปถึง · ใช้คู่กับลอย)"
+	local PUSH = "ดันด่าน (ไปด่านถัดจากไกลสุดเรื่อยๆ · ใช้คู่กับลอย)"
 	local options, pick = {AUTO_HERE, PUSH}, {[AUTO_HERE] = {w = 0, n = 0}, [PUSH] = {push = true}}
 	for w = 1, lastW do
 		local a = ("โลก %d · อัตโนมัติ"):format(w)
