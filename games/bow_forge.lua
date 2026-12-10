@@ -172,6 +172,11 @@ local MUT_TIERS = {
 	{tier = "void", label = "Void (Red Moon)"},
 	{tier = "admin", label = "Admin (ADMIN Weather)"},
 }
+-- the farm trigger also takes Loot Surge (kind "rain": x2 Surge Chests, no loot tier) under the key "surge"
+local FARM_WEATHERS = {}
+for _, x in ipairs(MUT_TIERS) do FARM_WEATHERS[#FARM_WEATHERS + 1] = x end
+FARM_WEATHERS[#FARM_WEATHERS + 1] = {tier = "surge", label = "Loot Surge (Surge Chest x2)"}
+local function weatherKey(kind, tier) return tier or (kind == "rain" and "surge") or nil end
 local function weatherNow()
 	if not WeatherS then return nil end
 	local ok, w = pcall(function() return WeatherS.weatherAt(WeatherS.now()) end)
@@ -187,7 +192,8 @@ local function farmMutOk()
 	local set = listSet(e.farmMuts)
 	if next(set) == nil then return nil end
 	local w = weatherNow()
-	return w ~= nil and w.tier ~= nil and set[w.tier] == true
+	local key = w and weatherKey(w.kind, w.tier)
+	return key ~= nil and set[key] == true
 end
 -- the next picked mutation weather on the fixed rotation (called weathers aren't known ahead)
 local function nextFarmMut()
@@ -200,7 +206,8 @@ local function nextFarmMut()
 		for i = 1, 24 do
 			local kind = WeatherS.kindOf(slot + i)
 			local def = WeatherS.Kinds[kind]
-			if def and def.tier and set[def.tier] then return {name = def.name, inSec = T.at + (slot + i) * T.every - now} end
+			local key = def and weatherKey(kind, def.tier)
+			if key and set[key] then return {name = def.name, inSec = T.at + (slot + i) * T.every - now} end
 		end
 	end)
 	return ok and res or nil
@@ -330,7 +337,7 @@ local function farmTick()
 	if mode ~= "farm" and e.farm and farmMutOk() == false and on then
 		pcall(AF.stop, "leave")
 		if ready("mutStop", 20) then
-			log("ไม่มีมิวเทชันที่เลือก → หยุดฟาม" .. (e.train and " ไป Auto Train" or " กลับแคมป์"))
+			log("สภาพอากาศที่เลือกหมดแล้ว → หยุดฟาม" .. (e.train and " ไป Auto Train" or " กลับแคมป์"))
 			task.delay(0.5, function()
 				local where = "other"
 				pcall(function() where = AF.where() end)
@@ -1489,9 +1496,9 @@ local function single(section, settings, flag)
 end
 
 -- multi dropdown over MUT_TIERS that stores a list of tier keys in e[key]
-local function mutMulti(section, name, key, flag)
+local function mutMulti(section, name, key, flag, list)
 	local labels, keyOf, def = {}, {}, {}
-	for _, x in ipairs(MUT_TIERS) do
+	for _, x in ipairs(list or MUT_TIERS) do
 		labels[#labels + 1] = x.label; keyOf[x.label] = x.tier
 		if table.find(type(e[key]) == "table" and e[key] or {}, x.tier) then def[#def + 1] = x.label end
 	end
@@ -1630,7 +1637,7 @@ do
 	end}, "BFFarmStage")
 	building = false
 end
-mutMulti(A, "ฟามเฉพาะตอนมีมิวเทชัน (ไม่เลือก = ฟามตลอด)", "farmMuts", "BFFarmMuts")
+mutMulti(A, "ฟามเฉพาะตอนสภาพอากาศ (ไม่เลือก = ฟามตลอด)", "farmMuts", "BFFarmMuts", FARM_WEATHERS)
 local mutLbl = A:Label({Text = "-"})
 A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มาก่อน)", Default = e.train, Callback = function(v)
 	e.train = v; sv()
@@ -1856,7 +1863,7 @@ task.spawn(function()
 			if next(listSet(e.farmMuts)) then
 				local ok = farmMutOk()
 				local nx = nextFarmMut()
-				txt ..= ok and "\nมิวเทชันที่เลือกมาแล้ว → ฟาม" or ("\nรอมิวเทชันที่เลือก" .. (nx and
+				txt ..= ok and "\nสภาพอากาศที่เลือกมาแล้ว → ฟาม" or ("\nรอสภาพอากาศที่เลือก" .. (nx and
 					(" · %s อีก %d นาที"):format(nx.name, math.floor(nx.inSec / 60)) or "") .. (e.train and " (ระหว่างนี้ Auto Train)" or ""))
 			end
 			setText(mutLbl, txt)
