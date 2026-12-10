@@ -66,7 +66,8 @@ local DEFAULTS = {
 	lootMuts = {},                 -- ...but always take these mutations (gilded/frozen/molten/void/admin)
 	lootChase = true,              -- fly over a wanted drop the server didn't hand over from afar (pickup 9 studs)
 	farmMuts = {},
-	farmPush = false,              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
+	farmPush = false,
+	autoClick = true,              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
 	claimOff = {},   -- reward keys switched off in Settings (new kinds default on)
 	antiAfk = true, autoRejoin = true,
 	-- everything that spends or sells starts OFF: the user turns these on themselves
@@ -1391,6 +1392,21 @@ local function pushTick(p)
 	if send("FarmStage", target) then log(("ดันด่าน → ฟามด่าน %d"):format(target)) end
 end
 
+-- the game's Auto Click: GroupUi keeps its on/off in the first upvalue of GroupUi.autoClicking (the HUD button
+-- just flips it; group members only). Its own pace (Config.Community.autoClickPace) is untouched.
+local GroupUi = opt(function() return require(Client.GroupUi) end)
+local function clickTick()
+	if not e.autoClick or not GroupUi or type(GroupUi.autoClicking) ~= "function" then return end
+	if plr:GetAttribute("GroupMember") ~= true then return end
+	if debug.getupvalue(GroupUi.autoClicking, 1) ~= false then return end
+	debug.setupvalue(GroupUi.autoClicking, 1, true)
+	pcall(function()
+		local btn = plr.PlayerGui.UI_HUD.Canvas.Safe.Bottom:FindFirstChild("AutoClick") or plr.PlayerGui.UI_HUD.Canvas.Safe.Stats.AutoClick
+		btn.OnOff.Text = "ON"
+	end)
+	if ready("autoClickLog", 30) then log("เปิด Auto Click ของเกมให้แล้ว") end
+end
+
 -- ------------------------------------------------------------------ main loop
 task.spawn(function()
 	while alive() do
@@ -1398,6 +1414,7 @@ task.spawn(function()
 		if type(p) == "table" then
 			pcall(farmTick)
 			pcall(pushTick, p)
+			pcall(clickTick)
 			pcall(rebirthTick, p)
 			pcall(bowTick, p)
 			pcall(armourTick, p)
@@ -1646,6 +1663,7 @@ end}, "BFTrain")
 A:Toggle({Name = "ลอยฟามบนหัวมอน (ตอน Auto Farm)", Default = e.hover, Callback = function(v) e.hover = v; sv() end}, "BFHover")
 A:Slider({Name = "ความสูงที่ลอย", Minimum = 8, Maximum = 40, Default = tonumber(e.hoverAlt) or 25, Precision = 0,
 	DisplayMethod = "Value", Suffix = " stud", Callback = function(v) e.hoverAlt = v; sv() end}, "BFHoverAlt")
+A:Toggle({Name = "Auto Click (เปิดปุ่ม Auto Click ของเกมค้างไว้)", Default = e.autoClick, Callback = function(v) e.autoClick = v; sv() end}, "BFAutoClick")
 A:Toggle({Name = "Auto Skill (ใช้สกิลทุกอันที่พร้อม)", Default = e.autoSkill, Callback = function(v) e.autoSkill = v; sv() end}, "BFAutoSkill")
 A:Toggle({Name = "กระเป๋าเต็ม → กลับฝาก แล้ววนกลับมาฟาม", Default = e.autoBank, Callback = function(v) e.autoBank = v; sv() end}, "BFAutoBank")
 A:Toggle({Name = "เก็บของทันที (Instant Loot)", Default = e.instantLoot, Callback = function(v) e.instantLoot = v; sv() end}, "BFInstantLoot")
