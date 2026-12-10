@@ -150,6 +150,12 @@ end
 -- isClimbing / inArena turn true: hold Auto Train / Auto Farm off for that window so they can't pull us back
 local holdUntil = 0
 local function hold(sec) holdUntil = math.max(holdUntil, os.clock() + sec) end
+-- a trip (World Boss gate, Rebirth at camp) owns the archer: the farm keeper must not start Auto Farm/Train
+-- again meanwhile (it used to, every 10 s, and the game's Auto Farm walked us straight back to the stage)
+local farmPauseUntil = 0
+local function pauseFarm(sec) farmPauseUntil = math.max(farmPauseUntil, os.clock() + sec) end
+local function releaseFarm() farmPauseUntil = 0 end
+local function stopFarm() pcall(function() if AF.on() then AF.stop() end end) end
 -- set by the busy watchdog when the game's Spire/arena flags are stuck on after the phase is over
 local staleFlags = false
 local function busy() return os.clock() < holdUntil or (not staleFlags and (climbing() or inArena())) end
@@ -260,7 +266,7 @@ end
 -- ------------------------------------------------------------------ Auto Farm keeper
 local farmForAA = false   -- Auto Farm was switched on only for the Admin Abuse run
 local function farmTick()
-	if busy() then return end
+	if busy() or os.clock() < farmPauseUntil then return end
 	local mode = pickMode()
 	if mode == "train" then trainTick() return end
 	train.range, train.world = nil, nil
@@ -506,12 +512,46 @@ hoverConn = RunService.Heartbeat:Connect(function()
 end)
 
 -- ------------------------------------------------------------------ Auto Rebirth
+-- profile.canRebirth / profile.level only refresh on a server profile push, so they lag (stayed false at the
+-- gate). The game's own button asks Economy.canRebirth(State.damage or profile.damage, rebirths) (level comes
+-- from damage) and the server wants us in camp (Shared.Guide rebirth.can: inCamp): so go home first.
+local reb = {tries = 0, at = 0, from = nil}
+local function rebirthReady(p)
+	if p.canRebirth then return true end
+	if not Economy or type(Economy.canRebirth) ~= "function" then return false end
+	local ok, r = pcall(Economy.canRebirth, State.damage or p.damage, tonumber(p.rebirths) or 0)
+	return ok and r == true
+end
 local function rebirthTick(p)
-	if not e.rebirth or not p.canRebirth or not ready("rebirth", 8) then return end
-	if send("Rebirth") then
+	if not e.rebirth then return end
+	local rb = tonumber(p.rebirths) or 0
+	if reb.from and rb > reb.from then   -- it went through
 		stats.rebirths += 1
-		log(("Rebirth → %d"):format((p.rebirths or 0) + 1))
+		log(("Rebirth → %d"):format(rb))
+		reb.from, reb.tries = nil, 0
+		releaseFarm()
+		return
 	end
+	if not rebirthReady(p) or busy() then return end
+	local where = "other"
+	pcall(function() where = AF.where() end)
+	if where == "stages" then
+		if ready("rebirthHome", 8) then
+			pauseFarm(25)
+			stopFarm()
+			log("พร้อม Rebirth → กลับแคมป์ก่อน")
+			task.delay(0.5, function() if alive() and Combat then pcall(Combat.warp, 0) end end)
+		end
+		return
+	end
+	if where ~= "camp" or not ready("rebirth", 8) then return end
+	if reb.tries >= 4 then
+		if ready("rebirthFail", 120) then log("Rebirth: เซิร์ฟไม่รับ 4 ครั้ง → พักไว้ 2 นาที") end
+		if os.clock() - reb.at > 120 then reb.tries = 0 end
+		return
+	end
+	pauseFarm(12)
+	if send("Rebirth") then reb.from, reb.tries, reb.at = rb, reb.tries + 1, os.clock() end
 end
 
 -- ------------------------------------------------------------------ Auto equip best
@@ -677,7 +717,6 @@ local function aaNow()
 	local ok, at = pcall(Events.aaAt, Events.now())
 	return ok and type(at) == "table" and at or nil
 end
-local function stopFarm() pcall(function() if AF.on() then AF.stop() end end) end
 
 local function voteRound(at)
 	local steps = type(at.def) == "table" and at.def.steps
@@ -845,24 +884,42 @@ end
 local function wbTick()
 	local open = RS:GetAttribute("StormOpen") == true
 	local at = aaNow()
-	if not (e.worldBoss and open and StormUi) or (at and at.boss) then return end   -- Admin Boss is aaTick's
 	local stamp = RS:GetAttribute("StormAt")
-	if wb.enteredFor == stamp or os.clock() - wb.lastEnter < 12 * 60 then return end   -- once per opening
-	if busy() or not ready("wbEnter", 10) then return end
-	local where = "other"
-	pcall(function() where = AF.where() end)
-	stopFarm()
-	if where == "stages" then   -- the gate is a camp thing: go home first, enter next tick
-		hold(4)
-		pcall(Combat.warp, 0)
+	if wb.going then
+		-- on the way: farm stays paused until we're in the arena (or give up after 75 s)
+		if inArena() then
+			wb.fought, wb.fightAt, wb.lastEnter, wb.enteredFor = true, os.clock(), os.clock(), wb.going.stamp
+			wb.enters += 1
+			wb.going = nil
+			releaseFarm()
+			log("เข้า World Boss แล้ว")
+			return
+		end
+		if not open or os.clock() - wb.going.t0 > 75 then
+			log(open and "เข้า World Boss ไม่ทัน (75 วิ) → ฟามต่อ" or "World Boss ปิดรับก่อนเข้า → ฟามต่อ")
+			wb.enteredFor, wb.going = wb.going.stamp, nil
+			releaseFarm()
+			return
+		end
+		pauseFarm(10)
+		stopFarm()
+		local where = "other"
+		pcall(function() where = AF.where() end)
+		if where == "stages" then
+			if ready("wbWarp", 6) then pcall(Combat.warp, 0) end
+		elseif where == "camp" and ready("wbEnter", 6) then
+			hold(6)
+			pcall(StormUi.enter)
+		end
 		return
 	end
-	hold(20)
-	if pcall(StormUi.enter) then
-		wb.fought, wb.fightAt, wb.lastEnter, wb.enteredFor = true, os.clock(), os.clock(), stamp
-		wb.enters += 1
-		log("เข้า World Boss")
-	end
+	if not (e.worldBoss and open and StormUi) or (at and at.boss) then return end   -- Admin Boss is aaTick's
+	if wb.enteredFor == stamp or os.clock() - wb.lastEnter < 12 * 60 then return end   -- once per opening
+	if busy() then return end
+	wb.going = {stamp = stamp, t0 = os.clock()}
+	pauseFarm(10)
+	stopFarm()
+	log("World Boss เปิด → ไปตี")
 end
 
 -- after either boss: the game walks us home on its own once we've picked; this only covers the cases where it
