@@ -216,7 +216,13 @@ local function nextFarmMut()
 end
 -- set by the busy watchdog when the game's Spire/arena flags are stuck on after the phase is over
 local staleFlags = false
-local function busy() return os.clock() < holdUntil or (not staleFlags and (climbing() or inArena())) end
+-- a Raid run: the game's Auto Farm reports "arena" there (not a Spire climb, not the World Boss arena)
+local function inRaid()
+	local w
+	pcall(function() w = AF.where() end)
+	return w == "arena" and not climbing() and not inArena()
+end
+local function busy() return os.clock() < holdUntil or (not staleFlags and (climbing() or inArena() or inRaid())) end
 
 -- ------------------------------------------------------------------ Auto Train
 -- Standing on a range's Stand part makes the game's own combat loop train there (Combat: train(range),
@@ -452,14 +458,17 @@ local function hoverTick()
 	local r0 = chr and chr:FindFirstChild("HumanoidRootPart")
 	if not was and h0 and r0 and h0.FloorMaterial ~= Enum.Material.Air then hover.ground = r0.Position.Y end
 	if not e.hover then hover.ground = nil return end
-	-- towers (Spire / Admin Spire / Pagoda / Tide climbs): Combat's run has no stage list there, only the arena
-	-- centre (run.center, the archer stands ~3.3 above it); not the World Boss arena, the dodger owns that
+	-- towers (Spire / Admin Spire / Pagoda / Tide climbs) and Raids: Combat's run has no stage list there, only
+	-- the arena centre (run.center; the archer stands 3-5 above it). In a Raid run.fighting stays false, so there
+	-- it's "live mobs around the centre". Not the World Boss arena: the dodger owns that.
 	local tower = e.hoverTower and climbing() and not inArena()
+	local raid = e.hoverTower and not tower and inRaid()
 	local run = fightRun()
-	local floorY
-	if tower then
-		if not run or not run.fighting or typeof(run.center) ~= "Vector3" then return end
-		floorY = run.center.Y + 3.3
+	local floorY, nearC
+	if tower or raid then
+		if not run or typeof(run.center) ~= "Vector3" or (tower and not run.fighting) then return end
+		floorY = run.center.Y + (tower and 3.3 or 5)
+		nearC = run.center
 	else
 		if busy() then hover.ground = nil return end
 		local on, where = false, nil
@@ -471,6 +480,13 @@ local function hoverTick()
 	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 	if not hrp or not hum or hum.Health <= 0 then return end
 	local mobs = liveMobs()
+	if nearC then
+		local kept = {}
+		for _, m in ipairs(mobs) do
+			if (m.x - nearC.X) ^ 2 + (m.z - nearC.Z) ^ 2 <= 300 * 300 then kept[#kept + 1] = m end
+		end
+		mobs = kept
+	end
 	if #mobs == 0 then return end
 	hover.at = hoverSpot(hrp, mobs, floorY)
 end
@@ -1696,7 +1712,7 @@ A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มา�
 	if not v then train.range = nil end
 end}, "BFTrain")
 A:Toggle({Name = "ลอยฟามบนหัวมอน (ตอน Auto Farm)", Default = e.hover, Callback = function(v) e.hover = v; sv() end}, "BFHover")
-A:Toggle({Name = "ลอยในหอคอยด้วย (Spire / Pagoda / Tide)", Default = e.hoverTower, Callback = function(v) e.hoverTower = v; sv() end}, "BFHoverTower")
+A:Toggle({Name = "ลอยในหอคอย / Raid ด้วย (Spire / Pagoda / Tide / Raid)", Default = e.hoverTower, Callback = function(v) e.hoverTower = v; sv() end}, "BFHoverTower")
 A:Slider({Name = "ความสูงที่ลอย", Minimum = 8, Maximum = 40, Default = tonumber(e.hoverAlt) or 25, Precision = 0,
 	DisplayMethod = "Value", Suffix = " stud", Callback = function(v) e.hoverAlt = v; sv() end}, "BFHoverAlt")
 A:Toggle({Name = "Auto Click (เปิดปุ่ม Auto Click ของเกมค้างไว้)", Default = e.autoClick, Callback = function(v) e.autoClick = v; sv() end}, "BFAutoClick")
