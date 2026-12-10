@@ -1220,49 +1220,113 @@ A:Toggle({Name = "Auto Farm (คุม Auto Farm ของเกม)", Default =
 	if not v then pcall(function() if AF.on() then AF.stop("leave") end end) end
 end}, "BFFarm")
 -- farm stage: the game's own setting (Settings → Auto Farm start; Cmd "FarmStage", n, 0 = auto: the highest
--- stage your damage meets). It lives in profile.farmStage on the server, so this dropdown just mirrors it.
-do
-	local p = State.profile or {}
-	local Dungeon = opt(function() return require(RS.Shared.Dungeon) end)
-	local first, last = 1, Dungeon and Dungeon.WORLD1_LAST or 30
-	if Dungeon and (p.world2At == 2 or p.world2At == 3) then
-		pcall(function() first, last = Dungeon.worldStages(p.world2At) end)
+-- stage your damage meets), kept in profile.farmStage on the server. It only counts inside the world you're at
+-- (profile.world2At; Dungeon.WORLDS: W1 1-30, W2 31-54, W3 55-78), so a stage in another world first sails
+-- there: Cmd "Sail", w (WorldsUi: open once furthest ≥ the previous world's last stage and Soon.opens(w) has
+-- passed; all three camps are in this same place, no teleport).
+local Dungeon = opt(function() return require(RS.Shared.Dungeon) end)
+local Soon = opt(function() return require(RS.Shared.Soon) end)
+local function worldOfStage(n)
+	if not Dungeon then return 1 end
+	local ok, w = pcall(Dungeon.worldOf, n)
+	return ok and tonumber(w) or 1
+end
+local function canSail(w)
+	local p = State.profile
+	if not (p and Dungeon) then return false, "ยังโหลดโปรไฟล์ไม่เสร็จ" end
+	if w <= 1 then return true end
+	local okO, opens = pcall(function() return Soon.opens(w) end)
+	if okO and type(opens) == "number" and opens > (Events and Events.now() or 0) then return false, "โลก " .. w .. " ยังไม่เปิด" end
+	local _, prevLast = Dungeon.worldStages(w - 1)
+	if (tonumber(p.furthest) or 0) < prevLast then
+		return false, ("ต้องผ่านด่าน %d ก่อนถึงจะไปโลก %d ได้"):format(prevLast, w)
 	end
+	return true
+end
+local sailing = false
+local function goFarmStage(w, n)   -- n = 0: auto inside world w
+	if sailing then log("กำลังย้ายโลกอยู่ รอแป๊บ") return end
+	local p = State.profile
+	if not p then return end
+	if n > 0 and n > (tonumber(p.furthest) or 0) then
+		log(("ยังไปไม่ถึงด่าน %d (ไกลสุดตอนนี้ด่าน %s) → ไม่เปลี่ยน"):format(n, tostring(p.furthest)))
+		return
+	end
+	local function setStage()
+		local prof = State.profile
+		if not prof then return end
+		prof.farmStage = n ~= 0 and n or nil
+		if send("FarmStage", n) then
+			log(n == 0 and ("ด่านฟาม: อัตโนมัติ (โลก %d)"):format(w) or ("ด่านฟาม: %d (โลก %d)"):format(n, w))
+		end
+	end
+	if (tonumber(p.world2At) or 1) == w then setStage() return end
+	local ok, why = canSail(w)
+	if not ok then log("ไปโลก " .. w .. " ไม่ได้: " .. tostring(why)) return end
+	sailing = true
+	task.spawn(function()
+		hold(25)
+		pcall(function() if AF.on() then AF.stop("leave") end end)
+		local where = "other"
+		pcall(function() where = AF.where() end)
+		if where == "stages" and Combat then pcall(Combat.warp, 0); task.wait(4) end
+		log(("ย้ายไปโลก %d (นั่งเรือ)"):format(w))
+		send("Sail", w)
+		local t0 = os.clock()
+		while alive() and os.clock() - t0 < 20 and (tonumber((State.profile or {}).world2At) or 1) ~= w do task.wait(0.5) end
+		if (tonumber((State.profile or {}).world2At) or 1) == w then
+			task.wait(2)
+			setStage()
+		else
+			log(("ย้ายไปโลก %d ไม่สำเร็จ (เซิร์ฟไม่ตอบ)"):format(w))
+		end
+		holdUntil = 0
+		sailing = false
+	end)
+end
+do
 	local run = fightRun()
 	local stages = run and type(run.stages) == "table" and run.stages or {}
 	local function short(n)
 		n = tonumber(n) or 0
-		for _, u in ipairs({{1e18, "Qi"}, {1e15, "Qa"}, {1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do
+		for _, u in ipairs({{1e33, "Dc"}, {1e30, "No"}, {1e27, "Oc"}, {1e24, "Sp"}, {1e21, "Sx"}, {1e18, "Qi"},
+			{1e15, "Qa"}, {1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do
 			if n >= u[1] then return ("%.3g%s"):format(n / u[1], u[2]) end
 		end
 		return tostring(math.floor(n))
 	end
-	local AUTO = "อัตโนมัติ (ด่านสูงสุดที่ดาเมจไหว)"
-	local options, stageOf = {AUTO}, {[AUTO] = 0}
-	for i = first, last do
-		local st = stages[i]
-		local label = ("%d · %s (%s)"):format(i, st and st.name or "?", short(st and (st.shown or st.rec)))
-		options[#options + 1] = label
-		stageOf[label] = i
+	local p = State.profile or {}
+	local hereW = tonumber(p.world2At) or 1
+	local lastW = Dungeon and tonumber(Dungeon.LAST_WORLD) or 3
+	local AUTO_HERE = "อัตโนมัติ (โลกที่อยู่ตอนนี้ · ด่านสูงสุดที่ไหว)"
+	local options, pick = {AUTO_HERE}, {[AUTO_HERE] = {w = 0, n = 0}}
+	for w = 1, lastW do
+		local a = ("โลก %d · อัตโนมัติ"):format(w)
+		options[#options + 1] = a
+		pick[a] = {w = w, n = 0}
+	end
+	for w = 1, lastW do
+		local first, last = w == 1 and 1 or 31, w == 1 and 30 or 54
+		if Dungeon then pcall(function() first, last = Dungeon.worldStages(w) end) end
+		for i = first, last do
+			local st = stages[i]
+			local label = ("W%d · %d %s (%s)"):format(w, i, st and st.name or "?", short(st and (st.shown or st.rec)))
+			options[#options + 1] = label
+			pick[label] = {w = w, n = i}
+		end
 	end
 	local cur = tonumber(p.farmStage) or 0
 	local def = 1
-	for idx, label in ipairs(options) do if stageOf[label] == cur then def = idx end end
+	if cur > 0 then
+		for idx, label in ipairs(options) do if pick[label].n == cur then def = idx end end
+	end
 	local building = true   -- MacLib may poke options while it builds the list: never send then
-	single(A, {Name = "ด่านที่ฟาม", Options = options, Default = def, Callback = function(v)
+	single(A, {Name = "ด่านที่ฟาม (โลก 1-3)", Options = options, Default = def, Callback = function(v)
 		if building then return end
-		local n = stageOf[v]
-		local prof = State.profile
-		if n == nil or not prof then return end
-		if n > 0 and n > (tonumber(prof.furthest) or 0) then
-			log(("ยังไปไม่ถึงด่าน %d (ไกลสุดตอนนี้ด่าน %s) → ไม่เปลี่ยน"):format(n, tostring(prof.furthest)))
-			return
-		end
-		if (tonumber(prof.farmStage) or 0) == n then return end
-		prof.farmStage = n ~= 0 and n or nil
-		if send("FarmStage", n) then
-			log(n == 0 and "ด่านฟาม: อัตโนมัติ" or ("ด่านฟาม: %d"):format(n))
-		end
+		local x = pick[v]
+		if not x then return end
+		local w = x.w == 0 and (tonumber((State.profile or {}).world2At) or hereW) or x.w
+		goFarmStage(w, x.n)
 	end}, "BFFarmStage")
 	building = false
 end
