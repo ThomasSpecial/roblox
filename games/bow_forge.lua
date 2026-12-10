@@ -67,7 +67,8 @@ local DEFAULTS = {
 	lootChase = true,              -- fly over a wanted drop the server didn't hand over from afar (pickup 9 studs)
 	farmMuts = {},
 	farmPush = false,
-	autoClick = true,              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
+	autoClick = true,
+	hoverTower = true,             -- also float over the pack inside towers (Spire / Pagoda / Tide)              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
 	claimOff = {},   -- reward keys switched off in Settings (new kinds default on)
 	antiAfk = true, autoRejoin = true,
 	-- everything that spends or sells starts OFF: the user turns these on themselves
@@ -423,7 +424,7 @@ local function stageFloor(run, x, z)
 	return st and tonumber(st.y) and st.y + 3.5 or nil
 end
 -- the spot over the pack: centre of the live mobs within 30 studs of the one nearest to us
-local function hoverSpot(hrp, mobs)
+local function hoverSpot(hrp, mobs, floorY)
 	local p = hrp.Position
 	local near, nd
 	for _, m in ipairs(mobs) do
@@ -439,7 +440,7 @@ local function hoverSpot(hrp, mobs)
 	end
 	-- mob floorY is in the mob sim's own frame (606 where the archer stands at 631), so measure height
 	-- from where the archer last stood on the stage floor instead
-	local floor = stageFloor(fightRun(), sx / n, sz / n) or hover.ground or p.Y
+	local floor = floorY or stageFloor(fightRun(), sx / n, sz / n) or hover.ground or p.Y
 	return Vector3.new(sx / n, floor + (tonumber(e.hoverAlt) or 25), sz / n)
 end
 local function hoverTick()
@@ -450,18 +451,28 @@ local function hoverTick()
 	local h0 = chr and chr:FindFirstChildOfClass("Humanoid")
 	local r0 = chr and chr:FindFirstChild("HumanoidRootPart")
 	if not was and h0 and r0 and h0.FloorMaterial ~= Enum.Material.Air then hover.ground = r0.Position.Y end
-	if not e.hover or busy() then hover.ground = nil return end
-	local on, where = false, nil
-	pcall(function() on = AF.on(); where = AF.where() end)
-	if not on or where ~= "stages" then return end
+	if not e.hover then hover.ground = nil return end
+	-- towers (Spire / Admin Spire / Pagoda / Tide climbs): Combat's run has no stage list there, only the arena
+	-- centre (run.center, the archer stands ~3.3 above it); not the World Boss arena, the dodger owns that
+	local tower = e.hoverTower and climbing() and not inArena()
 	local run = fightRun()
-	if not run or not run.fighting then return end
+	local floorY
+	if tower then
+		if not run or not run.fighting or typeof(run.center) ~= "Vector3" then return end
+		floorY = run.center.Y + 3.3
+	else
+		if busy() then hover.ground = nil return end
+		local on, where = false, nil
+		pcall(function() on = AF.on(); where = AF.where() end)
+		if not on or where ~= "stages" then return end
+		if not run or not run.fighting then return end
+	end
 	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
 	local hum = plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
 	if not hrp or not hum or hum.Health <= 0 then return end
 	local mobs = liveMobs()
 	if #mobs == 0 then return end
-	hover.at = hoverSpot(hrp, mobs)
+	hover.at = hoverSpot(hrp, mobs, floorY)
 end
 local function skillTick()
 	if not e.autoSkill or not HudMod or type(HudMod.ready) ~= "function" or type(HudMod.onAbility) ~= "function" then return end
@@ -1306,7 +1317,9 @@ local function bwTick()
 	local phaseLive = at and (at.portal ~= nil or at.boss ~= nil) or ((RS:GetAttribute("StormOpen") == true or RS:GetAttribute("StormState") == "fight") and (aa.fought or wb.fought))
 	local still = now - bw.movedAt
 	local busyFor = now - bw.since
-	local stuckNow = (not phaseLive and still >= 90 and busyFor >= 90) or (busyFor >= 15 * 60 and still >= 90)
+	local run = fightRun()
+	local fightingNow = run and run.fighting and #liveMobs() > 0
+	local stuckNow = not fightingNow and ((not phaseLive and still >= 90 and busyFor >= 90) or (busyFor >= 15 * 60 and still >= 90))
 	if not stuckNow or now < bw.nextTry then return end
 	local whereNow = "other"
 	pcall(function() whereNow = AF.where() end)
@@ -1661,6 +1674,7 @@ A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มา�
 	if not v then train.range = nil end
 end}, "BFTrain")
 A:Toggle({Name = "ลอยฟามบนหัวมอน (ตอน Auto Farm)", Default = e.hover, Callback = function(v) e.hover = v; sv() end}, "BFHover")
+A:Toggle({Name = "ลอยในหอคอยด้วย (Spire / Pagoda / Tide)", Default = e.hoverTower, Callback = function(v) e.hoverTower = v; sv() end}, "BFHoverTower")
 A:Slider({Name = "ความสูงที่ลอย", Minimum = 8, Maximum = 40, Default = tonumber(e.hoverAlt) or 25, Precision = 0,
 	DisplayMethod = "Value", Suffix = " stud", Callback = function(v) e.hoverAlt = v; sv() end}, "BFHoverAlt")
 A:Toggle({Name = "Auto Click (เปิดปุ่ม Auto Click ของเกมค้างไว้)", Default = e.autoClick, Callback = function(v) e.autoClick = v; sv() end}, "BFAutoClick")
