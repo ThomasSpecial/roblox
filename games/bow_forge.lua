@@ -412,20 +412,44 @@ local function lootTable()
 	local t = debug.getupvalue(LootC.anyLeft, 1)
 	return type(t) == "table" and t or nil
 end
+-- best first: when the bag has fewer free slots than there are drops, the rarest ones (Craft.Rarity[r].index,
+-- Common 1 .. Primordial 33) are asked for first; same rarity → the better mutation (item key "<base>@<mutation>",
+-- Shared.MutationKeys.rank: plain 0, gilded 1 .. void 4 ..)
+local CraftS = opt(function() return require(RS.Shared.Craft) end)
+local MutKeys = opt(function() return require(RS.Shared.MutationKeys) end)
+local function dropRank(d)
+	local def = type(d.def) == "table" and d.def or nil
+	local r = def and CraftS and CraftS.Rarity and CraftS.Rarity[def.rarity]
+	local rank = type(r) == "table" and tonumber(r.index) or 0
+	local mut = 0
+	if type(d.item) == "string" and MutKeys then
+		local ok, v = pcall(MutKeys.rank, d.item)
+		mut = ok and tonumber(v) or 0
+	end
+	return rank * 100 + math.clamp(mut, 0, 99)
+end
 local function lootTick()
 	if not e.instantLoot then return end
 	local drops = lootTable()
 	if not drops or next(drops) == nil then return end
 	local n, size = bagCount()
 	local room = (n and size) and (size - n) or 99
+	if room <= 0 then return end
 	local now = os.clock()
+	local ready_ = {}
 	for id, d in pairs(drops) do
-		if room <= 0 then break end
 		if type(d) == "table" and (d.t or 0) >= 0.45 and now - (d.asked or 0) > 0.6 then
-			d.asked = now
-			send("Collect", d.id or id, false)
-			room -= 1
+			ready_[#ready_ + 1] = {id = d.id or id, d = d, rank = dropRank(d)}
 		end
+	end
+	table.sort(ready_, function(a, b)
+		if a.rank ~= b.rank then return a.rank > b.rank end
+		return (a.d.t or 0) > (b.d.t or 0)   -- same worth: the one that's been lying there longest
+	end)
+	for i = 1, math.min(room, #ready_) do
+		local x = ready_[i]
+		x.d.asked = now
+		send("Collect", x.id, false)
 	end
 end
 local hoverConn
