@@ -68,7 +68,9 @@ local DEFAULTS = {
 	farmMuts = {},
 	farmPush = false,
 	autoClick = true,
-	hoverTower = true,             -- also float over the pack inside towers (Spire / Pagoda / Tide)              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
+	hoverTower = true,
+	wxPot = false,                 -- drink picked potions while a picked farm weather is up, pause them when it ends
+	wxPots = {},                   -- gain (Damage) / luck / mutation             -- also float over the pack inside towers (Spire / Pagoda / Tide)              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
 	claimOff = {},   -- reward keys switched off in Settings (new kinds default on)
 	antiAfk = true, autoRejoin = true,
 	-- everything that spends or sells starts OFF: the user turns these on themselves
@@ -886,15 +888,39 @@ local function sellTick(p)
 	if next(p.storage) then send("SellUpTo", cap) end
 end
 
+-- a potion's state (profile.boosts[kind]: {untilTime} running, {paused = seconds left} paused; Hud/ShopUi
+-- "Pause"/"Resume" both send Cmd("PotionPause", kind), a toggle). Mutation Potions are held in
+-- State.mutations.potion.held and drunk with Cmd("MutationPotionUse").
+local POT_LABEL = {gain = "Damage", luck = "Luck", mutation = "Mutation"}
+local function potState(p, kind)
+	local b = type(p.boosts) == "table" and p.boosts[kind] or nil
+	if type(b) ~= "table" then return "none", 0 end
+	if type(b.paused) == "number" then return b.paused >= 1 and "paused" or "none", b.paused end
+	local left = (tonumber(b.untilTime) or 0) - workspace:GetServerTimeNow()
+	return left > 1 and "running" or "none", left
+end
+local function potHeld(p, kind)
+	if kind == "mutation" then
+		local m = type(State.mutations) == "table" and type(State.mutations.potion) == "table" and State.mutations.potion
+		return m and tonumber(m.held) or 0
+	end
+	return type(p.potions) == "table" and tonumber(p.potions[kind]) or 0
+end
+local function drinkPot(kind)
+	if kind == "mutation" then return send("MutationPotionUse") end
+	return send("UsePotion", kind)
+end
 local function potionTick(p)
 	if not e.potion or type(p.potions) ~= "table" then return end
-	local now = workspace:GetServerTimeNow()
-	local boosts = type(p.boosts) == "table" and p.boosts or {}
+	local wx = e.wxPot and listSet(e.wxPots) or {}
 	for _, kind in ipairs(e.potions) do
-		local b = boosts[kind]
-		local active = type(b) == "table" and (b.untilTime or 0) > now + 5
-		if not active and (p.potions[kind] or 0) > 0 and ready("pot" .. kind, 10) and send("UsePotion", kind) then
-			log(("ใช้ยา %s (เหลือ %d)"):format(kind, p.potions[kind] - 1))
+		if not wx[kind] then   -- picked for weather potions: that one owns it
+			local st = potState(p, kind)
+			if st == "paused" then
+				if ready("potResume" .. kind, 10) and send("PotionPause", kind) then log(("เล่นยา %s ต่อ (ที่หยุดไว้)"):format(POT_LABEL[kind] or kind)) end
+			elseif st == "none" and potHeld(p, kind) > 0 and ready("pot" .. kind, 10) and send("UsePotion", kind) then
+				log(("ใช้ยา %s (เหลือ %d)"):format(kind, potHeld(p, kind) - 1))
+			end
 		end
 	end
 end
@@ -969,6 +995,11 @@ local function aaPotionTick(at)
 			end
 		else
 			local b = type(p.boosts) == "table" and p.boosts[kind]
+			if type(b) == "table" and type(b.paused) == "number" and b.paused >= 1 then
+				-- paused (by the weather potions or by hand): resume it rather than open a new bottle
+				if ready("aaPot" .. kind, 10) and send("PotionPause", kind) then log(("Admin Abuse: เล่นยา %s ต่อ"):format(kind)) end
+				continue
+			end
 			local active = type(b) == "table" and (b.untilTime or 0) > now + 5
 			local held = type(p.potions) == "table" and p.potions[kind] or 0
 			if not active and held > 0 and ready("aaPot" .. kind, 10) and send("UsePotion", kind) then
@@ -1444,6 +1475,31 @@ if AFS and type(AFS.goal) == "function" then
 	end
 end
 
+-- weather potions: while a picked farm weather (e.farmMuts) is up, keep the picked potions running (resume a
+-- paused one first, drink a new one only when none is left); when it ends, pause them so the time left waits
+-- for the next one. Admin Abuse runs its own potions, so hands off while a run is live.
+local function wxPotTick(p)
+	if not e.wxPot then return end
+	local kinds = type(e.wxPots) == "table" and e.wxPots or {}
+	if #kinds == 0 then return end
+	if e.admin and aaNow() then return end
+	local on = farmMutOk()
+	if on == nil then return end   -- no weather picked: nothing to follow
+	for _, kind in ipairs(kinds) do
+		local st = potState(p, kind)
+		if on then
+			if st == "paused" then
+				if ready("wxPot" .. kind, 4) and send("PotionPause", kind) then log(("สภาพอากาศมา → เล่นยา %s ต่อ"):format(POT_LABEL[kind] or kind)) end
+			elseif st == "none" and potHeld(p, kind) > 0 then
+				-- one bottle per minute at most: the boost shows up in the profile a moment after drinking
+				if ready("wxPot" .. kind, 6) and ready("wxDrink" .. kind, 60) and drinkPot(kind) then log(("สภาพอากาศมา → ใช้ยา %s (เหลือ %d)"):format(POT_LABEL[kind] or kind, potHeld(p, kind) - 1)) end
+			end
+		elseif st == "running" and ready("wxPot" .. kind, 4) and send("PotionPause", kind) then
+			log(("สภาพอากาศหมด → หยุดยา %s ไว้"):format(POT_LABEL[kind] or kind))
+		end
+	end
+end
+
 -- the game's Auto Click: GroupUi keeps its on/off in the first upvalue of GroupUi.autoClicking (the HUD button
 -- just flips it; group members only). Its own pace (Config.Community.autoClickPace) is untouched.
 local GroupUi = opt(function() return require(Client.GroupUi) end)
@@ -1466,6 +1522,7 @@ task.spawn(function()
 		if type(p) == "table" then
 			pcall(farmTick)
 			pcall(clickTick)
+			pcall(wxPotTick, p)
 			pcall(rebirthTick, p)
 			pcall(bowTick, p)
 			pcall(armourTick, p)
@@ -1707,6 +1764,12 @@ do
 end
 mutMulti(A, "ฟามเฉพาะตอนสภาพอากาศ (ไม่เลือก = ฟามตลอด)", "farmMuts", "BFFarmMuts", FARM_WEATHERS)
 local mutLbl = A:Label({Text = "-"})
+A:Toggle({Name = "ใช้ยาตอนสภาพอากาศที่เลือกมา (หมดแล้วหยุดยาไว้)", Default = e.wxPot, Callback = function(v) e.wxPot = v; sv() end}, "BFWxPot")
+mutMulti(A, "ยาที่ใช้ตอนนั้น", "wxPots", "BFWxPots", {
+	{tier = "gain", label = "Damage Potion (2x Damage)"},
+	{tier = "luck", label = "Luck Potion (2x Luck)"},
+	{tier = "mutation", label = "Mutation Potion"},
+})
 A:Toggle({Name = "Auto Train (สนามดีสุด · Admin Abuse มาก่อน)", Default = e.train, Callback = function(v)
 	e.train = v; sv()
 	if not v then train.range = nil end
