@@ -76,6 +76,8 @@ local DEFAULTS = {
 	worldBoss = false,                      -- Auto World Boss: go in every opening (every 30 min)
 	wbPick = true,                          -- turn a reward card after any boss (free)
 	wbBack = true,                          -- World Boss over -> back to Auto Train/Farm
+	wbDodge = true,                         -- in a boss arena: keep out of every telegraph, get into whiteout shelters
+	wbHover = true,                         -- ...and float (hoverAlt) over the ring around the boss while dodging
 	aaFarm = true,                          -- keep the game's Auto Farm on for the whole run (ADMIN weather loot)
 	aaGiveUp = true, aaGiveUpSec = 12,      -- downed in the Spire: give up after N s (Revive is never pressed)
 	aaBack = true,                          -- after the Spire / boss results, go back and keep farming
@@ -864,6 +866,147 @@ local function arenaTick()
 	end
 end
 
+-- ------------------------------------------------------------------ Boss dodge (World Boss / Admin Boss arena)
+-- Every boss attack is announced on Remotes.Evt as ("Tele", {move, kind, x, z, r | x2, z2, w, dur, last}) before
+-- it lands (Client.StormFx / WinterBossFx draw them): kind "circle" = disc of radius r at (x, z), "line" = strip of
+-- width w from (x, z) to (x2, z2), "safe" = a whiteout shelter (FrostWhiteout: everyone OUTSIDE every shelter
+-- is hit when the fuse runs out), "pose"/"roar" = animation only. StormField keeps burning `last` s after it lands.
+-- While we're in the arena: float over a ring around the boss inside bow range (like the stage hover), pick the
+-- spot no live telegraph covers, and drop into the nearest shelter for a whiteout.
+local dodge = {hz = {}, safe = {}, at = nil, ground = nil, conn = nil, evConn = nil}
+local DODGE_PAD = 4
+local function onTeleEvt(t)
+	if type(t) ~= "table" or not (tonumber(t.x) and tonumber(t.z)) then return end
+	local now = os.clock()
+	local dur = tonumber(t.dur) or 1
+	if t.kind == "safe" then
+		dodge.safe[#dodge.safe + 1] = {x = t.x, z = t.z, r = tonumber(t.r) or 9, untilT = now + dur + 0.6}
+	elseif t.kind == "circle" then
+		dodge.hz[#dodge.hz + 1] = {kind = "circle", x = t.x, z = t.z, r = tonumber(t.r) or 8,
+			untilT = now + dur + 0.5 + (tonumber(t.last) or 0)}
+	elseif t.kind == "line" and tonumber(t.x2) and tonumber(t.z2) then
+		dodge.hz[#dodge.hz + 1] = {kind = "line", x = t.x, z = t.z, x2 = t.x2, z2 = t.z2, w = tonumber(t.w) or 10,
+			untilT = now + dur + 0.5 + (tonumber(t.last) or 0)}
+	end
+end
+pcall(function()
+	dodge.evConn = RS.Remotes.Evt.OnClientEvent:Connect(function(name, data)
+		if name == "Tele" and alive() then pcall(onTeleEvt, data) end
+	end)
+end)
+local function segDist(px, pz, h)
+	local ax, az, bx, bz = h.x, h.z, h.x2, h.z2
+	local dx, dz = bx - ax, bz - az
+	local len2 = dx * dx + dz * dz
+	local u = len2 > 0 and math.clamp(((px - ax) * dx + (pz - az) * dz) / len2, 0, 1) or 0
+	local cx, cz = ax + dx * u, az + dz * u
+	return math.sqrt((px - cx) ^ 2 + (pz - cz) ^ 2)
+end
+local function dangerAt(px, pz)
+	local pen = 0
+	for _, h in ipairs(dodge.hz) do
+		local inside
+		if h.kind == "circle" then
+			inside = h.r + DODGE_PAD - math.sqrt((px - h.x) ^ 2 + (pz - h.z) ^ 2)
+		else
+			inside = h.w / 2 + DODGE_PAD - segDist(px, pz, h)
+		end
+		if inside > 0 then pen += 1000 + inside * 20 end
+	end
+	return pen
+end
+local function arenaBoss()
+	local best
+	for _, m in ipairs(liveMobs()) do
+		local rad = type(m.def) == "table" and tonumber(m.def.radius) or 0
+		if m.boss or (not best or rad > best.rad) then
+			best = {x = m.x, z = m.z, rad = rad}
+			if m.boss then break end
+		end
+	end
+	if best then return best end
+	local c = RS:GetAttribute("StormArena")
+	return typeof(c) == "Vector3" and {x = c.X, z = c.Z, rad = 0} or nil
+end
+local function dodgeTick()
+	local now = os.clock()
+	for i = #dodge.hz, 1, -1 do if dodge.hz[i].untilT < now then table.remove(dodge.hz, i) end end
+	for i = #dodge.safe, 1, -1 do if dodge.safe[i].untilT < now then table.remove(dodge.safe, i) end end
+	local reward = rewardUi()
+	local char = plr.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (e.wbDodge and inArena() and hrp and hum and hum.Health > 0) or (reward and reward.Visible) then
+		dodge.at = nil
+		if not inArena() then dodge.ground = nil; table.clear(dodge.hz); table.clear(dodge.safe) end
+		return
+	end
+	local p = hrp.Position
+	if not dodge.at and hum.FloorMaterial ~= Enum.Material.Air then dodge.ground = p.Y end
+	local groundY = dodge.ground
+	if not groundY then
+		local c = RS:GetAttribute("StormArena")
+		groundY = typeof(c) == "Vector3" and c.Y + 1.5 or p.Y
+	end
+	local boss = arenaBoss()
+	if not boss then dodge.at = nil return end
+	local lookAt = Vector3.new(boss.x, groundY, boss.z)
+	-- whiteout: the nearest shelter, standing on the floor inside it
+	if #dodge.safe > 0 then
+		local best, bd
+		for _, s in ipairs(dodge.safe) do
+			local d = (Vector2.new(s.x, s.z) - Vector2.new(p.X, p.Z)).Magnitude
+			if not bd or d < bd then best, bd = s, d end
+		end
+		local at = Vector3.new(best.x, groundY, best.z)
+		dodge.at = CFrame.lookAt(at, Vector3.new(lookAt.X, at.Y, lookAt.Z))
+		return
+	end
+	-- ring around the boss: outside its body/contact + stomp, inside bow range
+	local run = fightRun()
+	local range = run and run.stats and tonumber(run.stats.range) or 40
+	local minR = math.max(26, (boss.rad or 0) + 10)
+	local ideal = math.clamp(range * 0.7, minR, math.max(minR, range - 6))
+	local alt = e.wbHover and (tonumber(e.hoverAlt) or 25) or 0
+	local function score(x, z)
+		local dBoss = (Vector2.new(x, z) - Vector2.new(boss.x, boss.z)).Magnitude
+		local band = dBoss < minR and (minR - dBoss) * 40 or dBoss > range - 4 and (dBoss - (range - 4)) * 40 or 0
+		return dangerAt(x, z) + band + math.abs(dBoss - ideal) * 0.6
+			+ (Vector2.new(x, z) - Vector2.new(p.X, p.Z)).Magnitude * 0.12
+	end
+	local curScore = score(p.X, p.Z)
+	local bx, bz, bs = p.X, p.Z, curScore
+	for _, rr in ipairs({ideal, ideal - 6, ideal + 5}) do
+		for k = 0, 23 do
+			local a = k / 24 * math.pi * 2
+			local x, z = boss.x + math.cos(a) * rr, boss.z + math.sin(a) * rr
+			local sc = score(x, z)
+			if sc < bs then bx, bz, bs = x, z, sc end
+		end
+	end
+	if dodge.at and bs > curScore - 3 then bx, bz = p.X, p.Z end   -- hold still unless it's clearly better
+	local at = Vector3.new(bx, groundY + alt, bz)
+	dodge.at = CFrame.lookAt(at, Vector3.new(lookAt.X, at.Y, lookAt.Z))
+end
+dodge.conn = RunService.Heartbeat:Connect(function(dt)
+	if not alive() then
+		pcall(function() dodge.conn:Disconnect() end)
+		pcall(function() dodge.evConn:Disconnect() end)
+		return
+	end
+	pcall(dodgeTick)
+	if not dodge.at then return end
+	local hrp = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+	-- glide there fast enough to clear any fuse (≥ 0.85 s) but without a single huge jump
+	local from = hrp.Position
+	local to = dodge.at.Position
+	local step = math.min((to - from).Magnitude, 90 * dt)
+	local pos = (to - from).Magnitude > 0.05 and from + (to - from).Unit * step or to
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.CFrame = CFrame.new(pos) * (dodge.at - dodge.at.Position)
+end)
+
 -- ------------------------------------------------------------------ busy watchdog
 -- 2026-12-10 Admin Abuse: after the Admin Spire the game's flags (AscentUi.isAdmin/isClimbing, StormUi.inArena)
 -- stayed on with the archer frozen in the Spire from 09:02 to 15:03, so busy() blocked Auto Farm/Train for 6 h.
@@ -1160,6 +1303,8 @@ WL:Header({Text = "World Boss (เปิดทุก 30 นาที)"})
 WL:Toggle({Name = "Auto World Boss (เข้าทุกรอบ)", Default = e.worldBoss, Callback = function(v) e.worldBoss = v; sv() end}, "BFWorldBoss")
 WL:Toggle({Name = "เปิดการ์ดรางวัลเอง (World/Admin Boss)", Default = e.wbPick, Callback = function(v) e.wbPick = v; sv() end}, "BFWBPick")
 WL:Toggle({Name = "บอสจบ → กลับไป Train/Farm ต่อ", Default = e.wbBack, Callback = function(v) e.wbBack = v; sv() end}, "BFWBBack")
+WL:Toggle({Name = "หลบท่าบอส + เข้าวงหลบ (Whiteout)", Default = e.wbDodge, Callback = function(v) e.wbDodge = v; sv() end}, "BFWBDodge")
+WL:Toggle({Name = "ลอยตอนสู้บอส (ใช้ความสูงเดียวกับฟาม)", Default = e.wbHover, Callback = function(v) e.wbHover = v; sv() end}, "BFWBHover")
 WL:Label({Text = "ตอนบอสเปิดจะหยุด Train/Farm เข้าอารีน่า ยิงด้วยระบบของเกม + Auto Skill พอจบจะเปิดการ์ด 1 ใบแล้วกลับไปทำต่อ · Admin Boss ตอน Admin Abuse ใช้สวิตช์ในแท็บ Admin Abuse"})
 
 local WR = WBTab:Section({Side = "Right"})
@@ -1289,6 +1434,6 @@ pcall(function()
 	Win.onUnloaded(function() if getgenv().__BOWF == G then getgenv().__BOWF = G + 1 end end)
 end)
 -- read-only window for an outside watchdog (live tables, not copies)
-getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
+getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, dodge = dodge, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
 	mode = function() return busy() and "busy" or pickMode() end, phase = aaStatus}
 log("โหลดแล้ว")
