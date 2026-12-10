@@ -157,57 +157,87 @@ local function busy() return os.clock() < holdUntil or (not staleFlags and (clim
 -- ------------------------------------------------------------------ Auto Train
 -- Standing on a range's Stand part makes the game's own combat loop train there (Combat: train(range),
 -- Cmd "Train" at the bow's normal fire interval). So Auto Train only gets the archer onto the best open
--- range: Economy.Ranges[id] = {mult, rebirths, pass?}, open per CampWorld.rangeOpen(def) (errors if locked),
--- stands at Workspace.Map.Camp.Stations.Ranges.<id>.Stand. Out of a stage: Combat.warp(0) back to camp.
-local train = {range = nil}
+-- range: Economy.Ranges[id] = {mult, rebirths, pass?, w3?}, open per CampWorld.rangeOpen(def).
+-- Every world has its own camp with its own ranges (verified 2026-12-11):
+--   W1 Map.Camp.Stations.Ranges (Hay..Galaxy) · W2 Map.SpiritCamp.Stations.Ranges (Galaxy..Thunder/Moon, Lantern x100)
+--   W3 Map.TideCamp.Stations.Ranges (Reef/Wreck/Abyss/Atlantis ...). The world we're in is profile.world2At.
+-- Only the camp of the world we're in counts -- the old code read W1's camp only and dragged a W2 archer
+-- back to W1. The map streams, so a range far away may have no Stand yet: walk to its pivot and it loads.
+-- Out of a stage: stop the game's Auto Farm first, then Combat.warp(0) on a later tick (same-tick races it).
+local CAMP_OF = {"Camp", "SpiritCamp", "TideCamp"}
+local train = {range = nil, world = nil, note = nil}
+local function hereWorld() return tonumber((State.profile or {}).world2At) or 1 end
+local function campRanges(w)
+	return opt(function() return workspace.Map[CAMP_OF[w] or "Camp"].Stations.Ranges end)
+end
+local function rangeSpot(node)
+	local stand = node:FindFirstChild("Stand")
+	if stand and stand:IsA("BasePart") then return stand, stand.Position end
+	if node:IsA("Model") then return nil, node.WorldPivot.Position end
+	return nil, nil
+end
 local function bestRange()
 	if not (Economy and CampWorld) then return nil end
-	local folder = opt(function() return workspace.Map.Camp.Stations.Ranges end)
+	local w = hereWorld()
+	local folder = campRanges(w)
 	if not folder then return nil end
 	local best
-	for id, def in pairs(Economy.Ranges or {}) do
-		local model = folder:FindFirstChild(id)
-		local stand = model and model:FindFirstChild("Stand")
-		local ok, open = pcall(CampWorld.rangeOpen, def)
-		if stand and ok and open == true and (not best or (def.mult or 0) > (best.def.mult or 0)) then
-			best = {id = id, def = def, stand = stand}
+	for _, node in ipairs(folder:GetChildren()) do
+		local def = Economy.Ranges and Economy.Ranges[node.Name]
+		if def then
+			local ok, open = pcall(CampWorld.rangeOpen, def)
+			if ok and open == true and (not best or (def.mult or 0) > (best.def.mult or 0)) then
+				local stand, pos = rangeSpot(node)
+				if pos then best = {id = node.Name, def = def, stand = stand, pos = pos, node = node, world = w} end
+			end
 		end
 	end
 	return best
 end
 
 local function trainTick()
-	local r = bestRange()
-	if not r then
-		if ready("trainNone", 60) then log("Auto Train: ไม่เจอสนามที่เปิดอยู่") end
+	local on = false
+	pcall(function() on = AF.on() end)
+	if on then
+		pcall(AF.stop)
+		hold(2)   -- let the game's farm loop let go before anything moves the archer
 		return
 	end
-	pcall(function() if AF.on() then AF.stop() end end)
 	local where = "other"
 	pcall(function() where = AF.where() end)
 	if where == "stages" then
 		if Combat and ready("trainWarp", 8) then
 			pcall(Combat.warp, 0)
-			log("Auto Train: กลับแคมป์")
+			hold(3)
+			log("Auto Train: ออกจากด่าน กลับแคมป์โลก " .. hereWorld())
 		end
 		return
 	end
 	if where ~= "camp" then return end
+	local r = bestRange()
+	if not r then
+		if ready("trainNone", 60) then log(("Auto Train: แคมป์โลก %d ไม่มีสนามที่เปิด"):format(hereWorld())) end
+		return
+	end
 	local char = plr.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local hrp = char and char:FindFirstChild("HumanoidRootPart")
 	if not (hum and hrp) or hum.Health <= 0 then return end
-	if train.range ~= r.id then
-		train.range = r.id
-		log(("Auto Train: ไป %s (x%s)"):format(tostring(r.def.name or r.id), tostring(r.def.mult)))
+	if train.range ~= r.id or train.world ~= r.world then
+		train.range, train.world = r.id, r.world
+		log(("Auto Train: %s (x%s) · โลก %d"):format(tostring(r.def.name or r.id), tostring(r.def.mult), r.world))
 	end
-	local flat = (hrp.Position - r.stand.Position) * Vector3.new(1, 0, 1)
-	if flat.Magnitude > 2.5 and ready("trainTp", 2) then
-		-- teleport is fine here (player OK'd it 2026-12-10): stand on the Stand part, facing the same way it does
+	local flat = (hrp.Position - r.pos) * Vector3.new(1, 0, 1)
+	if flat.Magnitude <= 2.5 or not ready("trainTp", 2) then return end
+	-- teleport is fine here (player OK'd it 2026-12-10): stand on the Stand part, facing the way it faces
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	if r.stand then
 		local look = r.stand.CFrame.LookVector * Vector3.new(1, 0, 1)
-		local at = r.stand.Position + Vector3.new(0, r.stand.Size.Y / 2 + 3, 0)
-		hrp.AssemblyLinearVelocity = Vector3.zero
+		local at = r.pos + Vector3.new(0, r.stand.Size.Y / 2 + 3, 0)
 		hrp.CFrame = look.Magnitude > 0.1 and CFrame.lookAt(at, at + look) or CFrame.new(at)
+	else
+		hrp.CFrame = CFrame.new(r.pos + Vector3.new(0, 4, 0))   -- Stand not streamed in yet: go there, next tick snaps on
+		pcall(function() plr:RequestStreamAroundAsync(r.pos) end)
 	end
 end
 
@@ -233,7 +263,7 @@ local function farmTick()
 	if busy() then return end
 	local mode = pickMode()
 	if mode == "train" then trainTick() return end
-	train.range = nil
+	train.range, train.world = nil, nil
 	local forAA = mode == "farm" and not e.farm
 	local on = false
 	pcall(function() on = AF.on() end)
@@ -1546,5 +1576,5 @@ pcall(function()
 end)
 -- read-only window for an outside watchdog (live tables, not copies)
 getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, dodge = dodge, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
-	mode = function() return busy() and "busy" or pickMode() end, phase = aaStatus}
+	mode = function() return busy() and "busy" or pickMode() end, phase = aaStatus, bestRange = bestRange}
 log("โหลดแล้ว")
