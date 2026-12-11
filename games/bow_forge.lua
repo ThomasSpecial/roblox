@@ -65,12 +65,15 @@ local DEFAULTS = {
 	lootMin = "",                  -- Instant Loot: skip drops below this rarity ("" = take every rarity)
 	lootMuts = {},                 -- ...but always take these mutations (gilded/frozen/molten/void/admin)
 	lootChase = true,              -- fly over a wanted drop the server didn't hand over from afar (pickup 9 studs)
-	farmMuts = {},
-	farmPush = false,
-	autoClick = true,
-	hoverTower = true,
+	farmMuts = {},                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
+	farmPush = false,              -- farm stage = the stage after the furthest reached in this world
+	autoClick = true,              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on
+	hoverTower = true,             -- also float over the pack inside towers (Spire / Pagoda / Tide) and Raids
 	wxPot = false,                 -- drink picked potions while a picked farm weather is up, pause them when it ends
-	wxPots = {},                   -- gain (Damage) / luck / mutation             -- also float over the pack inside towers (Spire / Pagoda / Tide)              -- keep the game's own Auto Click (HUD "ON/OFF", group perk) switched on              -- farm stage = the furthest stage reached in this world (hover makes it survivable)                 -- Auto Farm only while one of these mutation weathers is up ({} = always)
+	wxPots = {},                   -- gain (Damage) / luck / mutation
+	raid = false,                  -- Auto Raid: start a Raid whenever free, press Back on the results, again
+	raidMode = "climb", raidLevel = 1,   -- climb / best / top / custom (raidLevel)
+	raidWhen = "always",           -- "always" or "idle" (only while the picked farm weather isn't up)
 	claimOff = {},   -- reward keys switched off in Settings (new kinds default on)
 	antiAfk = true, autoRejoin = true,
 	-- everything that spends or sells starts OFF: the user turns these on themselves
@@ -219,7 +222,10 @@ end
 -- set by the busy watchdog when the game's Spire/arena flags are stuck on after the phase is over
 local staleFlags = false
 -- a Raid run: the game's Auto Farm reports "arena" there (not a Spire climb, not the World Boss arena)
+-- raidRun.active: between our Raid "start" event and its "end" (the loading screen isn't "arena" yet)
+local raidRun = {active = false, at = 0}
 local function inRaid()
+	if raidRun.active and os.clock() - raidRun.at < 900 then return true end
 	local w
 	pcall(function() w = AF.where() end)
 	return w == "arena" and not climbing() and not inArena()
@@ -1500,6 +1506,120 @@ local function wxPotTick(p)
 	end
 end
 
+-- ------------------------------------------------------------------ Auto Raid
+-- RaidUi.go = RaidUi.farmOff() then Cmd("Start", "beginner", "raid", level); a party of 2+ starts from its
+-- leader with Cmd("Raid", "partyGo", level). Cmd("Raid", "info") answers Evt("Raid", {phase = "menu", opened,
+-- best, members, leader, why}). A run sends phase start / room / cleared / end {win, why (fell / time / brazier /
+-- left / noshow), rooms, level, newBest, opened, shards, pet}; the results' Back button is RaidUi.leave (camp).
+-- Rooms: Outer Wall (7 waves), Courtyard (keep them off the Brazier 60 s), Crypt (4 tombs), Boss Hall
+-- (Warlord + War Banner); between rooms the open gate pulls you on by itself after ~15 s.
+local raid = {info = nil, infoAt = -1e9, endedAt = -1e9, startAt = -1e9, leaveAt = nil, fails = {}, failsAt = 0,
+	runs = 0, wins = 0, last = nil, level = nil}
+local RAID_MODES = {
+	{key = "climb", label = "ไต่ระดับ (ผ่านแล้วขึ้น · แพ้ 2 ครั้งกลับไปเล่นระดับที่ผ่าน)"},
+	{key = "best", label = "ระดับสูงสุดที่เคยผ่าน"},
+	{key = "top", label = "ระดับสูงสุดที่เปิด"},
+	{key = "custom", label = "กำหนดเอง"},
+}
+local RAID_WHY = {fell = "ตาย", time = "หมดเวลา", brazier = "ไฟ Brazier ดับ", left = "ออกเอง", noshow = "เข้าไม่ได้"}
+local function raidLevel()
+	local i = raid.info
+	if type(i) ~= "table" then return nil end
+	local opened = math.max(1, tonumber(i.opened) or 1)
+	local best = math.max(0, tonumber(i.best) or 0)
+	local m, lv = e.raidMode, nil
+	if m == "top" then lv = opened
+	elseif m == "best" then lv = math.max(1, best)
+	elseif m == "custom" then lv = tonumber(e.raidLevel) or 1
+	else
+		lv = best + 1
+		if (raid.fails[lv] or 0) >= 2 then lv = math.max(1, best) end
+	end
+	return math.clamp(math.floor(lv), 1, opened)
+end
+pcall(function()
+	raid.conn = RS.Remotes.Evt.OnClientEvent:Connect(function(name, d)
+		if not alive() then pcall(function() raid.conn:Disconnect() end) return end
+		if name ~= "Raid" or type(d) ~= "table" then return end
+		local ph = d.phase
+		if ph == "menu" then
+			raid.info, raid.infoAt = d, os.clock()
+		elseif ph == "start" then
+			raidRun.active, raidRun.at = true, os.clock()
+		elseif ph == "refused" then
+			raid.startAt = os.clock() + 30   -- back off a while
+			if e.raid then log("Raid: เข้าไม่ได้ (" .. tostring(d.why) .. ")") end
+		elseif ph == "end" then
+			raidRun.active = false
+			raid.endedAt = os.clock()
+			raid.runs += 1
+			local lv = tonumber(d.level)
+			if d.win then
+				raid.wins += 1
+				if lv then raid.fails[lv] = nil end
+			elseif lv and d.why ~= "left" then
+				raid.fails[lv] = (raid.fails[lv] or 0) + 1
+			end
+			if type(raid.info) == "table" then
+				if d.win and lv and lv > (tonumber(raid.info.best) or 0) then raid.info.best = lv end
+				if tonumber(d.opened) then raid.info.opened = math.max(tonumber(raid.info.opened) or 1, tonumber(d.opened)) end
+			end
+			raid.last = d.win and ("ผ่าน ระดับ %s (+%s Shards%s)"):format(tostring(d.level), tostring(d.shards or 0), d.pet and (" · ได้สัตว์ " .. tostring(d.pet)) or "")
+				or ("แพ้ ระดับ %s · %s · ผ่าน %s/4 ห้อง"):format(tostring(d.level), RAID_WHY[d.why] or tostring(d.why), tostring(d.rooms or 0))
+			if e.raid then
+				log("Raid: " .. raid.last)
+				raid.leaveAt = os.clock() + 4
+				pauseFarm(12)
+			end
+		end
+	end)
+end)
+local function raidTick()
+	local now = os.clock()
+	if raid.leaveAt and now >= raid.leaveAt then
+		raid.leaveAt = nil
+		local over = false
+		pcall(function() over = RaidUi.over() end)
+		if e.raid and over then
+			pcall(RaidUi.leave)
+			pauseFarm(8)
+		end
+		return
+	end
+	if not e.raid or not RaidUi then return end
+	if now - raid.failsAt > 1800 then raid.fails, raid.failsAt = {}, now end   -- retry the harder level now and then
+	if busy() or raidRun.active or raid.leaveAt then return end
+	if now - raid.endedAt < 6 or now < raid.startAt + 25 then return end
+	local where = "other"
+	pcall(function() where = AF.where() end)
+	if where ~= "camp" and where ~= "stages" then return end
+	-- other jobs go first: Admin Abuse, the World Boss (also one opening within 6 min), a ready Rebirth
+	if e.admin and aaNow() then return end
+	if RS:GetAttribute("StormOpen") == true or wb.going then return end
+	if e.worldBoss then
+		local nx = wbNextIn()
+		if nx and nx < 360 then return end
+	end
+	local p = State.profile
+	if e.rebirth and type(p) == "table" and rebirthReady(p) then return end
+	if e.raidWhen == "idle" and farmMutOk() == true then return end
+	if now - raid.infoAt > 60 then
+		if ready("raidInfo", 15) then send("Raid", "info") end
+		return
+	end
+	local i = raid.info
+	if type(i) ~= "table" or i.why == "locked" or i.why == "off" then return end
+	local lv = raidLevel()
+	if not lv then return end
+	local party = type(i.members) == "table" and #i.members or 0
+	if party >= 2 and not i.leader then return end   -- the party's leader starts it
+	pauseFarm(20); hold(12)
+	pcall(function() if RaidUi.farmOff then RaidUi.farmOff() end end)
+	raid.startAt, raid.level = now, lv
+	local ok = party >= 2 and send("Raid", "partyGo", lv) or send("Start", "beginner", "raid", lv)
+	if ok then log(("Raid: เริ่มระดับ %d%s"):format(lv, party >= 2 and " (ปาร์ตี้)" or "")) end
+end
+
 -- the game's Auto Click: GroupUi keeps its on/off in the first upvalue of GroupUi.autoClicking (the HUD button
 -- just flips it; group members only). Its own pace (Config.Community.autoClickPace) is untouched.
 local GroupUi = opt(function() return require(Client.GroupUi) end)
@@ -1523,6 +1643,10 @@ task.spawn(function()
 			pcall(farmTick)
 			pcall(clickTick)
 			pcall(wxPotTick, p)
+			do
+				local okR, errR = pcall(raidTick)
+				if not okR and ready("raidErr", 30) then log("Raid error: " .. tostring(errR)) end
+			end
 			pcall(rebirthTick, p)
 			pcall(bowTick, p)
 			pcall(armourTick, p)
@@ -1607,6 +1731,7 @@ local TG = Win:TabGroup()
 local Tab = TG:Tab({Name = "หลัก", Image = "rbxassetid://10723346959"})
 local AATab = TG:Tab({Name = "Admin Abuse", Image = "rbxassetid://10723407389"})
 local WBTab = TG:Tab({Name = "Auto World Boss", Image = "rbxassetid://10734943902"})
+local RaidTab = TG:Tab({Name = "Auto Raid", Image = "rbxassetid://10723407389"})
 local SetTab = TG:Tab({Name = "ตั้งค่า", Image = "rbxassetid://10734950309"})
 local function setText(lbl, txt) pcall(function() lbl:UpdateName(txt) end) end
 -- MacLib single dropdowns take Default as the option's INDEX (a label string shows nothing selected)
@@ -1889,6 +2014,30 @@ local WR = WBTab:Section({Side = "Right"})
 WR:Header({Text = "ตอนนี้"})
 local wbLbl = WR:Label({Text = "-"})
 
+local RL = RaidTab:Section({Side = "Left"})
+RL:Header({Text = "Raid (4 ห้อง: กำแพง · ลาน · สุสาน · บอส)"})
+RL:Toggle({Name = "Auto Raid (เข้าเอง · จบแล้วกดกลับ · เข้าใหม่)", Default = e.raid, Callback = function(v) e.raid = v; sv() end}, "BFRaid")
+do
+	local labels, keyOf, def = {}, {}, 1
+	for i, m in ipairs(RAID_MODES) do
+		labels[i] = m.label; keyOf[m.label] = m.key
+		if m.key == e.raidMode then def = i end
+	end
+	single(RL, {Name = "เลือกระดับ", Options = labels, Default = def,
+		Callback = function(v) if keyOf[v] then e.raidMode = keyOf[v]; sv() end end}, "BFRaidMode")
+end
+RL:Slider({Name = "ระดับ (ใช้ตอนเลือก กำหนดเอง)", Minimum = 1, Maximum = 300, Default = tonumber(e.raidLevel) or 1, Precision = 0,
+	Callback = function(v) e.raidLevel = math.floor(tonumber(v) or 1); sv() end}, "BFRaidLevel")
+do
+	local W_OPTS = {"ตลอด", "เฉพาะตอนสภาพอากาศที่เลือกไม่มา (ว่างจากฟาม)"}
+	single(RL, {Name = "เข้า Raid เมื่อ", Options = W_OPTS, Default = e.raidWhen == "idle" and 2 or 1,
+		Callback = function(v) e.raidWhen = v == W_OPTS[2] and "idle" or "always"; sv() end}, "BFRaidWhen")
+end
+RL:Label({Text = "ลอยใน Raid ใช้สวิตช์ \"ลอยในหอคอย / Raid\" ในแท็บหลัก · ไม่เข้าตอน Admin Abuse, World Boss เปิด/ใกล้เปิด (6 นาที) หรือ Rebirth พร้อม"})
+local RR = RaidTab:Section({Side = "Right"})
+RR:Header({Text = "ตอนนี้"})
+local raidLbl = RR:Label({Text = "-"})
+
 local SL = SetTab:Section({Side = "Left"})
 SL:Header({Text = "รับรางวัลอะไรบ้าง"})
 do
@@ -2010,6 +2159,14 @@ task.spawn(function()
 				or nx and ("เปิดอีก %d:%02d"):format(nx // 60, nx % 60) or "-"
 			setText(wbLbl, ("Auto World Boss: %s\nบอส: %s\nเข้าไปแล้ว %d รอบ · เปิดการ์ด %d ใบ"):format(
 				e.worldBoss and "เปิด" or "ปิด", where, wb.enters, wb.picks))
+		end
+		do
+			local i = raid.info
+			local where = inRaid() and "อยู่ใน Raid" or raid.leaveAt and "จบแล้ว กำลังกลับ" or "ไม่ได้อยู่ใน Raid"
+			setText(raidLbl, ("Auto Raid: %s · %s\nระดับที่เปิด %s · ผ่านสูงสุด %s · Shards %s\nรอบถัดไป: ระดับ %s\nเล่นไป %d รอบ · ผ่าน %d\nล่าสุด: %s"):format(
+				e.raid and "เปิด" or "ปิด", where,
+				i and tostring(i.opened or "-") or "-", i and tostring(i.best or 0) or "-", i and tostring(i.bank or "-") or "-",
+				tostring(raidLevel() or "-"), raid.runs, raid.wins, raid.last or "-"))
 		end
 		if ready("aaPlanUi", 5) then
 			setText(aaPlanLbl, aaPlan())
