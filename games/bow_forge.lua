@@ -222,10 +222,12 @@ end
 -- set by the busy watchdog when the game's Spire/arena flags are stuck on after the phase is over
 local staleFlags = false
 -- a Raid run: the game's Auto Farm reports "arena" there (not a Spire climb, not the World Boss arena)
--- raidRun.active: between our Raid "start" event and its "end" (the loading screen isn't "arena" yet)
+-- raidRun.active: between a Raid "start" event and its "end" (the loading screen isn't "arena" yet); every Raid
+-- event refreshes raidRun.at, so a start that never turned into a run lets go after 40 s instead of holding
+-- Auto Farm / Train back
 local raidRun = {active = false, at = 0}
 local function inRaid()
-	if raidRun.active and os.clock() - raidRun.at < 900 then return true end
+	if raidRun.active and os.clock() - raidRun.at < 40 then return true end
 	local w
 	pcall(function() w = AF.where() end)
 	return w == "arena" and not climbing() and not inArena()
@@ -1542,6 +1544,7 @@ pcall(function()
 		if not alive() then pcall(function() raid.conn:Disconnect() end) return end
 		if name ~= "Raid" or type(d) ~= "table" then return end
 		local ph = d.phase
+		if raidRun.active then raidRun.at = os.clock() end
 		if ph == "menu" then
 			raid.info, raid.infoAt = d, os.clock()
 		elseif ph == "start" then
@@ -1551,6 +1554,7 @@ pcall(function()
 			if e.raid then log("Raid: เข้าไม่ได้ (" .. tostring(d.why) .. ")") end
 		elseif ph == "end" then
 			raidRun.active = false
+			if os.clock() - raid.endedAt < 10 then return end   -- the server sends "end" twice
 			raid.endedAt = os.clock()
 			raid.runs += 1
 			local lv = tonumber(d.level)
@@ -1581,7 +1585,10 @@ local function raidTick()
 		local over = false
 		pcall(function() over = RaidUi.over() end)
 		if e.raid and over then
+			-- Back = toCamp + homeToPortal (that one moves us once more on the next "Room" event): give the trip
+			-- home time to finish, a Start sent in the middle of it never turned into a run
 			pcall(RaidUi.leave)
+			raid.leftAt = now
 			pauseFarm(8)
 		end
 		return
@@ -1589,7 +1596,7 @@ local function raidTick()
 	if not e.raid or not RaidUi then return end
 	if now - raid.failsAt > 1800 then raid.fails, raid.failsAt = {}, now end   -- retry the harder level now and then
 	if busy() or raidRun.active or raid.leaveAt then return end
-	if now - raid.endedAt < 6 or now < raid.startAt + 25 then return end
+	if now - raid.endedAt < 6 or now - (raid.leftAt or -1e9) < 15 or now < raid.startAt + 25 then return end
 	local where = "other"
 	pcall(function() where = AF.where() end)
 	if where ~= "camp" and where ~= "stages" then return end
@@ -2183,6 +2190,6 @@ pcall(function()
 	Win.onUnloaded(function() if getgenv().__BOWF == G then getgenv().__BOWF = G + 1 end end)
 end)
 -- read-only window for an outside watchdog (live tables, not copies)
-getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, dodge = dodge, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
+getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, raid = raid, dodge = dodge, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
 	mode = function() return busy() and "busy" or pickMode() end, phase = aaStatus, bestRange = bestRange}
 log("โหลดแล้ว")
