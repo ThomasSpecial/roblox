@@ -80,7 +80,18 @@ local DEFAULTS = {
 	upgrade = false,              -- buy every Upgrades row (BagSize, TrainBoost, LuckBoost, WalkSpeed) when coins allow
 	sell = false, sellUpTo = "Common",  -- Grub's "Sell below": sells stored loot up to and including this rarity
 	potion = false, potions = {"gain", "luck"},
-	pets = false, egg = "Frostfall",    -- hatch this egg whenever affordable, then equip best + merge
+	-- Auto Open Egg (own tab); everything here spends or merges, so it all starts OFF
+	eggOn = false, eggPick = {},   -- egg ids to open
+	eggOrder = "best",             -- best (strongest affordable first) / cheap / turn (one each, round and round)
+	eggCount = 3,                  -- 3 only counts with the game's Hatch 3 pass, otherwise 1 at a time
+	eggOwned = true,               -- open eggs already held first (free)
+	eggKeepCoins = "", eggKeepTokens = "",   -- never spend below this ("100T", "500")
+	eggLimit = 0, eggDone = 0,     -- stop after N eggs (0 = no limit); eggDone counts since it was switched on
+	eggStopRank = "", eggStopShiny = false, eggStopPets = {},   -- switch itself off when one of these hatches
+	eggDel = "", eggMarks = {},    -- auto-delete hatches up to this rarity (the game's own marks); eggMarks = marks we set
+	eggQuiet = true,               -- skip the full-screen hatch animation for eggs opened here
+	eggWhen = "free",              -- "free" = not inside a tower / boss arena / Raid, "always"
+	petBest = false, petMerge = false,
 	-- Admin Abuse tab: master switch + one switch per part
 	admin = true,
 	aaSpire = true,                         -- climb the Admin Spire while its portal is open
@@ -115,6 +126,14 @@ pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(
 if e.v ~= 2 then e = {} end   -- v1 had one switch per item
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
 if type(e.claimOff) ~= "table" then e.claimOff = {} end
+for _, k in ipairs({"eggPick", "eggStopPets", "eggMarks"}) do if type(e[k]) ~= "table" then e[k] = {} end end
+if e.pets ~= nil then   -- the old single "pets" switch became the Auto Open Egg tab
+	if e.pets == true then
+		e.eggOn, e.petBest, e.petMerge = true, true, true
+		if #e.eggPick == 0 then e.eggPick = {type(e.egg) == "string" and e.egg or "Frostfall"} end
+	end
+	e.pets, e.egg = nil, nil
+end
 if type(e.potions) ~= "table" then e.potions = {"gain", "luck"} end
 if type(e.aaPotions) ~= "table" then e.aaPotions = {} end
 local function want(key) return e.claim and not table.find(e.claimOff, key) end
@@ -933,18 +952,191 @@ local function potionTick(p)
 	end
 end
 
-local function petTick(P, p)
-	if not e.pets or type(P) ~= "table" then return end
-	local egg = type(P.eggs) == "table" and P.eggs[e.egg]
-	if type(egg) == "table" and egg.open and egg.worldOk and (egg.price or 0) > 0 then
-		local wallet = egg.currency == "tokens" and (P.tokens or 0) or egg.currency == "coins" and (p.coins or 0) or 0
-		if wallet >= egg.price and ready("hatch", 1.5) and send("PetHatch", e.egg, 1) then
-			log(("ฟักไข่ %s"):format(e.egg))
-			last.petBest = nil
+-- ------------------------------------------------------------------ Auto Open Egg
+-- Cmd "PetHatch"(egg, 1 | 3) buys and opens (3 needs the PetHatch3 pass, pets.owns.hatch3), Cmd "PetOpen"(egg, 1)
+-- opens one already held (pets.eggs[id].owned). The answer is Evt "Hatched" {egg, pets = {{id, t, sh, rarity, new,
+-- kept}}, full} or {refused = coins / tokens / tokens_paid / full / wait / soon / world / ended / pass}. The server
+-- takes one every Pets.HATCH_GAP (1.1 s). Tokens bought with Robux can't open eggs: pets.tokensFree is what counts.
+-- PetMark(petId, on) = the game's auto-delete for future hatches; only pets already found can be marked and a
+-- shiny one is still kept. One table holds it all: this file is close to Luau's 200 locals.
+local eggs = {S = opt(function() return require(RS.Shared.Pets) end), pend = nil, nextAt = 0, blocked = {}, turn = 0,
+	opened = 0, got = {}, last = nil, why = nil, stopWhy = nil, dirty = true, toggle = nil, lbl = nil, mineAt = -1e9, mineId = nil}
+eggs.WHY = {coins = "เหรียญไม่พอ", tokens = "โทเคนไม่พอ", tokens_paid = "โทเคนที่เหลือมาจาก Robux เปิดไข่ไม่ได้", full = "กระเป๋าสัตว์เต็ม",
+	soon = "ไข่ยังไม่เปิดขาย", world = "ยังไปโลกนั้นไม่ได้", ended = "ไข่หมดช่วงแล้ว", pass = "ต้องมีพาสของเกม", noegg = "ไม่มีไข่ให้เปิด"}
+function eggs.rank(r) return eggs.S and eggs.S.Rank[r] or 0 end
+function eggs.rarityOf(pet)
+	local d = eggs.S and eggs.S.Defs[pet.id]
+	return pet.rarity or (d and d.rarity) or "Common"
+end
+function eggs.nameOf(id)
+	local d = eggs.S and eggs.S.Defs[id]
+	return d and d.name or tostring(id)
+end
+-- "1.5T" / "100b" / "5,000" → number; "" → 0; unreadable → nil
+function eggs.num(txt)
+	txt = tostring(txt or ""):gsub("[%s,]", "")
+	if txt == "" then return 0 end
+	local n, u = txt:match("^(%d+%.?%d*)(%a*)$")
+	local mul = u and ({[""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18})[u:lower()]
+	return n and mul and tonumber(n) * mul or nil
+end
+function eggs.stop(why)
+	e.eggOn = false
+	eggs.stopWhy = why
+	sv()
+	log("หยุดเปิดไข่: " .. why)
+	pcall(function() eggs.toggle:UpdateState(false) end)
+end
+function eggs.wallet(egg, P, p)
+	if egg.currency == "tokens" then return (tonumber(P.tokensFree) or tonumber(P.tokens) or 0) - (eggs.num(e.eggKeepTokens) or math.huge) end
+	if egg.currency == "coins" then return (tonumber(p.coins) or 0) - (eggs.num(e.eggKeepCoins) or math.huge) end
+	return -1   -- Robux eggs are never bought
+end
+function eggs.choose(P, p)
+	local now = os.clock()
+	local function free(id) return (eggs.blocked[id] or 0) <= now end
+	if e.eggOwned then
+		for id, egg in pairs(P.eggs) do
+			if type(egg) == "table" and (tonumber(egg.owned) or 0) > 0 and free(id) then return {id = id, held = true, n = 1} end
 		end
 	end
-	if (P.mergesReady or 0) > 0 and ready("merge", 10) then send("PetMergeAll"); last.petBest = nil end
-	if ready("petBest", 8) then send("PetEquipBest") end
+	if #e.eggPick == 0 then return nil, "ยังไม่ได้เลือกไข่" end
+	local can, why = {}, "เหรียญ/โทเคนไม่พอ (หักที่กันไว้แล้ว)"
+	for i, id in ipairs(e.eggPick) do
+		local egg = P.eggs[id]
+		if type(egg) == "table" and egg.open and egg.worldOk and (tonumber(egg.price) or 0) > 0 then
+			if not free(id) then why = "รอลองใหม่"
+			elseif eggs.wallet(egg, P, p) >= egg.price then
+				can[#can + 1] = {id = id, i = i, price = egg.price, power = eggs.S and eggs.S.Eggs[id] and tonumber(eggs.S.Eggs[id].power) or 0,
+					afford = math.floor(eggs.wallet(egg, P, p) / egg.price)}
+			end
+		end
+	end
+	if #can == 0 then return nil, why end
+	if e.eggOrder == "turn" then
+		table.sort(can, function(a, b) return a.i < b.i end)
+		local x = can[1]
+		for _, c in ipairs(can) do if c.i > eggs.turn then x = c break end end
+		return x
+	end
+	table.sort(can, function(a, b)
+		if a.power ~= b.power then return (a.power > b.power) == (e.eggOrder ~= "cheap") end
+		return (a.price > b.price) == (e.eggOrder ~= "cheap") and a.price ~= b.price
+	end)
+	return can[1]
+end
+-- keep the game's auto-delete marks in step with "delete up to": add for the egg being opened, take back only ours
+-- (also once switched off, so eggs the player opens by hand aren't deleted by a mark we left behind)
+function eggs.marks(P, id)
+	if type(P.autoDelete) ~= "table" or not eggs.S then return false end
+	local top, keep = e.eggOn and eggs.rank(e.eggDel) or 0, listSet(e.eggStopPets)
+	for i = #e.eggMarks, 1, -1 do
+		local pet = e.eggMarks[i]
+		local d = eggs.S.Defs[pet]
+		if not d or (not e.eggOn or e.eggDel == "" or eggs.rank(d.rarity) > eggs.rank(e.eggDel) or keep[pet]) then
+			table.remove(e.eggMarks, i); sv()
+			if P.autoDelete[pet] then send("PetMark", pet, false) return true end
+		end
+	end
+	local def = id and top > 0 and eggs.S.Eggs[id]
+	for _, x in ipairs(def and def.pets or {}) do
+		local pet = x[1]
+		local d = eggs.S.Defs[pet]
+		if d and eggs.rank(d.rarity) <= top and not keep[pet] and not P.autoDelete[pet]
+			and eggs.S.canMark({found = P.found or {}}, pet) and ready("mark" .. pet, 20) then
+			if send("PetMark", pet, true) then
+				if not table.find(e.eggMarks, pet) then e.eggMarks[#e.eggMarks + 1] = pet; sv() end
+				log("ตั้งลบอัตโนมัติ: " .. eggs.nameOf(pet))
+			end
+			return true
+		end
+	end
+	return false
+end
+function eggs.onHatched(d)
+	local pend = eggs.pend
+	if not pend or d.gift or (d.egg ~= nil and d.egg ~= pend.id) then return end
+	eggs.pend = nil
+	local now = os.clock()
+	if d.refused then
+		local why = tostring(d.refused)
+		eggs.why = eggs.WHY[why] or why
+		if why == "wait" then eggs.nextAt = now + 1.5 return end
+		eggs.blocked[pend.id] = now + ((why == "coins" or why == "tokens" or why == "full") and 30 or 600)
+		if ready("eggRefuse" .. why, 120) then log(("เปิดไข่ %s ไม่ได้: %s"):format(pend.id, eggs.why)) end
+		return
+	end
+	eggs.mineAt, eggs.mineId, eggs.dirty = now, pend.id, true
+	local stopRank, stopPets, stopAt = eggs.rank(e.eggStopRank), listSet(e.eggStopPets), nil
+	local n = 0
+	for _, pet in ipairs(type(d.pets) == "table" and d.pets or {}) do
+		n += 1
+		local r = eggs.rarityOf(pet)
+		eggs.got[r] = (eggs.got[r] or 0) + 1
+		local name = ("%s%s (%s)"):format(pet.sh and "SHINY " or "", eggs.nameOf(pet.id), r)
+		eggs.last = name .. (pet.kept == false and " · ลบอัตโนมัติ" or "")
+		if eggs.rank(r) >= eggs.rank("Mythic") or pet.sh or pet.new then log("ไข่ " .. pend.id .. ": ได้ " .. name) end
+		if stopPets[pet.id] or (stopRank > 0 and eggs.rank(r) >= stopRank) or (e.eggStopShiny and pet.sh) then stopAt = "ได้ " .. name end
+	end
+	eggs.opened += n
+	e.eggDone = (tonumber(e.eggDone) or 0) + n
+	local limit = tonumber(e.eggLimit) or 0
+	if stopAt then eggs.stop(stopAt)
+	elseif limit > 0 then
+		if e.eggDone >= limit then eggs.stop(("ครบ %d ใบแล้ว"):format(limit)) else sv() end
+	end
+end
+pcall(function()
+	eggs.conn = RS.Remotes.Evt.OnClientEvent:Connect(function(name, d)
+		if not alive() then pcall(function() eggs.conn:Disconnect() end) return end
+		if name == "Hatched" and type(d) == "table" then
+			local ok, err = pcall(eggs.onHatched, d)
+			if not ok then log("Auto Open Egg error: " .. tostring(err)) end
+		end
+	end)
+end)
+-- PetsUi plays every answer through Hatch.play(payload, {after}): full screen, ~3 s, HUD hidden. For our own eggs
+-- only the "after" part runs. The game's function stays in getgenv so a reload never wraps a wrapper.
+pcall(function()
+	local H, G0 = require(Client.Hatch), getgenv()
+	G0.__BOWF_HATCHPLAY = G0.__BOWF_HATCHPLAY or H.play
+	local orig = G0.__BOWF_HATCHPLAY
+	H.play = function(payload, o, ...)
+		if alive() and e.eggQuiet and type(payload) == "table" and not payload.gift then
+			local ours = eggs.pend and eggs.pend.id == payload.egg or (eggs.mineId == payload.egg and os.clock() - eggs.mineAt < 1)
+			if ours then
+				if type(o) == "table" and o.after and not payload.full then task.spawn(o.after) end
+				return
+			end
+		end
+		return orig(payload, o, ...)
+	end
+end)
+function eggs.tick(P, p)
+	if type(P) ~= "table" or type(P.eggs) ~= "table" then return end
+	if e.petMerge and (P.mergesReady or 0) > 0 and ready("merge", 10) then send("PetMergeAll"); eggs.dirty = true end
+	if e.petBest and ready("petBest", eggs.dirty and 8 or 120) then eggs.dirty = false; send("PetEquipBest") end
+	if eggs.marks(P, nil) then return end   -- marks to take back, also while switched off
+	local now = os.clock()
+	if eggs.pend and now - eggs.pend.at > 6 then eggs.pend = nil; eggs.nextAt = now + 5; eggs.why = "เซิร์ฟไม่ตอบ กำลังลองใหม่" end
+	if not e.eggOn or eggs.pend or now < eggs.nextAt then return end
+	if e.eggWhen ~= "always" and busy() then eggs.why = "รอออกจากหอคอย/บอส/Raid" return end
+	local room = (tonumber(P.bag) or 50) - #(P.list or {})
+	if room <= 0 then
+		eggs.why = "กระเป๋าสัตว์เต็ม" .. (e.petMerge and "" or " (เปิดรวมตัวซ้ำ หรือลบเอง)")
+		if ready("eggFull", 300) then log(eggs.why .. " → พักเปิดไข่") end
+		return
+	end
+	local x, why = eggs.choose(P, p)
+	if not x then eggs.why = why return end
+	if eggs.marks(P, x.id) then return end
+	local limit = tonumber(e.eggLimit) or 0
+	local left = limit > 0 and limit - (tonumber(e.eggDone) or 0) or math.huge
+	if left <= 0 then eggs.stop(("ครบ %d ใบแล้ว"):format(limit)) return end
+	local n = not x.held and e.eggCount == 3 and P.owns and P.owns.hatch3 and x.afford >= 3 and room >= 3 and left >= 3 and 3 or 1
+	eggs.pend = {id = x.id, at = now}
+	eggs.nextAt, eggs.turn, eggs.why = now + 1.3, x.i or eggs.turn, nil
+	send(x.held and "PetOpen" or "PetHatch", x.id, n)
 end
 
 -- ------------------------------------------------------------------ Auto Admin Abuse
@@ -1662,7 +1854,10 @@ task.spawn(function()
 			pcall(upgradeTick, p)
 			pcall(sellTick, p)
 			pcall(potionTick, p)
-			pcall(petTick, State.pets, p)
+			do
+				local okE, errE = pcall(eggs.tick, State.pets, p)
+				if not okE and ready("eggErr", 30) then log("Auto Open Egg error: " .. tostring(errE)) end
+			end
 		end
 		local okA, errA = pcall(aaTick)
 		if not okA and ready("aaErr", 30) then log("Admin Abuse error: " .. tostring(errA)) end
@@ -1739,6 +1934,7 @@ local Tab = TG:Tab({Name = "หลัก", Image = "rbxassetid://10723346959"})
 local AATab = TG:Tab({Name = "Admin Abuse", Image = "rbxassetid://10723407389"})
 local WBTab = TG:Tab({Name = "Auto World Boss", Image = "rbxassetid://10734943902"})
 local RaidTab = TG:Tab({Name = "Auto Raid", Image = "rbxassetid://10723407389"})
+eggs.tab = TG:Tab({Name = "Auto Open Egg", Image = "rbxassetid://10723346959"})
 local SetTab = TG:Tab({Name = "ตั้งค่า", Image = "rbxassetid://10734950309"})
 local function setText(lbl, txt) pcall(function() lbl:UpdateName(txt) end) end
 -- MacLib single dropdowns take Default as the option's INDEX (a label string shows nothing selected)
@@ -1759,7 +1955,7 @@ local function mutMulti(section, name, key, flag, list)
 		labels[#labels + 1] = x.label; keyOf[x.label] = x.tier
 		if table.find(type(e[key]) == "table" and e[key] or {}, x.tier) then def[#def + 1] = x.label end
 	end
-	section:Dropdown({Name = name, Multi = true, Required = false, Options = labels, Default = def,
+	section:Dropdown({Name = name, Multi = true, Required = false, Search = #labels > 20, Options = labels, Default = def,
 		Callback = function(v)
 			local on = {}
 			for k, x in pairs(type(v) == "table" and v or {}) do
@@ -1946,8 +2142,7 @@ A:Header({Text = "ปั้นตัว"})
 A:Toggle({Name = "Auto Upgrade (ซื้ออัปเกรดทุกช่อง)", Default = e.upgrade, Callback = function(v) e.upgrade = v; sv() end}, "BFUpgrade")
 A:Toggle({Name = "Auto ขายของ (ตามระดับที่ตั้งไว้)", Default = e.sell, Callback = function(v) e.sell = v; sv() end}, "BFSell")
 A:Toggle({Name = "Auto ใช้ยา (ต่อเวลาเองตอนหมด)", Default = e.potion, Callback = function(v) e.potion = v; sv() end}, "BFPotion")
-A:Toggle({Name = "Auto สัตว์เลี้ยง (ฟัก + ใส่ดีสุด + รวม)", Default = e.pets, Callback = function(v) e.pets = v; sv() end}, "BFPets")
-A:Label({Text = "ไข่ / ระดับขาย / ยา / รางวัล ตั้งได้ที่แท็บ ตั้งค่า"})
+A:Label({Text = "ระดับขาย / ยา / รางวัล ตั้งได้ที่แท็บ ตั้งค่า · ไข่และสัตว์เลี้ยงอยู่แท็บ Auto Open Egg"})
 
 local B = Tab:Section({Side = "Right"})
 B:Header({Text = "สถานะ"})
@@ -2045,6 +2240,88 @@ local RR = RaidTab:Section({Side = "Right"})
 RR:Header({Text = "ตอนนี้"})
 local raidLbl = RR:Label({Text = "-"})
 
+do
+	local S = eggs.S or {}
+	local function short(n)
+		for _, u in ipairs({{1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do if n >= u[1] then return ("%g%s"):format(n / u[1], u[2]) end end
+		return tostring(n)
+	end
+	local EL = eggs.tab:Section({Side = "Left"})
+	EL:Header({Text = "เปิดไข่"})
+	eggs.toggle = EL:Toggle({Name = "Auto Open Egg (ใช้เหรียญ/โทเคนจริง)", Default = e.eggOn, Callback = function(v)
+		if v then eggs.stopWhy, e.eggDone, eggs.blocked = nil, 0, {} end
+		e.eggOn = v; sv()
+	end}, "BFEggOn")
+	do
+		local list, P = {}, type(State.pets) == "table" and State.pets.eggs or {}
+		for _, id in ipairs(S.EggOrder or {}) do
+			local x = P[id]
+			if type(x) == "table" and x.open and (tonumber(x.price) or 0) > 0 and (x.currency == "coins" or x.currency == "tokens") then
+				list[#list + 1] = {tier = id, label = ("%s · %s %s"):format(S.Eggs[id].name or id, short(x.price), x.currency == "tokens" and "โทเคน" or "เหรียญ")}
+			end
+		end
+		mutMulti(EL, "ไข่ที่จะเปิด (เลือกได้หลายแบบ)", "eggPick", "BFEggPick", list)
+	end
+	-- single dropdown over {key, label} rows stored in e[key]
+	local function choice(name, key, flag, rows)
+		local labels, keyOf, def = {}, {}, 1
+		for i, r in ipairs(rows) do
+			labels[i] = r[2]; keyOf[r[2]] = r[1]
+			if r[1] == e[key] then def = i end
+		end
+		single(EL, {Name = name, Options = labels, Default = def,
+			Callback = function(v) if keyOf[v] ~= nil then e[key] = keyOf[v]; sv() end end}, flag)
+	end
+	choice("เลือกหลายแบบแล้วเปิดอันไหนก่อน", "eggOrder", "BFEggOrder", {
+		{"best", "ไข่ดีสุดที่ซื้อไหวก่อน"}, {"cheap", "ไข่ถูกสุดก่อน"}, {"turn", "สลับกันทีละใบ"}})
+	choice("เปิดครั้งละ", "eggCount", "BFEggCount", {{3, "3 ใบ (ถ้ามีพาส Hatch 3 · ไม่มี = 1)"}, {1, "1 ใบ"}})
+	choice("เปิดตอนไหน", "eggWhen", "BFEggWhen", {{"free", "เว้นตอนอยู่ในหอคอย / บอส / Raid"}, {"always", "ตลอดเวลา"}})
+	EL:Toggle({Name = "เปิดไข่ที่มีอยู่แล้วก่อน (ฟรี)", Default = e.eggOwned, Callback = function(v) e.eggOwned = v; sv() end}, "BFEggOwned")
+	EL:Toggle({Name = "ข้ามอนิเมชันเปิดไข่", Default = e.eggQuiet, Callback = function(v) e.eggQuiet = v; sv() end}, "BFEggQuiet")
+
+	EL:Header({Text = "กันเงินไว้ (ไม่ใช้ต่ำกว่านี้)"})
+	local function keepBox(name, key, hint, flag)
+		EL:Input({Name = name, Placeholder = hint, Default = tostring(e[key] or ""), AcceptedCharacters = "All", Callback = function(v)
+			e[key] = tostring(v or ""); sv()
+			if not eggs.num(v) then log(name .. ": อ่านตัวเลขไม่ออก → จะไม่ซื้อไข่จนกว่าจะแก้ (ตัวอย่าง 100T)") end
+		end}, flag)
+	end
+	keepBox("เก็บเหรียญไว้", "eggKeepCoins", "เช่น 100T", "BFEggKeepCoins")
+	keepBox("เก็บโทเคนไว้", "eggKeepTokens", "เช่น 200", "BFEggKeepTokens")
+
+	EL:Header({Text = "หยุดเองเมื่อ"})
+	EL:Input({Name = "เปิดครบกี่ใบ (0 = ไม่จำกัด)", Placeholder = "0", Default = tostring(e.eggLimit or 0), AcceptedCharacters = "Numeric",
+		Callback = function(v) e.eggLimit = math.max(0, math.floor(tonumber(v) or 0)); sv() end}, "BFEggLimit")
+	choice("ได้ระดับนี้ขึ้นไป", "eggStopRank", "BFEggStopRank", {
+		{"", "ไม่หยุด"}, {"Legendary", "Legendary ขึ้นไป"}, {"Mythic", "Mythic ขึ้นไป"}, {"Secret", "Secret"}})
+	EL:Toggle({Name = "ได้ตัว Shiny", Default = e.eggStopShiny, Callback = function(v) e.eggStopShiny = v; sv() end}, "BFEggStopShiny")
+	do
+		local list = {}
+		for _, id in ipairs(S.EggOrder or {}) do
+			local x = type(State.pets) == "table" and type(State.pets.eggs) == "table" and State.pets.eggs[id]
+			if type(x) == "table" and x.open and x.currency ~= "robux" then
+				for i = #S.Eggs[id].pets, 1, -1 do
+					local pet = S.Eggs[id].pets[i][1]
+					local d = S.Defs[pet]
+					if d then list[#list + 1] = {tier = pet, label = ("%s · %s · %s"):format(d.name, d.rarity, id)} end
+				end
+			end
+		end
+		mutMulti(EL, "ได้ตัวที่เลือก", "eggStopPets", "BFEggStopPets", list)
+	end
+
+	local ER = eggs.tab:Section({Side = "Right"})
+	ER:Header({Text = "ตอนนี้"})
+	eggs.lbl = ER:Label({Text = "-"})
+	ER:Header({Text = "จัดการสัตว์เลี้ยง"})
+	ER:Toggle({Name = "ใส่ตัวดีสุดเอง", Default = e.petBest, Callback = function(v) e.petBest = v; sv() end}, "BFPetBest")
+	ER:Toggle({Name = "รวมตัวซ้ำเอง (5 ตัว → Golden / Rainbow)", Default = e.petMerge, Callback = function(v) e.petMerge = v; sv() end}, "BFPetMerge")
+	EL = ER
+	choice("ลบตัวที่เปิดได้อัตโนมัติ", "eggDel", "BFEggDel", {
+		{"", "ไม่ลบ"}, {"Common", "Common"}, {"Uncommon", "Uncommon ลงไป"}, {"Rare", "Rare ลงไป"}, {"Epic", "Epic ลงไป"}, {"Legendary", "Legendary ลงไป"}})
+	ER:Label({Text = "ใช้ระบบ Auto-delete ของเกม: มีผลกับตัวที่เปิดใหม่เท่านั้น ตัวที่ยังไม่เคยได้ ตัว Shiny และตัวที่เลือกไว้ใน \"ได้ตัวที่เลือก\" จะเก็บไว้ · ตัวที่คุณตั้งลบในเกมเองไม่ถูกแก้"})
+end
+
 local SL = SetTab:Section({Side = "Left"})
 SL:Header({Text = "รับรางวัลอะไรบ้าง"})
 do
@@ -2068,32 +2345,6 @@ end
 SL:Header({Text = "ปั้นตัว"})
 single(SL, {Name = "ขายของถึงระดับ (รวมระดับนี้)", Options = SELL_RARITIES, Default = pickIndex(SELL_RARITIES, e.sellUpTo, 1),
 	Callback = function(v) if type(v) == "string" then e.sellUpTo = v; sv() end end}, "BFSellUpTo")
-do
-	local eggs, labelOf, eggOf = {}, {}, {}
-	local P = State.pets
-	for id, egg in pairs(type(P) == "table" and type(P.eggs) == "table" and P.eggs or {}) do
-		if type(egg) == "table" and egg.open and (egg.price or 0) > 0 and (egg.currency == "coins" or egg.currency == "tokens") then
-			eggs[#eggs + 1] = {id = id, price = egg.price, cur = egg.currency, ok = egg.worldOk}
-		end
-	end
-	table.sort(eggs, function(a, b)
-		if a.cur ~= b.cur then return a.cur == "tokens" end
-		return a.price < b.price
-	end)
-	local labels = {}
-	local function short(n)
-		for _, u in ipairs({{1e12, "T"}, {1e9, "B"}, {1e6, "M"}, {1e3, "K"}}) do if n >= u[1] then return ("%g%s"):format(n / u[1], u[2]) end end
-		return tostring(n)
-	end
-	for _, x in ipairs(eggs) do
-		local label = ("%s · %s %s%s"):format(x.id, short(x.price), x.cur == "tokens" and "โทเคน" or "เหรียญ", x.ok and "" or " (โลกอื่น)")
-		labels[#labels + 1] = label; labelOf[x.id] = label; eggOf[label] = x.id
-	end
-	if #labels > 0 then
-		single(SL, {Name = "ไข่ที่จะฟัก", Options = labels, Default = pickIndex(labels, labelOf[e.egg], 1),
-			Callback = function(v) if eggOf[v] then e.egg = eggOf[v]; sv() end end}, "BFEgg")
-	end
-end
 SL:Dropdown({Name = "ยาที่จะใช้", Multi = true, Required = false, Options = {"gain", "luck"},
 	Default = type(e.potions) == "table" and e.potions or {"gain", "luck"},
 	Callback = function(v)
@@ -2175,6 +2426,21 @@ task.spawn(function()
 				i and tostring(i.opened or "-") or "-", i and tostring(i.best or 0) or "-", i and tostring(i.bank or "-") or "-",
 				tostring(raidLevel() or "-"), raid.runs, raid.wins, raid.last or "-"))
 		end
+		do
+			local P = type(State.pets) == "table" and State.pets or {}
+			local x, why
+			if type(P.eggs) == "table" and type(p) == "table" then x, why = eggs.choose(P, p) end
+			local odds = {}
+			for _, r in ipairs(eggs.S and eggs.S.RarityOrder or {}) do if eggs.got[r] then odds[#odds + 1] = r .. " " .. eggs.got[r] end end
+			local egg = x and P.eggs[x.id]
+			local limit = tonumber(e.eggLimit) or 0
+			setText(eggs.lbl, ("Auto Open Egg: %s\nใบถัดไป: %s\nเหรียญ %s · โทเคนที่ใช้ได้ %s\nกระเป๋าสัตว์ %d/%d · รวมได้ %d ชุด\nเปิดไป %d ใบ%s\nได้: %s\nล่าสุด: %s"):format(
+				e.eggOn and ("เปิด" .. (eggs.why and " · " .. eggs.why or "")) or ("ปิด" .. (eggs.stopWhy and " · หยุดเพราะ" .. eggs.stopWhy or "")),
+				x and (x.id .. (x.held and " (มีอยู่แล้ว)" or "") .. (tonumber(egg.pity) and (" · การันตีอีก %d ใบ"):format(egg.pity) or "")) or why or "-",
+				fmt(type(p) == "table" and p.coins), fmt(P.tokensFree or P.tokens), #(P.list or {}), tonumber(P.bag) or 0, tonumber(P.mergesReady) or 0,
+				eggs.opened, limit > 0 and (" · รอบนี้ %d/%d"):format(tonumber(e.eggDone) or 0, limit) or "",
+				#odds > 0 and table.concat(odds, " · ") or "-", eggs.last or "-"))
+		end
 		if ready("aaPlanUi", 5) then
 			setText(aaPlanLbl, aaPlan())
 			local pp = type(State.profile) == "table" and type(State.profile.potions) == "table" and State.profile.potions or {}
@@ -2190,6 +2456,6 @@ pcall(function()
 	Win.onUnloaded(function() if getgenv().__BOWF == G then getgenv().__BOWF = G + 1 end end)
 end)
 -- read-only window for an outside watchdog (live tables, not copies)
-getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, raid = raid, dodge = dodge, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
+getgenv().__BOWF_DBG = {gen = G, logs = logs, aa = aa, wb = wb, raid = raid, eggs = eggs, dodge = dodge, train = train, e = e, stats = stats, reset = function(m) resetFarm(m or "test reset") end,
 	mode = function() return busy() and "busy" or pickMode() end, phase = aaStatus, bestRange = bestRange}
 log("โหลดแล้ว")
