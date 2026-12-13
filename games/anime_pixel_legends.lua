@@ -776,29 +776,69 @@ local function bossName(k) local b = k and RaidMod.Bosses[k]; return b and b.nam
 
 if RaidUI.__aplOrigOnEnd == nil then RaidUI.__aplOrigOnEnd = RaidUI.OnEnd end
 local origRaidEnd = RaidUI.__aplOrigOnEnd
+-- Get into a raid from the lobby: "create" then "start". A "start" that gets refused leaves us sitting in our own
+-- room, where every further "create" answers "You are already in a party" -- so an existing room is started again
+-- (or left, when it's for another boss), never created twice. Returns true, or false + the server's reason.
+local function soloRoom(p)
+	return p ~= nil and p.leader == plr.UserId and type(p.members) == "table" and #p.members == 1
+end
+local function openRaid(diff, boss, tries)
+	local why = "?"
+	for i = 1, tries or 4 do
+		if not alive() then return false, "หยุดแล้ว" end
+		if inRaid() then return true end
+		local c = raidCall("create", diff, boss)
+		local already = not c.ok and tostring(c.msg):lower():find("already in a party", 1, true) ~= nil
+		if already then
+			local p = raidParty()
+			if p and not soloRoom(p) then return false, "อยู่ในห้องกับคนอื่น" end
+			if i >= 3 or (p and (p.boss ~= boss or p.diff ~= diff)) then   -- wrong room, or it won't start: rebuild it
+				raidCall("leave")
+				task.wait(0.4)
+				c = raidCall("create", diff, boss)
+				already = false
+			end
+		end
+		if c.ok or already then
+			for _ = 1, 3 do
+				local s = raidCall("start")
+				if s.ok then
+					local t0 = os.clock()
+					while not inRaid() and os.clock() - t0 < 3 do task.wait(0.05) end
+					if inRaid() then return true end
+				else
+					why = "กดเริ่มไม่ผ่าน: " .. tostring(s.msg)
+				end
+				task.wait(0.4)
+				if inRaid() then return true end
+			end
+		else
+			why = tostring(c.msg)
+		end
+		task.wait(0.5)
+	end
+	return false, why
+end
+
 -- AUTO RAID counts 5 s on the result before the next round, and "start" is refused meanwhile ("Already starting").
 -- LEAVE + the same room again + START (the buttons, back to back) takes ~0.2 s. Only alone in the room: leaving as
 -- the leader closes it for everyone else. Stays out of the way when a boss detour is due.
-local function skipRaidWait()
-	if not e.raidDetour or not e.raidSkipWait or detour.phase ~= "idle" or detour.skipping then return end
+local function skipRaidWait(stuck)
+	if not e.raidDetour or not (e.raidSkipWait or stuck) or detour.phase ~= "idle" or detour.skipping then return end
 	local party = raidParty()
-	if not party or party.leader ~= plr.UserId or not party.boss then return end
-	if type(party.members) ~= "table" or #party.members ~= 1 then return end
+	if not soloRoom(party) or not party.boss then return end
 	if D().raidAuto ~= true or detourWhy() then return end
 	local diff, boss = party.diff, party.boss
 	detour.skipping = true
 	local okS, errS = pcall(function()
 		if not raidCall("back").ok then return end   -- still in the room: the game's own countdown carries on
-		local started = false
-		for _ = 1, 4 do
-			local c = raidCall("create", diff, boss)
-			if c.ok then started = raidCall("start").ok == true; if started then break end end
-			task.wait(0.5)
-		end
+		local t0 = os.clock()
+		while inRaid() and os.clock() - t0 < 1 do task.wait() end   -- the room closing reaches us a moment later
+		local started, whyNot = openRaid(diff, boss)
 		if started then
 			st.raidSkips += 1
-			detour.ended = 0   -- the result is gone, a new fight is running
-		elseif not inRaid() then   -- left but couldn't get back in: let the normal join loop do it now
+		else   -- left but couldn't get back in: the join loop keeps at it
+			detourSay("ลงต่อทันทีไม่ผ่าน (" .. tostring(whyNot) .. ") → ลองเข้าใหม่", true)
 			detour.diff, detour.boss, detour.why, detour.phase = diff, boss, "ลง Raid ต่อ", "resume"
 		end
 	end)
@@ -818,6 +858,14 @@ local function wrapRaidEnd(a1, ...)
 	return table.unpack(r, 1, r.n)
 end
 RaidUI.OnEnd = wrapRaidEnd
+-- a fight starting = the result screen is gone
+if RaidUI.__aplOrigOnState == nil then RaidUI.__aplOrigOnState = RaidUI.OnState end
+local origRaidState = RaidUI.__aplOrigOnState
+local function wrapRaidState(...)
+	if alive() then detour.ended = 0 end
+	return origRaidState(...)
+end
+RaidUI.OnState = wrapRaidState
 
 local function detourTick()
 	local clock = os.clock()
@@ -830,6 +878,12 @@ local function detourTick()
 			if not e.raidDetour or m ~= "wave" or (okB and bossNext) then detour.lobbySince = nil; return end
 			detour.lobbySince = detour.lobbySince or (detour.joinNow and clock - 1e6) or clock
 			detour.joinNow = nil
+			local room = raidParty()
+			if room and not soloRoom(room) then
+				detour.lobbySince = nil
+				detourSay("อยู่ในห้อง Raid กับคนอื่น · รอหัวห้องกดเริ่ม")
+				return
+			end
 			local left = (tonumber(e.raidJoinDelay) or 60) - (clock - detour.lobbySince)
 			if left > 0 then detourSay(("อยู่ล็อบบี้ · ลง Raid เองอีก %d วิ"):format(math.ceil(left))); return end
 			detour.lobbySince = nil
@@ -847,11 +901,20 @@ local function detourTick()
 		if not e.raidDetour then detourSay("ลง Raid ตามปกติ (ปิดการพักไว้)"); return end
 		if not party or party.leader ~= plr.UserId then detourSay("อยู่ใน Raid ของคนอื่น · ไม่พาออก"); return end
 		local why = detourWhy()
-		if not why then detourSay("ลง Raid ตามปกติ"); return end
+		if not why then
+			-- result still up long after its countdown: the next round never came
+			if detour.ended > 0 and clock - detour.ended > 12 and D().raidAuto == true and soloRoom(party) then
+				detourSay("หน้าสรุปค้าง → เปิดรอบใหม่เอง", true)
+				detour.ended = 0
+				skipRaidWait(true)
+				return
+			end
+			detourSay("ลง Raid ตามปกติ")
+			return
+		end
 		detour.diff, detour.boss = party.diff, party.boss
 		detour.why, detour.phase, detour.at = why, "stopping", clock
-		-- boss came up while the result is on screen (5 s countdown): leave from it now, AUTO off means no next round
-		if not (detour.ended > 0 and clock - detour.ended < 4) then detour.ended = 0 end
+		-- detour.ended stays as it is: > 0 = the result is on screen right now, so leave from it (AUTO off = no next round)
 		e.raidResume = {diff = party.diff, boss = party.boss, why = why}
 		sv()
 		setRaidAuto(false)
@@ -895,6 +958,13 @@ local function detourTick()
 		end
 		if clock - detour.at > 8 then detour.phase = "resume" end
 	elseif detour.phase == "resume" then
+		if not e.raidDetour then   -- Auto Raid switched off meanwhile
+			detour.phase = "idle"
+			e.raidResume = nil
+			sv()
+			detourSay("ปิด Auto Raid อยู่")
+			return
+		end
 		if inRaid() then
 			detour.phase = "idle"
 			e.raidResume = nil
@@ -910,10 +980,8 @@ local function detourTick()
 			detourSay("ไม่รู้ว่าจะลง Raid ห้องไหน · เลือกบอสในเมนู (กลับไปลง Raid)", true)
 			return
 		end
-		local r = raidCall("create", diff, boss)
-		if r.ok then
-			task.wait(1)
-			raidCall("start")
+		local okIn, whyNot = openRaid(diff, boss, 2)
+		if okIn then
 			setRaidAuto(true)
 			detour.phase = "idle"
 			e.raidResume = nil
@@ -921,8 +989,8 @@ local function detourTick()
 			detourSay(("ลง Raid แล้ว (%s · %s)"):format(bossName(boss), diffName(diff)), true)
 			pcall(function() UI.CloseAll() end)
 		else
-			detourSay("สร้างห้อง Raid ใหม่ไม่ได้: " .. tostring(r.msg) .. " · ลองใหม่อีก 15 วิ")
-			task.wait(15)
+			detourSay("เข้า Raid ยังไม่ได้: " .. tostring(whyNot) .. " · ลองใหม่อีก 5 วิ")
+			task.wait(5)
 		end
 	end
 end
@@ -939,6 +1007,7 @@ end)
 task.spawn(function()
 	while alive() do task.wait(1) end
 	if RaidUI.OnEnd == wrapRaidEnd then RaidUI.OnEnd = origRaidEnd end
+	if RaidUI.OnState == wrapRaidState then RaidUI.OnState = origRaidState end
 	if battleConn then pcall(function() battleConn:Disconnect() end) end
 	if SecretUI.OnEvent == wrapOnEvent then SecretUI.OnEvent = origOnEvent end
 	if SecretUI.OnEnd == wrapOnEnd then SecretUI.OnEnd = origOnEnd end
