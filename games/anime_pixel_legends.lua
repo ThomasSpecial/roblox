@@ -45,7 +45,8 @@ local function alive() return getgenv().__APL == G end
 -- Under Real, a thread that calls into the game's own module functions (Net.Event, Defs.*, UI.Data ...) loses the
 -- capabilities it needs to touch our GUI / connect protected signals ("cannot access 'Instance' (lacking capability
 -- Plugin)") -- that's what broke MacLib Input/Slider and the window. setthreadidentity(8) restores them.
-local function restoreCaps() pcall(function() if setthreadidentity then setthreadidentity(8) end end) end
+local setIdentity = setthreadidentity or set_thread_identity or setidentity or setthreadcontext   -- name differs per executor
+local function restoreCaps() pcall(function() if setIdentity then setIdentity(8) end end) end
 
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
@@ -1345,6 +1346,9 @@ task.spawn(function()
 		task.wait(0.5)
 	end
 end)
+
+restoreCaps()
+pcall(function() Tabs.Boss:Select() end)   -- otherwise the window opens on an empty page
 
 pcall(function()
 	Win.onUnloaded(function() if getgenv().__APL == G then getgenv().__APL = G + 1 end end)
