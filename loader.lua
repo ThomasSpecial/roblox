@@ -61,7 +61,7 @@ if qot then
     pcall(qot, carry .. ([[
 local ok, src
 for _ = 1, 6 do
-    ok, src = pcall(game.HttpGet, game, %q)
+    ok, src = pcall(game.HttpGet, game, %q .. "?t=" .. os.time())
     if ok and type(src) == "string" and #src > 100 then break end
     task.wait(5)
 end
@@ -153,9 +153,12 @@ if not url then
 end
 
 -- retry: right after joining, HttpGet can fail once or twice
+-- "?t=": Roblox keeps serving the first copy of a URL for as long as the game stays open, so without it a
+-- rejoin or re-run would go on loading an old (maybe broken) build. Only for our own files.
 local fetched, body
 for attempt = 1, 6 do
-    fetched, body = pcall(game.HttpGet, game, url)
+    local fresh = url:find("ThomasSpecial/roblox", 1, true) and ("?t=" .. os.time()) or ""
+    fetched, body = pcall(game.HttpGet, game, url .. fresh)
     if fetched and type(body) == "string" and #body > 0 then break end
     if attempt < 6 then task.wait(5) end
 end
