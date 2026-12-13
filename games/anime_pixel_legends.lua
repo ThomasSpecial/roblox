@@ -103,7 +103,17 @@ local function short(n)
 	if a >= 1e4 then return ("%.1fK"):format(n / 1e3) end
 	return tostring(math.floor(n))
 end
-local function now() local ok, t = pcall(BannerUI.Now); return ok and t or Defs.ServerNow() end
+-- server clock: Defs.ServerNow was removed in a December game update (Shared.ServerClock.Now took over). Calling the
+-- missing one threw on every tick, which silently stopped both Auto Raid and Auto Boss Rush.
+local ServerClock
+pcall(function() local m = RS.Shared:FindFirstChild("ServerClock"); ServerClock = m and require(m) end)
+local function serverNow()
+	for _, fn in ipairs({type(ServerClock) == "table" and ServerClock.Now or false, Defs.ServerNow or false}) do
+		if fn then local ok, t = pcall(fn); if ok and tonumber(t) then return t end end
+	end
+	return workspace:GetServerTimeNow()
+end
+local function now() local ok, t = pcall(BannerUI.Now); return ok and tonumber(t) or serverNow() end
 
 local RARITY_ORDER = {"Rare", "Epic", "Legendary", "Mythic", "Secret", "Divine"}
 local function rarityName(key)
@@ -403,7 +413,7 @@ local function applyDupesOnce()
 			st.dupeApplied += 1
 			bossLog(st.dupeLog, ("%s → +%s"):format(dupeName(key, d), tostring(res.stars)))
 			st.dupeStatus = "ใส่ตัวซ้ำแล้ว"
-			pcall(UI.RefreshDetail)   -- the open fighter page redraws (APPLY count / grade badge), like the real button
+			pcall(function() (UI.RefreshDetail or require(RS.Client.TeamUI).RefreshDetail)() end)   -- the open fighter page redraws (APPLY count / grade badge), like the real button
 			task.wait(0.1)
 		else
 			dupeBlocked[key] = os.clock() + 600
@@ -658,12 +668,12 @@ end
 local function rushReady()
 	if not e.rush then return false end
 	local d = D()
-	return BossRush.RestLeft(d.rushClearAt, Defs.ServerNow()) <= 0 and os.clock() >= rushRetryAt and not bagFull(d)
+	return BossRush.RestLeft(d.rushClearAt, serverNow()) <= 0 and os.clock() >= rushRetryAt and not bagFull(d)
 end
 
 local function rushTick()
 	local d = D()
-	local rest = BossRush.RestLeft(d.rushClearAt, Defs.ServerNow())
+	local rest = BossRush.RestLeft(d.rushClearAt, serverNow())
 	if rest > 0 then
 		local n = math.ceil(rest)
 		st.rushStatus = ("บอสพักอยู่ · กลับมาอีก %d:%02d"):format(n // 60, n % 60)
@@ -727,8 +737,12 @@ local function raidCall(...)
 	if ok and type(res) == "table" then return res end
 	return {ok = false, msg = tostring(res)}
 end
+-- same order as the game's own AUTO RAID button: predict it in PlayerData (older builds: write the field), then send
 local function setRaidAuto(v)
-	pcall(function() D().raidAuto = v end)
+	local ok = pcall(function()
+		require(RS.Client.PlayerData).Predict(require(RS.Shared.Ops.Settings).SetRaidAuto, {isOn = v == true})
+	end)
+	if not ok then pcall(function() D().raidAuto = v end) end
 	pcall(function() Net.Event("Setting"):FireServer("raidAuto", v) end)
 end
 local function detourSay(txt, log)
@@ -740,8 +754,11 @@ local function diffName(dv) local ok, n = pcall(function() return RaidMod.Diff(d
 local function raidParty() local ok, p = pcall(RaidUI.Party); return ok and type(p) == "table" and p or nil end
 local function detourOn(name) return type(e.detourFor) == "table" and table.find(e.detourFor, name) ~= nil end
 local function detourWhy()
-	if detourOn("บอสโลก") and wbPending() then return "บอสโลก" end
-	if detourOn("Boss Rush") and rushReady() then return "Boss Rush" end
+	-- each check on its own: one that breaks after a game update must not take Auto Raid down with it
+	local okW, w = pcall(function() return detourOn("บอสโลก") and wbPending() end)
+	if okW and w then return "บอสโลก" end
+	local okR, rr = pcall(function() return detourOn("Boss Rush") and rushReady() end)
+	if okR and rr then return "Boss Rush" end
 end
 -- the raid to (re)build: picked boss/difficulty in the menu, else the room we left, else the last room we led
 -- Raid.List = the bosses the game offers right now (rotates; Raid.Bosses still holds the old ones)
@@ -772,7 +789,8 @@ local function detourTick()
 		if not inRaid() then
 			detour.inSince = nil
 			local m = curMode()
-			if not e.raidDetour or m ~= "wave" or wbPending() or rushReady() then detour.lobbySince = nil; return end
+			local okB, bossNext = pcall(function() return wbPending() or rushReady() end)
+			if not e.raidDetour or m ~= "wave" or (okB and bossNext) then detour.lobbySince = nil; return end
 			detour.lobbySince = detour.lobbySince or (detour.joinNow and clock - 1e6) or clock
 			detour.joinNow = nil
 			local left = (tonumber(e.raidJoinDelay) or 60) - (clock - detour.lobbySince)
@@ -1180,7 +1198,7 @@ task.spawn(function()
 				local q = d.quest or {}
 				local doneN = 0
 				for _, m in ipairs(Meta.Missions) do if q.done and q.done[m.id] then doneN += 1 end end
-				local left = 86400 - math.floor(Defs.ServerNow()) % 86400
+				local left = 86400 - math.floor(serverNow()) % 86400
 				setText(claimLbl, table.concat({
 					("Daily: %s · ภารกิจ %d/%d%s · มีให้เคลม: %s"):format((d.daily or {}).claimed and "เคลมแล้ว" or (c.daily and "พร้อม" or "-"),
 						doneN, #Meta.Missions, q.bonus and " (โบนัสแล้ว)" or "",
