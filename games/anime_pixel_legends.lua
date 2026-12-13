@@ -73,7 +73,7 @@ local DEFAULTS = {on = false, banner = "standard", tier = "normal", size = 10, m
 	claim = true, cDaily = true, cMission = true, cMilestone = true, cOffline = true, cGroup = true,
 	openGuildBag = false, openWbBag = false,
 	secret = true, secretStory = true, worldBoss = true, rush = true, rushId = "bijuu", rushPolicy = "always", applyDupe = true, waitGems = true, raidDetour = true,
-	detourFor = {"Boss Rush", "บอสโลก"}, raidRetBoss = "same", raidRetDiff = 0, raidJoinDelay = 60}
+	detourFor = {"Boss Rush", "บอสโลก"}, raidRetBoss = "same", raidRetDiff = 0, raidJoinDelay = 60, raidSkipWait = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -89,7 +89,7 @@ local st = {status = "ปิดอยู่", presses = 0, pulls = 0, spent = 0,
 	byRarity = {}, notable = {}, err = "-", wd = "-",
 	claims = 0, claimLog = {}, claimErr = "-", nextGroup = 0,
 	sbStatus = "-", sbFights = 0, sbWins = 0, sbLoses = 0, sbLog = {}, wbStatus = "-", wbFights = 0, mode = "-",
-	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {}, detourStatus = "-", detourLog = {},
+	rushStatus = "-", rushRuns = 0, rushClears = 0, rushGems = 0, rushLog = {}, detourStatus = "-", detourLog = {}, raidRuns = 0, raidWins = 0, raidSkips = 0,
 	dupeApplied = 0, dupeLog = {}, dupeStatus = "-"}
 getgenv().__APLDBG = {e = e, st = st}
 
@@ -776,15 +776,52 @@ local function bossName(k) local b = k and RaidMod.Bosses[k]; return b and b.nam
 
 if RaidUI.__aplOrigOnEnd == nil then RaidUI.__aplOrigOnEnd = RaidUI.OnEnd end
 local origRaidEnd = RaidUI.__aplOrigOnEnd
+-- AUTO RAID counts 5 s on the result before the next round, and "start" is refused meanwhile ("Already starting").
+-- LEAVE + the same room again + START (the buttons, back to back) takes ~0.2 s. Only alone in the room: leaving as
+-- the leader closes it for everyone else. Stays out of the way when a boss detour is due.
+local function skipRaidWait()
+	if not e.raidDetour or not e.raidSkipWait or detour.phase ~= "idle" or detour.skipping then return end
+	local party = raidParty()
+	if not party or party.leader ~= plr.UserId or not party.boss then return end
+	if type(party.members) ~= "table" or #party.members ~= 1 then return end
+	if D().raidAuto ~= true or detourWhy() then return end
+	local diff, boss = party.diff, party.boss
+	detour.skipping = true
+	local okS, errS = pcall(function()
+		if not raidCall("back").ok then return end   -- still in the room: the game's own countdown carries on
+		local started = false
+		for _ = 1, 4 do
+			local c = raidCall("create", diff, boss)
+			if c.ok then started = raidCall("start").ok == true; if started then break end end
+			task.wait(0.5)
+		end
+		if started then
+			st.raidSkips += 1
+			detour.ended = 0   -- the result is gone, a new fight is running
+		elseif not inRaid() then   -- left but couldn't get back in: let the normal join loop do it now
+			detour.diff, detour.boss, detour.why, detour.phase = diff, boss, "ลง Raid ต่อ", "resume"
+		end
+	end)
+	detour.skipping = nil
+	if not okS then st.detourStatus = "ข้ามเวลารอไม่ได้: " .. tostring(errS) end
+end
 local function wrapRaidEnd(a1, ...)
 	local r = table.pack(origRaidEnd(a1, ...))
-	if alive() then detour.ended = os.clock(); detour.autoIn = type(a1) == "table" and a1.autoIn or nil end
+	if alive() and type(a1) == "table" then
+		if os.clock() - detour.ended > 2 then   -- a late auto switch redraws the same result
+			st.raidRuns += 1
+			if a1.result == "win" then st.raidWins += 1 end
+		end
+		detour.ended = os.clock(); detour.autoIn = a1.autoIn
+		if a1.autoIn then task.spawn(skipRaidWait) end
+	end
 	return table.unpack(r, 1, r.n)
 end
 RaidUI.OnEnd = wrapRaidEnd
 
 local function detourTick()
 	local clock = os.clock()
+	if detour.skipping then return end   -- between rooms for a moment, not in the lobby
 	if detour.phase == "idle" then
 		if not inRaid() then
 			detour.inSince = nil
@@ -812,7 +849,9 @@ local function detourTick()
 		local why = detourWhy()
 		if not why then detourSay("ลง Raid ตามปกติ"); return end
 		detour.diff, detour.boss = party.diff, party.boss
-		detour.why, detour.phase, detour.at, detour.ended = why, "stopping", clock, 0
+		detour.why, detour.phase, detour.at = why, "stopping", clock
+		-- boss came up while the result is on screen (5 s countdown): leave from it now, AUTO off means no next round
+		if not (detour.ended > 0 and clock - detour.ended < 4) then detour.ended = 0 end
 		e.raidResume = {diff = party.diff, boss = party.boss, why = why}
 		sv()
 		setRaidAuto(false)
@@ -1131,10 +1170,11 @@ do
 		local i = table.find(dOpts, firstPick(v)); if i then e.raidRetDiff = i - 1; sv() end
 	end}, "APLRaidRetDiff")
 end
+BL:Toggle({Name = "└ จบรอบแล้วลงต่อทันที (ไม่รอนับ 5 วิ)", Default = e.raidSkipWait, Callback = function(v) e.raidSkipWait = v; sv() end}, "APLRaidSkipWait")
 presetDropdownIn(BL, "└ หลุด/อยู่ล็อบบี้ → รอก่อนลงใหม่", {15, 30, 60, 120, 300, 600}, function(v)
 	return v >= 60 and (tostring(v // 60) .. " นาที") or (tostring(v) .. " วิ")
 end, e.raidJoinDelay, "APLRaidJoinDelay", function(n) e.raidJoinDelay = n end)
-BL:Label({Text = "เปิดตอนอยู่ล็อบบี้ → สร้างห้อง Raid ตามที่เลือก + เปิด Auto ลงเลย\nบอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nรายชื่อบอส = บอสที่เกมเปิดให้ลงตอนนี้ (หมุนเวียนตามอัปเดต)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · อยู่ Story / Dungeon / Boss Rush อยู่ จะรอให้จบก่อน"})
+BL:Label({Text = "เปิดตอนอยู่ล็อบบี้ → สร้างห้อง Raid ตามที่เลือก + เปิด Auto ลงเลย\nบอสที่เลือกพร้อม → ปิด Auto Raid รอรอบนี้จบ\nออกไปตีบอส (บอสโลกก่อน) แล้วสร้างห้อง Raid ตามที่เลือก + เปิด Auto ให้\n\"ห้องเดิม\" = ห้องที่ลงอยู่ก่อนพัก (ถ้าไม่มี ใช้ห้องล่าสุดที่เราเป็นหัวห้อง)\nรายชื่อบอส = บอสที่เกมเปิดให้ลงตอนนี้ (หมุนเวียนตามอัปเดต)\nลงต่อทันที = ใช้ตอนลงคนเดียว · มีคนอื่นในห้องจะรอนับตามเกม (ออกแล้วห้องแตก)\nพาออกได้เฉพาะตอนเราเป็นหัวห้อง Raid · อยู่ Story / Dungeon / Boss Rush อยู่ จะรอให้จบก่อน"})
 BL:Header({Text = "Boss Rush"})
 BL:Toggle({Name = "Auto Boss Rush (พร้อม → กด START เอง)", Default = e.rush, Callback = function(v) e.rush = v; sv() end}, "APLRush")
 do
@@ -1221,6 +1261,7 @@ task.spawn(function()
 					("บอสลับ: %s"):format(st.sbStatus),
 					("ตีไป %d · ชนะ %d · แพ้ %d (รวมทั้งบัญชีชนะ %s)"):format(st.sbFights, st.sbWins, st.sbLoses, tostring(d.secretWins or 0)),
 					("Raid: %s"):format(st.detourStatus),
+					("ลง Raid ไป %d รอบ · ชนะ %d · ลงต่อทันที %d"):format(st.raidRuns, st.raidWins, st.raidSkips),
 					("บอสโลก: %s"):format(st.wbStatus),
 					("เข้าตีไป %d ครั้ง · ดาเมจรอบนี้ %s · ถุงบอสโลก %d"):format(st.wbFights, short(wb.dmg), Pets.Eggs(d, "wbbag")),
 					("Boss Rush: %s"):format(st.rushStatus),
