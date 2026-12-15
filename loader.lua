@@ -143,6 +143,7 @@ local PLACE_SCRIPTS = {
     [134478737307892] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/rob_rush.lua",      -- Rob Rush: Looty Bay (city)
     [85664262792712]  = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/bow_forge.lua",     -- +1 Bow Forge
     [125668991074299] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/build_an_ai.lua",   -- [UPD] Build an AI
+    [120731410233153] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/assassin_leveling.lua", -- +1 Assassin Leveling
 }
 
 local url = PLACE_SCRIPTS[game.PlaceId]
