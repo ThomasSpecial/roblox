@@ -41,6 +41,7 @@ local HS = game:GetService("HttpService")
 local CS = game:GetService("CollectionService")
 local UIS = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
 local GuiService = game:GetService("GuiService")
 local TeleportService = game:GetService("TeleportService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -56,11 +57,19 @@ local Huevos, PetsPropios = need("Huevos"), need("PetsPropios")
 local PetData do local ok, m = pcall(function() return require(RS:WaitForChild("PetData", 30)) end) PetData = ok and m or nil end
 local MundoR = Remotes:WaitForChild("Mundo", 10)
 local EggR, RevealR, FuseR = Remotes:WaitForChild("Huevo_Abrir", 10), Remotes:FindFirstChild("Huevo_Revelar"), Remotes:WaitForChild("Pets_Fusionar", 10)
+local EquipR = Remotes:FindFirstChild("Pets_SetEquipped")
+local Pases do local ok, m = pcall(function() return require(RS:WaitForChild("Shared"):WaitForChild("Pases", 10)) end) Pases = ok and m or nil end
+local WinPadR = RS:FindFirstChild("Arena") and RS.Arena:FindFirstChild("Remotos") and RS.Arena.Remotos:FindFirstChild("WinPadToque")
+-- the Upgrades (skill tree) menu: the game closes it every time HP drops, so the farm pauses while it is open
+local function menuOpen()
+	local g = plr:FindFirstChild("PlayerGui") and plr.PlayerGui:FindFirstChild("SkillTreeGui")
+	return g ~= nil and g.Enabled
+end
 
 -- ------------------------------------------------------------------ settings
 local SF = ("AssassinLeveling/state_%d.json"):format(plr.UserId)
-local DEFAULTS = {rebirth = true, click = true, farm = false, mode = "win", move = "walk", buySword = false, hpLeave = 0.7, clickRate = 0, skill = true, dodge = true,
-	world = 0, eggAuto = false, egg = "best", eggAmount = 3, eggKeepSword = true, hideHatch = true, fuseAuto = false,
+local DEFAULTS = {rebirth = true, click = true, farm = false, mode = "win", move = "walk", buySword = false, hpLeave = 0.7, clickRate = 0, skill = true, dodge = true, kite = false,
+	world = 0, eggAuto = false, egg = "best", eggAmount = 3, eggKeepSword = true, hideHatch = true, fuseAuto = false, petEquip = false,
 	antiAfk = true, reconnect = true}
 local e = {}
 pcall(function()
@@ -79,10 +88,23 @@ end
 sv()
 
 local st = {rebirths = 0, last = "-", err = "-", wd = "-", act = "-", runs = 0, wins = 0, best = 0, bought = "-", lastRun = "-",
-	deaths = 0, retreats = 0, skills = 0, dodges = 0, fighting = false, arena = nil, cashing = false,
-	eggs = 0, lastEgg = "-", egg = "-", fused = 0, lastFuse = "-", fuse = "-"}
+	deaths = 0, retreats = 0, skills = 0, dodges = 0, kites = 0, hits = 0, fighting = false, arena = nil, cashing = false,
+	eggs = 0, lastEgg = "-", egg = "-", fused = 0, lastFuse = "-", fuse = "-", equipped = 0, lastEquip = "-", equip = "-"}
 local fn = {}
 getgenv().__PLA1DBG = {e = e, st = st, fn = fn}
+
+-- the game's attack dash can fling the character past the arena wall onto a Win pad: the pad pays only the
+-- stages done so far and ends the run. While a run is going, hold back the game's pad touches; cashIn lifts it.
+if WinPadR and hookmetamethod and getnamecallmethod then
+	local old
+	old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+		if self == WinPadR and getnamecallmethod() == "FireServer" and st.inRun and not st.cashing and alive() and e.farm then
+			st.padBlocked = (st.padBlocked or 0) + 1
+			return
+		end
+		return old(self, ...)
+	end))
+end
 
 local function num(name, def) return tonumber(plr:GetAttribute(name)) or def end
 local function short(n)
@@ -121,22 +143,27 @@ end
 local MOVE_SPEED = {tween = 70}
 local function flat(v) return Vector3.new(v.X, 0, v.Z) end
 -- moves to `pos` (Y is ignored for walk); returns true when within `radius`
-local function moveTo(pos, radius, timeout)
+-- `accept(position)` (optional): landing anywhere it returns true counts (e.g. anywhere inside an arena)
+local function moveTo(pos, radius, timeout, accept)
 	radius = radius or 4
 	local _, hum, hrp = charParts()
 	if not hum then return false end
 	local mode = e.move
 	if mode == "teleport" then
 		-- the game's attack dash can overwrite the CFrame for a moment: check we landed, retry a few times
-		for try = 1, 12 do
+		local function landed(r)
+			return (flat(r.Position) - flat(pos)).Magnitude <= radius + 3 or (accept ~= nil and accept(r.Position))
+		end
+		for try = 1, 15 do
 			local _, _, r = charParts()
 			if not r then return false end
 			plr.Character:PivotTo(CFrame.new(pos.X, pos.Y + 3, pos.Z) * (r.CFrame - r.Position))
 			r.AssemblyLinearVelocity = Vector3.zero
-			task.wait(0.15)
-			if (flat(r.Position) - flat(pos)).Magnitude <= radius + 3 then return true end
+			local t0 = os.clock()
+			repeat RunService.Heartbeat:Wait() until os.clock() - t0 >= 0.08 or not landed(r)
+			if landed(r) then return true end
 			st.tpRetry = (st.tpRetry or 0) + 1
-			task.wait(0.25)
+			task.wait(0.05)
 		end
 		return false
 	elseif mode == "tween" then
@@ -321,7 +348,7 @@ local function cashIn(cleared, first)
 				if not charParts() then break end
 				moveTo(hb.Position, 2, 20)
 				local t0 = os.clock()
-				while alive() and os.clock() - t0 < 6 and num("Wins", 0) <= w0 do task.wait(0.2) end
+				while alive() and os.clock() - t0 < 6 and num("Wins", 0) <= w0 do task.wait(0.05) end
 				if num("Wins", 0) > w0 then break end
 				local _, _, hrp = charParts()
 				if hrp and firetouchinterest then
@@ -335,7 +362,10 @@ local function cashIn(cleared, first)
 				st.wins += got
 				st.best = math.max(st.best, s)
 				st.lastRun = ("%s · ถึงด่าน %d · +%s Win"):format(os.date("%H:%M"), s, short(got))
-				task.wait(1.5)   -- the server moves us back to the lobby
+				-- the server sends us back to the lobby (Reinicio): go as soon as it has
+				local tl = os.clock()
+				while alive() and os.clock() - tl < 1.5 and plr:GetAttribute("EnLobby") ~= true do task.wait(0.03) end
+				task.wait(0.2)
 				st.cashing = false
 				return
 			end
@@ -387,36 +417,69 @@ local function winRun()
 		moveTo(target - Vector3.new(6, 0, 0), 6, 60)
 		return
 	end
+	local function lost()   -- the game ended the run under us (arena lost / sent back to the lobby)
+		if plr:GetAttribute("EnLobby") == true then return true end
+		return cleared >= first and num("LimpioHasta", 0) < cleared
+	end
 	for s = math.max(first, cleared + 1), last do
 		if not (alive() and e.farm and e.mode == "win") or userBusy() then return end
+		if menuOpen() then st.act = "เปิดเมนู Upgrades อยู่ → เก็บ Win แล้วพัก"; break end
 		local pc = stagePieces()[s]
 		if not (pc and pc.arena) then break end   -- not streamed in / end of the line
 		if not charParts() then return end
-		st.act = ("ด่าน %d: เดินเข้าอารีนา"):format(s)
-		if pc.puerta then moveTo(pc.puerta.Position, 4, 30) end
-		if not moveTo(pc.arena.Position, 5, 30) then
-			if not charParts() then st.deaths += 1; markDanger(s, "ตายระหว่างเดิน") end
-			return
-		end
-		st.act = ("ด่าน %d: กำลังสู้"):format(s)
 		-- the pieces are thin walls along +X: the fighting floor is between the door and the blocker
+		local box
 		do
 			local x1 = pc.puerta and pc.puerta.Position.X or pc.arena.Position.X - 35
 			local x2 = pc.bloqueo and pc.bloqueo.Position.X or pc.arena.Position.X + 35
 			local hz = (pc.bloqueo or pc.puerta or pc.arena).Size.Z / 2
-			st.arena = {minX = math.min(x1, x2), maxX = math.max(x1, x2), minZ = pc.arena.Position.Z - hz, maxZ = pc.arena.Position.Z + hz}
+			box = {minX = math.min(x1, x2), maxX = math.max(x1, x2), minZ = pc.arena.Position.Z - hz, maxZ = pc.arena.Position.Z + hz}
 		end
+		local function inBox(p, m)
+			m = m or 0
+			return p.X > box.minX - m and p.X < box.maxX + m and p.Z > box.minZ - m and p.Z < box.maxZ + m
+		end
+		st.inRun = true
+		st.act = ("ด่าน %d: เดินเข้าอารีนา"):format(s)
+		-- walk has to go through the door; tween / teleport go straight to the floor (landing anywhere on it counts)
+		if e.move == "walk" and pc.puerta then moveTo(pc.puerta.Position, 4, 30) end
+		if not moveTo(pc.arena.Position, 5, 30, e.move ~= "walk" and function(p) return inBox(p, -3) end or nil) then
+			if not charParts() then st.deaths += 1; markDanger(s, "ตายระหว่างเดิน") end
+			return
+		end
+		st.act = ("ด่าน %d: กำลังสู้"):format(s)
+		st.arena = box
 		st.fighting = true
-		local t0, hurt = os.clock(), false
-		task.wait(0.4)   -- let the arena heal land before reading HP
+		local t0, hurt, out0, paused = os.clock(), false, nil, false
+		local lastHp
 		while alive() and num("CarreraMax", 0) < s and os.clock() - t0 < STAGE_LIMIT do
-			local _, hum = charParts()
+			local _, hum, hrp = charParts()
 			if not hum then st.fighting = false; st.deaths += 1; markDanger(s, "ตาย"); return end
 			if userBusy() then st.fighting = false; return end
-			if hum.Health < hum.MaxHealth * (e.hpLeave or 0.7) then hurt = true break end
-			task.wait(0.1)
+			if lost() then
+				st.fighting = false
+				st.deaths += 1
+				markDanger(s, "แพ้ด่าน (เกมส่งกลับ lobby)")
+				st.act = ("ด่าน %d: แพ้ด่าน → เริ่มรอบใหม่"):format(s)
+				return
+			end
+			if menuOpen() then paused = true break end
+			if lastHp and hum.Health < lastHp - 0.5 and os.clock() - t0 > 0.4 then st.hits += 1 end
+			lastHp = hum.Health
+			-- the arena heal lands a moment after stepping in: only read HP after that
+			if os.clock() - t0 > 0.4 and hum.Health < hum.MaxHealth * (e.hpLeave or 0.7) then hurt = true break end
+			-- flung out of the arena (dash / overwritten teleport) for a while: step back in
+			local av = workspace:FindFirstChild("_AvisosMobs")
+			if inBox(hrp.Position, 8) or (av and #av:GetChildren() > 0) then out0 = nil
+			elseif not out0 then out0 = os.clock()
+			elseif os.clock() - out0 > 1.5 then
+				out0 = nil
+				moveTo(pc.arena.Position, 5, 10, e.move ~= "walk" and function(p) return inBox(p, -3) end or nil)
+			end
+			task.wait(0.03)
 		end
 		st.fighting = false
+		if paused then st.act = ("ด่าน %d: เปิดเมนู Upgrades → เก็บ Win แล้วพัก"):format(s) break end
 		if hurt then
 			st.retreats += 1
 			markDanger(s, "เลือดต่ำกว่าที่ตั้ง")
@@ -434,7 +497,7 @@ local function winRun()
 		if slow.stage == s then slow.stage, slow.n = nil, 0 end
 		-- stay in the arena until the server has counted this stage (the client re-sends it every second)
 		local tc = os.clock()
-		while alive() and num("LimpioHasta", 0) < s and os.clock() - tc < 5 and charParts() do task.wait(0.1) end
+		while alive() and num("LimpioHasta", 0) < s and os.clock() - tc < 5 and charParts() do task.wait(0.03) end
 		if num("LimpioHasta", 0) < s then
 			st.act = ("ด่าน %d: เซิร์ฟไม่นับ → เก็บ Win ที่นับแล้ว"):format(s)
 			break
@@ -443,9 +506,10 @@ local function winRun()
 		if s < last then
 			local nxt = stagePieces()[s + 1]
 			if not (nxt and nxt.arena) then break end
-			if pc.salida then moveTo(pc.salida.Position, 4, 30) end
+			if e.move == "walk" and pc.salida then moveTo(pc.salida.Position, 4, 30) end
 		end
 	end
+	st.inRun = false
 	if cleared < first or not charParts() then return end
 	cashIn(cleared, first)
 end
@@ -467,8 +531,15 @@ local function pressPad(i)
 	local led, pr = swordPad(i)
 	if not led then return false end
 	if not moveTo(led.Position, 5, 40) then return false end
+	local had, pad0 = Armas and Armas.tiene(plr, i), num("ArmaPad", 1)
 	local ok = pcall(fireproximityprompt, pr)
-	task.wait(1.2)
+	-- done as soon as the dagger is owned and worn (max 1.2 s)
+	local t0 = os.clock()
+	while alive() and os.clock() - t0 < 1.2 do
+		if num("ArmaPad", 1) == i or (num("ArmaPad", 1) ~= pad0) or (not had and Armas and Armas.tiene(plr, i)) then break end
+		task.wait(0.05)
+	end
+	task.wait(0.1)
 	return ok
 end
 -- returns true if it did something (bought or equipped)
@@ -514,13 +585,12 @@ task.spawn(function()   -- rebirth
 			end)
 		end)
 		if not ok then st.err = os.date("%H:%M ") .. tostring(err) end
-		task.wait(1)
+		task.wait(0.5)
 	end
 end)
 
 -- click: measured over 8 s (idle pay removed): 5/s +3.8T, 10/s +8.8T, 20/s +13.9T, every frame (~160/s) +14.5T.
 -- One send per frame is the fastest a client can go; clickRate 0 = every frame.
-local RunService = game:GetService("RunService")
 task.spawn(function()
 	while alive() do
 		if e.click and Click and charParts() then pcall(function() Click:FireServer() end) end
@@ -611,6 +681,51 @@ end
 fn.inWarning = inWarning
 -- count real specials: the game moves EspecialListoEn forward each time one finishes
 plr:GetAttributeChangedSignal("EspecialListoEn"):Connect(function() if alive() and st.fighting then st.skills += 1 end end)
+-- melee dodge: the game's mob AI (Arena.Cliente.IA, registry = upvalue of IA.cuantos) sets enCombo while a
+-- mob winds up its combo; each swing only lands if we are within def.alcance + 1.5 of it at the impact frame
+-- (and inside the arena zone). So: when a mob near us starts a combo, step out of its reach until it ends.
+local mobReg
+local function getMobReg()
+	if mobReg then return mobReg end
+	pcall(function()
+		local IA = require(RS.Arena.Cliente.IA)
+		local r = debug.getupvalue(IA.cuantos, 1)
+		if type(r) == "table" then mobReg = r end
+	end)
+	return mobReg
+end
+local function mobKite(hrp, margin)
+	local reg = getMobReg()
+	if not reg then return nil end
+	local pos = hrp.Position
+	local mobs, threatened = {}, false
+	for m in pairs(reg) do
+		local r = type(m) == "table" and m.raiz
+		if r and r.Parent and m.humanoid and m.humanoid.Health > 0 then
+			local reach = ((type(m.def) == "table" and tonumber(m.def.alcance)) or 5) + 1.5
+			mobs[#mobs + 1] = {p = r.Position, reach = reach, combo = m.enCombo == true}
+			if m.enCombo and (flat(pos) - flat(r.Position)).Magnitude < reach + margin then threatened = true end
+		end
+	end
+	if not threatened then return nil end
+	-- 12 directions x 2 distances: keep the most room from swinging mobs (idle ones count less), stay on the floor
+	local best, bestScore
+	for i = 0, 11 do
+		local dir = Vector3.new(math.cos(i * math.pi / 6), 0, math.sin(i * math.pi / 6))
+		for _, dist in ipairs({10, 16}) do
+			local p = pos + dir * dist
+			local score = math.huge
+			for _, m in ipairs(mobs) do
+				local gap = (flat(p) - flat(m.p)).Magnitude - m.reach
+				score = math.min(score, m.combo and gap or gap + 4)
+			end
+			if not insideArena(p) then score -= 6 end
+			if not bestScore or score > bestScore then best, bestScore = p, score end
+		end
+	end
+	return best
+end
+fn.mobKite = mobKite
 local function stepTo(hum, hrp, p)
 	if e.move == "walk" then hum:MoveTo(p) return end
 	hrp.AssemblyLinearVelocity = Vector3.zero
@@ -636,6 +751,21 @@ task.spawn(function()
 					if not r2 then break end
 					local p = inWarning(r2, 2.5)
 					if p then stepTo(h2, r2, p) end
+					RunService.Heartbeat:Wait()
+				end
+				return
+			end
+			if e.kite and mobKite(hrp, 6) then
+				st.kites += 1
+				-- several mobs swinging at once: the special makes us untouchable, cheaper than running
+				if e.skill and skillReady() and enemyNear(hrp, 20) then pressE() end
+				local t0 = os.clock()
+				while alive() and st.fighting and os.clock() - t0 < 2.5 do
+					local _, h2, r2 = charParts()
+					if not r2 then break end
+					local p = mobKite(r2, 3)
+					if not p then break end
+					stepTo(h2, r2, p)
 					RunService.Heartbeat:Wait()
 				end
 				return
@@ -683,7 +813,7 @@ local function petLabel(x)
 	return tostring(x)
 end
 
-local fuseSkip = {}
+local fuseSkip, fuseNext = {}, 0
 local function fuseStep()
 	if not (e.fuseAuto and FuseR and PetsPropios and PetData) then return false end
 	local okR, raw = pcall(PetsPropios.leer, plr)
@@ -710,17 +840,24 @@ local function fuseStep()
 	end
 	for k, g in pairs(groups) do
 		local needN = PetData.FUSION[g.lv]
-		if g.n - (equipped[k] or 0) >= needN and os.clock() - (fuseSkip[k] or -1e9) > 60 then
+		if g.n - (equipped[k] or 0) >= needN and os.clock() - (fuseSkip[k] or -1e9) > 60 and os.clock() >= fuseNext then
 			local ok, res, extra = pcall(function() return FuseR:InvokeServer(g.m, g.lv) end)
 			if ok and res == true then
 				st.fused += 1
 				local tier = PetData.NIVELES and PetData.NIVELES[g.lv + 1] and PetData.NIVELES[g.lv + 1].nombre or ("ขั้น " .. (g.lv + 1))
 				st.lastFuse = ("%s · %s x%d → %s"):format(os.date("%H:%M"), g.m, needN, tier)
 				st.fuse = "รวมร่างแล้ว"
+				st.equipDirty = true
 				return true
 			end
+			local why = tostring(ok and (extra or res) or res)
+			if why == "rapido" or (ok and res == nil) then
+				fuseNext = os.clock() + 0.35   -- server says too fast: try again in a moment
+				st.fuse = "รอคูลดาวน์เซิร์ฟ"
+				return false
+			end
 			fuseSkip[k] = os.clock()
-			st.fuse = ("รวม %s ไม่ได้: %s"):format(g.m, tostring(ok and (extra or res) or res))
+			st.fuse = ("รวม %s ไม่ได้: %s"):format(g.m, why)
 		end
 	end
 	if st.fuse == "-" or st.fuse == "รวมร่างแล้ว" then st.fuse = "ไม่มีชุดที่ครบ 4 ตัว" end
@@ -744,7 +881,8 @@ local function eggStep()
 		end
 	end
 	local ok, r = pcall(function() return EggR:InvokeServer(egg, n) end)
-	if not ok or type(r) ~= "table" then st.egg = "เปิดไม่ได้: " .. tostring(r); eggPause = os.clock() + 5; return false end
+	if ok and r == nil then eggPause = os.clock() + 0.25; return false end   -- server cooldown: answers nothing
+	if not ok or type(r) ~= "table" then st.egg = "เปิดไม่ได้: " .. tostring(r); eggPause = os.clock() + 2; return false end
 	if r.error then
 		local er = tostring(r.error)
 		if er == "lleno" then
@@ -763,9 +901,60 @@ local function eggStep()
 	st.eggs += math.max(#got, 1)
 	st.lastEgg = ("%s · %s x%d → %s"):format(os.date("%H:%M"), eggName(egg), n, table.concat(got, ", "))
 	st.egg = "กำลังเปิด " .. eggName(egg)
+	st.equipDirty = true
 	return true
 end
 fn.eggStep, fn.pickEgg = eggStep, pickEgg
+
+-- Auto Equip Best: the same pick as the inventory's EQUIP BEST button (highest PetData.stats().potencia,
+-- up to Pases.equipMax), sent through Pets_SetEquipped only when it is stronger than what is worn now
+local equipNext = 0
+local function petPower(m, lv)
+	local ok, r = pcall(PetData.stats, m, lv)
+	return ok and type(r) == "table" and tonumber(r.potencia) or 0
+end
+local function equipBestStep()
+	if not (e.petEquip and EquipR and PetsPropios and PetData and Pases) or os.clock() < equipNext then return false end
+	local okR, raw = pcall(PetsPropios.leer, plr)
+	if not okR or type(raw) ~= "string" or raw == "" then return false end
+	local okD, list = pcall(function() return HS:JSONDecode(raw) end)
+	if not okD or type(list) ~= "table" then return false end
+	local okM, maxN = pcall(Pases.equipMax, plr)
+	maxN = okM and tonumber(maxN) or 0
+	if maxN <= 0 then return false end
+	local all = {}
+	for _, v in ipairs(list) do
+		if type(v) == "table" and type(v.m) == "string" then
+			local lv = PetData.nivel(v.s)
+			all[#all + 1] = {model = v.m, shiny = lv, p = petPower(v.m, lv)}
+		end
+	end
+	table.sort(all, function(a, b) return a.p > b.p end)
+	local want, wantP = {}, 0
+	for i = 1, math.min(maxN, #all) do
+		want[i] = {model = all[i].model, shiny = all[i].shiny}
+		wantP += all[i].p
+	end
+	local curP, curN = 0, 0
+	pcall(function()
+		for _, x in ipairs(HS:JSONDecode(plr:GetAttribute("EquippedPetsJSON") or "[]")) do
+			curP += petPower(x.m, PetData.nivel(x.s))
+			curN += 1
+		end
+	end)
+	if #want == 0 or (wantP <= curP * 1.0001 and curN >= #want) then
+		st.equip = ("ใส่ตัวแรงสุดอยู่แล้ว (%d/%d · x%s)"):format(curN, maxN, short(curP))
+		return false
+	end
+	equipNext = os.clock() + 1
+	local ok = pcall(function() EquipR:FireServer(want) end)
+	if ok then
+		st.equipped += 1
+		st.lastEquip = ("%s · x%s → x%s"):format(os.date("%H:%M"), short(curP), short(wantP))
+	end
+	return ok
+end
+fn.equipBestStep = equipBestStep
 
 -- hide the hatch scene: switch off the game's own Huevo_Revelar listeners while Auto Open Egg runs
 local muted = {}
@@ -785,11 +974,12 @@ task.spawn(function()
 		local ok, err = pcall(function()
 			muteHatch(e.eggAuto and e.hideHatch)
 			if st.cashing then return end   -- the pad payout is read from Wins, don't spend under it
-			if eggStep() then return end
+			eggStep()
 			if e.fuseAuto then fuseStep() end
+			equipBestStep()
 		end)
 		if not ok then st.err = os.date("%H:%M ") .. tostring(err) end
-		task.wait(0.4)
+		task.wait(0.05)
 	end
 	muteHatch(false)
 end)
@@ -800,6 +990,7 @@ task.spawn(function()   -- farm
 			if not e.farm then st.act = "ปิด Auto Farm อยู่"; return end
 			if userBusy() then st.act = "พักให้: คุณกำลังเดินเอง"; return end
 			if not charParts() then st.act = "รอเกิดใหม่"; return end
+			if menuOpen() then st.act = "พักให้: เปิดเมนู Upgrades อยู่ (เกมปิดเมนูเองทุกครั้งที่โดนตี)"; return end
 			if swordStep() then return end
 			if e.mode == "win" then
 				if worldStep() then return end
@@ -808,8 +999,9 @@ task.spawn(function()   -- farm
 				strengthStep()
 			end
 		end)
+		st.inRun = false
 		if not ok then st.err = os.date("%H:%M ") .. tostring(err) end
-		task.wait(0.5)
+		task.wait(0.1)
 	end
 end)
 
@@ -886,6 +1078,7 @@ dropdown(ML, "วิธีเดิน", "move", "PLA1Move", {{"Walk", "walk"}, 
 dropdown(ML, "Win: ถอยเมื่อเลือดต่ำกว่า", "hpLeave", "PLA1Hp", {{"90% (แทบไม่โดนเลย)", 0.9}, {"70%", 0.7}, {"50%", 0.5}, {"30%", 0.3}, {"20% (เสี่ยงตาย)", 0.2}, {"10% (ตายบ่อย มอนตีแรงกว่า 10%)", 0.1}})
 toggle(ML, "Auto Skill (ปุ่ม E ระหว่างสู้)", "skill", "PLA1Skill")
 toggle(ML, "หลบสกิลมอน (วงเตือนใต้ตัว)", "dodge", "PLA1Dodge")
+toggle(ML, "ถอยหลบตอนมอนง้างตี (โดนน้อยลง ตีช้าลงนิด)", "kite", "PLA1Kite")
 toggle(ML, "Auto Click", "click", "PLA1Click")
 dropdown(ML, "ความเร็วคลิก", "clickRate", "PLA1ClickRate", {{"เร็วสุด (ทุกเฟรม)", 0}, {"40 ครั้ง/วิ", 40}, {"20 ครั้ง/วิ", 20}})
 toggle(ML, "Auto buy Sword (ใช้ Win)", "buySword", "PLA1Sword")
@@ -914,7 +1107,9 @@ toggle(EL, "ไม่ต้องโชว์ฉากเปิดไข่", "h
 toggle(EL, "เก็บ Win ไว้ซื้อดาบก่อน (ตอนเปิด Auto buy Sword)", "eggKeepSword", "PLA1EggSword")
 EL:Header({Text = "Auto Fuse"})
 toggle(EL, "Auto Fuse (4 ตัวเหมือนกัน → ขั้นถัดไป)", "fuseAuto", "PLA1Fuse")
-EL:Label({Text = "เปิดไข่จากตรงไหนก็ได้ ไม่ต้องเดินไปที่ไข่\nช่องสัตว์เต็ม + เปิด Auto Fuse → รวมร่างก่อนแล้วเปิดต่อ\nFuse: ปกติ → VOID → RAINBOW, ไม่นับตัวที่ใส่อยู่\nทั้งคู่ใช้ของ เลยปิดไว้เป็นค่าเริ่มต้น"})
+EL:Header({Text = "Auto Equip Best Pet"})
+toggle(EL, "Auto Equip Best Pet (ใส่ตัวแรงสุดเอง)", "petEquip", "PLA1PetEquip")
+EL:Label({Text = "เปิดไข่จากตรงไหนก็ได้ ไม่ต้องเดินไปที่ไข่\nช่องสัตว์เต็ม + เปิด Auto Fuse → รวมร่างก่อนแล้วเปิดต่อ\nFuse: ปกติ → VOID → RAINBOW, ไม่นับตัวที่ใส่อยู่\nเปิดไข่ / Fuse ใช้ของ เลยปิดไว้เป็นค่าเริ่มต้น\nEquip Best: เลือกแบบเดียวกับปุ่ม EQUIP BEST ของเกม เปลี่ยนเฉพาะตอนมีตัวที่แรงกว่า"})
 local ER = EggTab:Section({Side = "Right"})
 ER:Header({Text = "สถานะ"})
 local eggLbl = ER:Label({Text = "-"})
@@ -935,14 +1130,15 @@ task.spawn(function()
 			local sword = nx and ("ดาบที่ใส่ %d · ถัดไป %d ราคา %s Win"):format(num("ArmaPad", 1), nx, short(Armas.precio(nx)))
 				or ("ดาบที่ใส่ %d · ซื้อครบแล้ว"):format(num("ArmaPad", 1))
 			restoreCaps()
-			stLbl:UpdateName(("กำลังทำ: %s\nWorld %d (เป้าหมาย %d)\n\nLevel %d / %d · Rebirth %d\nWin %s · Strength %s\n%s\n\nวิ่งไปแล้ว %d รอบ · ได้ %s Win · ไกลสุดด่าน %d\nถอยเพราะเลือดลด %d · ตาย %d · ด่านอันตราย %s%s\nใช้สกิล %d · หลบ %d\nรอบล่าสุด: %s\nRebirth ล่าสุด: %s\nซื้อดาบล่าสุด: %s\nเชื่อมต่อ: %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\nWorld %d (เป้าหมาย %d)\n\nLevel %d / %d · Rebirth %d\nWin %s · Strength %s\n%s\n\nวิ่งไปแล้ว %d รอบ · ได้ %s Win · ไกลสุดด่าน %d\nถอยเพราะเลือดลด %d · ตาย %d · ด่านอันตราย %s%s\nใช้สกิล %d · หลบสกิล %d · ถอยหลบมอน %d · โดนตี %d\nรอบล่าสุด: %s\nRebirth ล่าสุด: %s\nซื้อดาบล่าสุด: %s\nเชื่อมต่อ: %s%s"):format(
 				st.act, num("Mundo", 1), targetWorld(), num("Nivel", 0), meta(), num("Rebirths", 0), short(num("Wins", 0)), short(num("Fuerza", 0)), sword,
-				st.runs, short(st.wins), st.best, st.retreats, st.deaths, danger.stage == math.huge and "-" or tostring(danger.stage), (danger.stage ~= math.huge and st.dangerWhy) and (" (" .. st.dangerWhy .. ")") or "", st.skills, st.dodges, st.lastRun, st.last, st.bought, st.wd,
+				st.runs, short(st.wins), st.best, st.retreats, st.deaths, danger.stage == math.huge and "-" or tostring(danger.stage), (danger.stage ~= math.huge and st.dangerWhy) and (" (" .. st.dangerWhy .. ")") or "", st.skills, st.dodges, st.kites, st.hits, st.lastRun, st.last, st.bought, st.wd,
 				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 			local pk = pickEgg()
-			eggLbl:UpdateName(("ไข่: %s\nไข่ที่เลือก: %s\nเปิดไปแล้ว %d ตัว\nล่าสุด: %s\n\nFuse: %s\nรวมร่างไปแล้ว %d ครั้ง\nล่าสุด: %s\n\nWorld ตอนนี้ %d · ปลดถึง %d"):format(
+			eggLbl:UpdateName(("ไข่: %s\nไข่ที่เลือก: %s\nเปิดไปแล้ว %d ตัว\nล่าสุด: %s\n\nFuse: %s\nรวมร่างไปแล้ว %d ครั้ง\nล่าสุด: %s\n\nEquip Best: %s\nเปลี่ยนชุดไปแล้ว %d ครั้ง\nล่าสุด: %s\n\nWorld ตอนนี้ %d · ปลดถึง %d"):format(
 				e.eggAuto and st.egg or "ปิดอยู่", pk and eggName(pk) or "-", st.eggs, st.lastEgg,
-				e.fuseAuto and st.fuse or "ปิดอยู่", st.fused, st.lastFuse, num("Mundo", 1), num("MundoMax", 1)))
+				e.fuseAuto and st.fuse or "ปิดอยู่", st.fused, st.lastFuse,
+				e.petEquip and st.equip or "ปิดอยู่", st.equipped, st.lastEquip, num("Mundo", 1), num("MundoMax", 1)))
 		end)
 		task.wait(1)
 	end
