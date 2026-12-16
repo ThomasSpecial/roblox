@@ -20,6 +20,9 @@
 --   Fuse:      Remotes.Pets_Fusionar:InvokeServer(model, level) -> true | false,"faltan"; needs
 --              PetData.FUSION[level] (4) copies; levels 0 -> 1 VOID -> 2 RAINBOW. Inventory =
 --              PetsPropios.leer(plr) JSON [{m=model, s=false|1|2}], equipped = attr EquippedPetsJSON.
+--   Server clears: the client fires Arena.Remotos.Limpio(stage, true) per cleared stage, in order; the server
+--              records attr LimpioHasta and only pays pads <= LimpioHasta. CarreraMax is client-side only.
+--              If one Limpio is refused (we had already left the arena) the chain stops and no pad pays.
 --   Mob specials: warning part (circle = Cylinder, lane = box, Transparency 0.62) in workspace._AvisosMobs;
 --              the hit is checked the moment the warning disappears (radius + 0.8), not when it appears.
 
@@ -287,6 +290,22 @@ fn.targetWorld, fn.worldStep = targetWorld, worldStep
 -- cash in at the pad of the furthest cleared stage (pads sit in the tunnel after each arena).
 -- If a pad does not pay (touch missed), step on it again, then fall back to the pad before.
 local function cashIn(cleared, first)
+	local ok = num("LimpioHasta", 0)
+	if ok < first then
+		-- the server counted nothing this run: pads will not pay. Back to the lobby resets the run.
+		st.act = "เซิร์ฟไม่นับรอบนี้ → กลับ lobby เริ่มใหม่"
+		local sp = lobbySpawn(num("Mundo", 1))
+		if sp and e.move ~= "walk" then
+			pcall(function() plr:RequestStreamAroundAsync(sp.Position, 5) end)
+			moveTo(sp.Position, 8, 60)
+		else
+			local _, hum = charParts()
+			if hum then hum.Health = 0 end
+		end
+		task.wait(3)
+		return
+	end
+	cleared = math.min(cleared, ok)
 	st.cashing = true
 	local found = false
 	for s = cleared, first, -1 do
@@ -333,6 +352,13 @@ local function winRun()
 	if last < first then last = first end   -- never sit idle: the first stage is always tried (retreat keeps it safe)
 	local pieces = stagePieces()
 	local cm = num("CarreraMax", 0)
+	if cm >= first and num("LimpioHasta", 0) < cm then
+		-- the screen says more stages are done than the server counted: give the re-send a moment,
+		-- then cash what was counted (or restart from the lobby if nothing was)
+		local tc = os.clock()
+		while alive() and num("LimpioHasta", 0) < cm and os.clock() - tc < 3 do task.wait(0.2) end
+		if num("LimpioHasta", 0) < cm then cashIn(cm, first) return end
+	end
 	local cleared = (cm >= first and cm <= (wd and wd.ultimo or cm)) and cm or first - 1
 	local startAt = math.max(first, cleared + 1)
 	if not (pieces[startAt] and pieces[startAt].arena) then
@@ -406,6 +432,13 @@ local function winRun()
 			break
 		end
 		if slow.stage == s then slow.stage, slow.n = nil, 0 end
+		-- stay in the arena until the server has counted this stage (the client re-sends it every second)
+		local tc = os.clock()
+		while alive() and num("LimpioHasta", 0) < s and os.clock() - tc < 5 and charParts() do task.wait(0.1) end
+		if num("LimpioHasta", 0) < s then
+			st.act = ("ด่าน %d: เซิร์ฟไม่นับ → เก็บ Win ที่นับแล้ว"):format(s)
+			break
+		end
 		cleared = s
 		if s < last then
 			local nxt = stagePieces()[s + 1]
