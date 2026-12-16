@@ -42,7 +42,7 @@ local Balance, Areas, Armas, Mundos = need("Balance"), need("Areas"), need("Arma
 
 -- ------------------------------------------------------------------ settings
 local SF = ("AssassinLeveling/state_%d.json"):format(plr.UserId)
-local DEFAULTS = {rebirth = true, click = true, farm = false, mode = "win", move = "walk", buySword = false, hpLeave = 0.7, clickRate = 0,
+local DEFAULTS = {rebirth = true, click = true, farm = false, mode = "win", move = "walk", buySword = false, hpLeave = 0.7, clickRate = 0, skill = true, dodge = true,
 	antiAfk = true, reconnect = true}
 local e = {}
 pcall(function()
@@ -61,7 +61,7 @@ end
 sv()
 
 local st = {rebirths = 0, last = "-", err = "-", wd = "-", act = "-", runs = 0, wins = 0, best = 0, bought = "-", lastRun = "-",
-	deaths = 0, retreats = 0}
+	deaths = 0, retreats = 0, skills = 0, dodges = 0, fighting = false}
 local fn = {}
 getgenv().__PLA1DBG = {e = e, st = st, fn = fn}
 
@@ -244,8 +244,35 @@ local function winRun()
 	local first = wd and wd.primero or 1
 	local last = math.min(wd and wd.ultimo or first, dangerLimit() - 1)
 	local pieces = stagePieces()
-	if not (pieces[first] and pieces[first].arena) then st.act = "ไม่เจอด่านของโลกนี้"; return end
 	local cleared = (num("CarreraMax", 0) >= first) and num("CarreraMax", 0) or first - 1
+	local startAt = math.max(first, cleared + 1)
+	if not (pieces[startAt] and pieces[startAt].arena) then
+		-- far from the start (the game only streams nearby stages): head back to this world's spawn
+		local w = num("Mundo", 1)
+		local spawn = workspace:FindFirstChild("_SpawnMundo" .. w)
+		if spawn and spawn:IsA("BasePart") then
+			st.act = "ด่านแรกอยู่ไกลเกิน → กลับจุดเกิด"
+			pcall(function() plr:RequestStreamAroundAsync(spawn.Position, 5) end)
+			moveTo(spawn.Position, 6, 90)
+			return
+		end
+		-- walking back would hit the closed stage gates: do what a player does, press Reset (respawn in the lobby)
+		if e.move == "walk" then
+			local _, hum = charParts()
+			st.act = "ด่านแรกอยู่ไกลเกิน → รีเซ็ตตัวละครกลับ lobby"
+			if hum then hum.Health = 0 end
+			task.wait(6)
+			return
+		end
+		-- tween / teleport pass the gates: go back to the lowest loaded stage, the earlier ones load as we go
+		local low
+		for k, v in pairs(pieces) do if k >= first and k < startAt and (v.puerta or v.arena) and (not low or k < low) then low = k end end
+		if not low then st.act = "ไม่เจอด่านของโลกนี้"; return end
+		local target = (pieces[low].puerta or pieces[low].arena).Position
+		st.act = ("ด่านแรกอยู่ไกลเกิน → เดินย้อนไปด่าน %d"):format(low)
+		moveTo(target - Vector3.new(6, 0, 0), 6, 60)
+		return
+	end
 	for s = math.max(first, cleared + 1), last do
 		if not (alive() and e.farm and e.mode == "win") or userBusy() then return end
 		local pc = stagePieces()[s]
@@ -258,15 +285,17 @@ local function winRun()
 			return
 		end
 		st.act = ("ด่าน %d: กำลังสู้"):format(s)
+		st.fighting = true
 		local t0, hurt = os.clock(), false
 		task.wait(0.4)   -- let the arena heal land before reading HP
 		while alive() and num("CarreraMax", 0) < s and os.clock() - t0 < STAGE_LIMIT do
 			local _, hum = charParts()
-			if not hum then st.deaths += 1; markDanger(s); return end
-			if userBusy() then return end
+			if not hum then st.fighting = false; st.deaths += 1; markDanger(s); return end
+			if userBusy() then st.fighting = false; return end
 			if hum.Health < hum.MaxHealth * (e.hpLeave or 0.7) then hurt = true break end
 			task.wait(0.1)
 		end
+		st.fighting = false
 		if hurt then
 			st.retreats += 1
 			markDanger(s)
@@ -366,6 +395,89 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ Auto Skill + dodge (only while fighting an arena)
+-- Special (key E, DanzaCliente.usarEspecial): needs an "Enemigo" within 20 studs, cooldown until attr
+-- EspecialListoEn (os.clock based); while it plays the game sets Intocable = no mob can hit you.
+-- Mob specials draw their warning (circle = Cylinder part, lane = box) in workspace._AvisosMobs first.
+-- Measured: ~99% of the hits are plain melee, mob specials are rare, so dodging mostly saves the big ones.
+local VIM = game:GetService("VirtualInputManager")
+local function pressE()
+	pcall(function()
+		VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+		task.wait(0.05)
+		VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+	end)
+end
+local function skillReady()
+	return os.clock() >= (tonumber(plr:GetAttribute("EspecialListoEn")) or 0)
+end
+local function enemyNear(hrp, range)
+	for _, m in ipairs(CS:GetTagged("Enemigo")) do
+		local h = m:FindFirstChildOfClass("Humanoid")
+		local r = m:FindFirstChild("HumanoidRootPart") or (m:IsA("Model") and m.PrimaryPart)
+		if h and r and h.Health > 0 and (flat(r.Position) - flat(hrp.Position)).Magnitude <= range then return true end
+	end
+	return false
+end
+-- warning part under us? returns a point just outside it
+local function inWarning(hrp)
+	local folder = workspace:FindFirstChild("_AvisosMobs")
+	if not folder then return nil end
+	local pos = hrp.Position
+	for _, w in ipairs(folder:GetChildren()) do
+		if w:IsA("BasePart") and w.Transparency < 0.95 then
+			if w.Shape == Enum.PartType.Cylinder then
+				local radius = math.max(w.Size.Y, w.Size.Z) / 2
+				local d = flat(pos) - flat(w.Position)
+				if radius > 1.5 and d.Magnitude < radius + 1.5 then
+					local dir = d.Magnitude > 0.1 and d.Unit or Vector3.new(1, 0, 0)
+					return Vector3.new(w.Position.X, pos.Y, w.Position.Z) + dir * (radius + 5)
+				end
+			else
+				local lp = w.CFrame:PointToObjectSpace(pos)
+				local hx, hz = w.Size.X / 2 + 1.5, w.Size.Z / 2 + 1.5
+				if math.abs(lp.X) < hx and math.abs(lp.Z) < hz and (w.Size.X > 2 or w.Size.Z > 2) then
+					-- step out across the short side of the lane
+					local outLocal
+					if w.Size.X < w.Size.Z then
+						outLocal = Vector3.new((lp.X >= 0 and 1 or -1) * (hx + 4), lp.Y, lp.Z)
+					else
+						outLocal = Vector3.new(lp.X, lp.Y, (lp.Z >= 0 and 1 or -1) * (hz + 4))
+					end
+					local out = w.CFrame:PointToWorldSpace(outLocal)
+					return Vector3.new(out.X, pos.Y, out.Z)
+				end
+			end
+		end
+	end
+	return nil
+end
+fn.inWarning = inWarning
+-- count real specials: the game moves EspecialListoEn forward each time one finishes
+plr:GetAttributeChangedSignal("EspecialListoEn"):Connect(function() if alive() and st.fighting then st.skills += 1 end end)
+task.spawn(function()
+	while alive() do
+		pcall(function()
+			if not (e.farm and e.mode == "win" and st.fighting) then return end
+			local _, hum, hrp = charParts()
+			if not hrp or userBusy() then return end
+			local escape = e.dodge and inWarning(hrp)
+			if escape then
+				if e.skill and skillReady() and enemyNear(hrp, 20) then
+					pressE(); st.dodges += 1
+				else
+					st.dodges += 1
+					if e.move == "walk" then hum:MoveTo(escape) else plr.Character:PivotTo(CFrame.new(escape) * (hrp.CFrame - hrp.Position)) end
+					task.wait(0.35)
+				end
+				return
+			end
+			if e.skill and skillReady() and enemyNear(hrp, 20) then pressE(); task.wait(0.3) end
+		end)
+		task.wait(0.05)
+	end
+end)
+
 task.spawn(function()   -- farm
 	while alive() do
 		local ok, err = pcall(function()
@@ -440,7 +552,9 @@ ML:Header({Text = "Farm"})
 toggle(ML, "Auto Farm", "farm", "PLA1Farm")
 dropdown(ML, "ฟาร์มแบบ", "mode", "PLA1Mode", {{"Win (วิ่งด่าน)", "win"}, {"Strength (ยืนโซนเทรน)", "strength"}})
 dropdown(ML, "วิธีเดิน", "move", "PLA1Move", {{"Walk", "walk"}, {"Tween", "tween"}, {"Teleport", "teleport"}})
-dropdown(ML, "Win: ถอยเมื่อเลือดต่ำกว่า", "hpLeave", "PLA1Hp", {{"90% (แทบไม่โดนเลย)", 0.9}, {"70%", 0.7}, {"50%", 0.5}, {"30% (ใกล้ตายค่อยเก็บ)", 0.3}})
+dropdown(ML, "Win: ถอยเมื่อเลือดต่ำกว่า", "hpLeave", "PLA1Hp", {{"90% (แทบไม่โดนเลย)", 0.9}, {"70%", 0.7}, {"50%", 0.5}, {"30%", 0.3}, {"20% (เสี่ยงตาย)", 0.2}, {"10% (ตายบ่อย มอนตีแรงกว่า 10%)", 0.1}})
+toggle(ML, "Auto Skill (ปุ่ม E ระหว่างสู้)", "skill", "PLA1Skill")
+toggle(ML, "หลบสกิลมอน (วงเตือนใต้ตัว)", "dodge", "PLA1Dodge")
 toggle(ML, "Auto Click", "click", "PLA1Click")
 dropdown(ML, "ความเร็วคลิก", "clickRate", "PLA1ClickRate", {{"เร็วสุด (ทุกเฟรม)", 0}, {"40 ครั้ง/วิ", 40}, {"20 ครั้ง/วิ", 20}})
 toggle(ML, "Auto buy Sword (ใช้ Win)", "buySword", "PLA1Sword")
@@ -467,9 +581,9 @@ task.spawn(function()
 			local sword = nx and ("ดาบที่ใส่ %d · ถัดไป %d ราคา %s Win"):format(num("ArmaPad", 1), nx, short(Armas.precio(nx)))
 				or ("ดาบที่ใส่ %d · ซื้อครบแล้ว"):format(num("ArmaPad", 1))
 			restoreCaps()
-			stLbl:UpdateName(("กำลังทำ: %s\n\nLevel %d / %d · Rebirth %d\nWin %s · Strength %s\n%s\n\nวิ่งไปแล้ว %d รอบ · ได้ %s Win · ไกลสุดด่าน %d\nถอยเพราะเลือดลด %d · ตาย %d · ด่านอันตราย %s\nรอบล่าสุด: %s\nRebirth ล่าสุด: %s\nซื้อดาบล่าสุด: %s\nเชื่อมต่อ: %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\n\nLevel %d / %d · Rebirth %d\nWin %s · Strength %s\n%s\n\nวิ่งไปแล้ว %d รอบ · ได้ %s Win · ไกลสุดด่าน %d\nถอยเพราะเลือดลด %d · ตาย %d · ด่านอันตราย %s\nใช้สกิล %d · หลบ %d\nรอบล่าสุด: %s\nRebirth ล่าสุด: %s\nซื้อดาบล่าสุด: %s\nเชื่อมต่อ: %s%s"):format(
 				st.act, num("Nivel", 0), meta(), num("Rebirths", 0), short(num("Wins", 0)), short(num("Fuerza", 0)), sword,
-				st.runs, short(st.wins), st.best, st.retreats, st.deaths, danger.stage == math.huge and "-" or tostring(danger.stage), st.lastRun, st.last, st.bought, st.wd,
+				st.runs, short(st.wins), st.best, st.retreats, st.deaths, danger.stage == math.huge and "-" or tostring(danger.stage), st.skills, st.dodges, st.lastRun, st.last, st.bought, st.wd,
 				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 		end)
 		task.wait(1)
