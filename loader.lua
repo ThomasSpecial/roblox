@@ -77,6 +77,7 @@ local plr = Players.LocalPlayer
 -- games that never give anyone a character: waiting for one was 30 s of nothing on screen
 local NO_CHARACTER = {
     [127888232241302] = true,   -- Anime Pixel Legends
+    [81530008908818]  = true,   -- [UPD] Pixel Rangers (2D game, no character)
 }
 say("กำลังโหลดสคริปต์ รอสักครู่", 6)
 if not plr.Character and not NO_CHARACTER[game.PlaceId] then
