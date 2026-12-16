@@ -64,6 +64,24 @@ local function norm(s) return (tostring(s or ""):lower():gsub("^%s+", ""):gsub("
 
 local st = {prefix = nil, myTurn = false, turnName = "-", choices = false, typed = "", channel = nil, meta = nil,
 	used = {}, sent = 0, lastPick = "-", listInfo = "กำลังโหลดคลังคำ"}
+-- words already answered in the current match (by anyone): kept across script reloads, cleared when a new match starts
+local usedStore = getgenv().__FTWUSED
+if type(usedStore) ~= "table" or type(usedStore.words) ~= "table" then usedStore = {table = nil, words = {}} end
+getgenv().__FTWUSED = usedStore
+st.used = usedStore.words
+local function newMatch(tbl)
+	usedStore.table = tbl
+	usedStore.words = {}
+	st.used = usedStore.words
+end
+if usedStore.table ~= plr:GetAttribute("InGame") then
+	local prev = getgenv().__FTWDBG
+	newMatch(plr:GetAttribute("InGame"))
+	-- an older build kept the list only in memory: carry it over once
+	if usedStore.table ~= nil and prev and prev.st and type(prev.st.used) == "table" and prev.st.used ~= usedStore.words then
+		for w in pairs(prev.st.used) do usedStore.words[w] = true end
+	end
+end
 getgenv().__FTWDBG = {e = e, st = st, verified = verified}
 
 -- ------------------------------------------------------------------ word lists
@@ -208,7 +226,8 @@ local function hook(name, fn)
 end
 
 hook("updateRound", function(info, _, turnPlayer, _, _, _, _, channel, meta)
-	if channel ~= st.channel then st.used = {} end
+	local tbl = plr:GetAttribute("InGame")
+	if tbl ~= nil and tbl ~= usedStore.table then newMatch(tbl) end
 	st.channel, st.meta = channel, meta
 	st.choices = type(info) == "table" and info.Choices ~= nil
 	st.prefix = type(info) == "table" and info.RequiredLetter and norm(info.RequiredLetter) or nil
@@ -237,7 +256,6 @@ hook("takeDamage", function()
 end)
 
 hook("endGame", function()
-	st.used = {}
 	st.prefix = nil
 	st.myTurn = false
 	if refresh then task.defer(refresh) end
@@ -250,6 +268,11 @@ pcall(function()
 		if refresh then task.defer(refresh) end
 	end)
 end)
+
+table.insert(conns, plr:GetAttributeChangedSignal("InGame"):Connect(function()
+	local tbl = plr:GetAttribute("InGame")
+	if tbl ~= nil then newMatch(tbl) end   -- sat down at a table = a new match
+end))
 
 local function answerBox()
 	local sg = plr.PlayerGui:FindFirstChild("ScreenGui")
