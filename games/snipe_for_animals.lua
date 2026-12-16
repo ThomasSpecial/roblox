@@ -45,7 +45,7 @@ local DEFAULTS = {
 	equipBest = false,
 	offline = false, trails = false,
 	afkUpgrade = false, farmUpgrade = false, gunBuy = false,
-	antiAfk = false,
+	antiAfk = false, afkTap = false,
 }
 local e = {}
 pcall(function()
@@ -181,24 +181,57 @@ end
 -- ------------------------------------------------------------------ server replies
 local lineRefusedAt = 0
 local eventPauseUntil = 0
-local lockUntil = 0   -- the server locks you for a few seconds after each catch (Herd.killLockFor); shots then get "Wait"
+-- After each own catch the server locks shooting for the length of the catch cutscene (Herd.killLockFor,
+-- 5-12 s by egg size). Shooting inside it only earns "Wait a moment!" toasts, so the loop waits it out.
+local lockUntil, lockEnd = 0, -100
+local pendingId, reply = nil, nil
+-- the estimate below runs a little short on some catches; every "Wait" right after a lock ends stretches it
+getgenv().__SFALOCKX = getgenv().__SFALOCKX or 0.6
+local function killLock(scale, mutation, mystery)
+	local ok, t = pcall(Herd.killLockFor, false, 0, false, tonumber(scale) or 1, mutation, mystery == true)
+	return (ok and tonumber(t)) or 6
+end
 local conns = {}
-table.insert(conns, R.HerdKill.OnClientEvent:Connect(function(herdId, userId, name)
+table.insert(conns, R.HerdKill.OnClientEvent:Connect(function(herdId, userId, name, scale, mutation, mystery)
 	if tonumber(userId) == plr.UserId then
 		st.kills = st.kills + 1
-		st.lastKill = tostring(name)
-		lockUntil = os.clock() + 2
+		st.lastKill = tostring(name) .. (type(mutation) == "string" and (" (" .. mutation .. ")") or "")
+		lockUntil = os.clock() + killLock(scale, mutation, mystery) + getgenv().__SFALOCKX
+		lockEnd = lockUntil
+		reply = "kill"
 	end
 	if herdId then skipUntil[herdId] = os.clock() + 30 end
+	if herdId ~= nil and herdId == pendingId and not reply then reply = "gone" end
 end))
 table.insert(conns, R.HerdRefused.OnClientEvent:Connect(function(herdId, why)
 	st.refused = st.refused + 1
 	st.lastRefuse = tostring(why)
 	if herdId then skipUntil[herdId] = os.clock() + (why == "Wait" and 1 or 8) end
 	if why == "Line" then lineRefusedAt = os.clock() end
-	if why == "Wait" then lockUntil = math.max(lockUntil, os.clock() + 1) end
+	if why == "Wait" then
+		if os.clock() - lockEnd < 3 then getgenv().__SFALOCKX = math.min(getgenv().__SFALOCKX + 0.5, 5) end
+		lockUntil = math.max(lockUntil, os.clock() + 0.8)
+	end
 	if why == "Event" then eventPauseUntil = os.clock() + 15 end
+	reply = tostring(why)
 end))
+
+-- Point the game's own scope at the animal before the shot, so the view follows what is being shot.
+local Scope
+pcall(function() Scope = require(plr:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("Scope")) end)
+local function aimAt(m)
+	pcall(function()
+		if not (Scope and Scope.isActive()) then return end
+		local S = getupvalues(Scope.isActive)[1]
+		if type(S) ~= "table" or not S.head or type(S.centerYaw) ~= "number" then return end
+		local dir = (m:GetPivot().Position - S.head.Position).Unit
+		local yaw = math.atan2(-dir.X, -dir.Z)
+		while yaw - S.centerYaw > math.pi do yaw = yaw - 2 * math.pi end
+		while yaw - S.centerYaw < -math.pi do yaw = yaw + 2 * math.pi end
+		S.yaw = yaw
+		S.pitch = math.asin(math.clamp(dir.Y, -1, 1))
+	end)
+end
 
 -- ------------------------------------------------------------------ snipe loop
 local shotGap = (tonumber(Herd.ShotCooldown) or 0.3) + 0.08
@@ -216,6 +249,7 @@ task.spawn(function()
 				task.wait(0.5)
 				return
 			end
+			if not wasSniping then st.snipeStart, st.snipeKills0 = os.clock(), st.kills end
 			wasSniping = true
 			if not char() then st.act = "รอเกิดใหม่" task.wait(1) return end
 			if os.clock() < eventPauseUntil then st.act = "อีเวนต์ห้ามจับ รอ" task.wait(1) return end
@@ -227,15 +261,28 @@ task.spawn(function()
 				task.wait(0.6)
 				return
 			end
-			if os.clock() < lockUntil then st.act = "รอเกมปลดล็อกหลังจับได้" task.wait(0.2) return end
+			if os.clock() < lockUntil then
+				st.act = ("จับได้แล้ว รอเกมปลดล็อกปืน %.0f วิ"):format(lockUntil - os.clock())
+				task.wait(0.2)
+				return
+			end
 			local m = pickTarget()
 			if not m then st.act = "รอสัตว์ในระยะ" task.wait(0.4) return end
+			local id = m:GetAttribute("HerdId")
+			st.act = ("เล็ง %s"):format(m.Name)
+			aimAt(m)
+			task.wait(0.15)
+			if not m.Parent then return end
 			counter = counter + 1
-			st.act = ("ยิง %s"):format(m.Name)
-			R.HerdShoot:FireServer(m:GetAttribute("HerdId"), e.lucky == true, counter)
+			pendingId, reply = id, nil
+			R.HerdShoot:FireServer(id, e.lucky == true, counter)
 			st.shots = st.shots + 1
-			skipUntil[m:GetAttribute("HerdId")] = os.clock() + 2
-			task.wait(shotGap)
+			st.act = ("ยิง %s"):format(m.Name)
+			skipUntil[id] = os.clock() + 2
+			local t0 = os.clock()
+			while not reply and os.clock() - t0 < 1.5 and alive() do task.wait(0.05) end
+			pendingId = nil
+			task.wait(math.max(0, shotGap - (os.clock() - t0)))
 		end)
 		if not ok then st.err = tostring(err) task.wait(1) end
 	end
@@ -322,6 +369,43 @@ task.spawn(function()
 	end
 end)
 
+-- Training tap: the AFK station pops a purple hand button (PlayerGui.AfkStation > Tap) every few seconds;
+-- tapping it fires AfkBoost and doubles training speed briefly. Pressed through the button's own handler.
+local function pressButton(btn)
+	if firesignal then
+		pcall(firesignal, btn.Activated)
+	elseif getconnections then
+		for _, c in ipairs(getconnections(btn.Activated)) do pcall(function() c:Fire() end) end
+	end
+end
+local tapped = setmetatable({}, {__mode = "k"})
+task.spawn(function()
+	while alive() do
+		if e.afkTap and plr:GetAttribute("AfkTraining") then
+			local gui = plr:FindFirstChildOfClass("PlayerGui")
+			gui = gui and gui:FindFirstChild("AfkStation")
+			if gui then
+				for _, tap in ipairs(gui:GetChildren()) do
+					if tap.Name == "Tap" then
+						for _, b in ipairs(tap:GetDescendants()) do
+							if b:IsA("GuiButton") and b.Active and not tapped[b] then
+								tapped[b] = true
+								task.delay(0.2 + math.random() * 0.3, function()
+									if b.Parent and alive() and e.afkTap then
+										pressButton(b)
+										st.taps = (st.taps or 0) + 1
+									end
+								end)
+							end
+						end
+					end
+				end
+			end
+		end
+		task.wait(0.15)
+	end
+end)
+
 local idleConn
 task.spawn(function()
 	while alive() do
@@ -378,6 +462,8 @@ dropdown(ML, "ยิงตัวไหนก่อน", "target", "SFATarget", {
 })
 dropdown(ML, "ตอนปิด Auto Snipe", "idle", "SFAIdle", {{"ยืนอยู่ที่เดิม", "stay"}, {"กลับเข้า AFK station (ฝึก Range)", "afk"}})
 toggle(ML, "ใช้ Lucky Snipe ตอนยิง (ใช้ของที่มี)", "lucky", "SFALucky")
+ML:Header({Text = "AFK station (ฝึก Range)"})
+toggle(ML, "Auto กดปุ่มมือตอน train (x2 ความเร็ว)", "afkTap", "SFATap")
 ML:Header({Text = "สัตว์"})
 toggle(ML, "Auto Equip Best (ใส่สัตว์ที่ดีสุดลงฟาร์ม ทุก 20 วิ)", "equipBest", "SFAEquip")
 ML:Header({Text = "เคลมฟรี"})
@@ -409,8 +495,10 @@ pcall(function() Main:Select() end)
 task.spawn(function()
 	while alive() do
 		pcall(function()
-			stLbl:UpdateName(("กำลังทำ: %s\n\nยิงไป %d นัด · จับได้ %d ตัว\nล่าสุด: %s\nโดนปฏิเสธ %d ครั้ง (ล่าสุด: %s)\n\nEquip Best: %d ครั้ง · Trail: %d รอบ · Offline: %s\nเงิน: %s%s"):format(
-				st.act, st.shots, st.kills, st.lastKill, st.refused, st.lastRefuse, st.equip, st.trails, st.offline,
+			stLbl:UpdateName(("กำลังทำ: %s\n\nยิงไป %d นัด · จับได้ %d ตัว (%s ตัว/นาที)\nล่าสุด: %s\nโดนปฏิเสธ %d ครั้ง (ล่าสุด: %s)\n\nกดปุ่มมือตอน train: %d ครั้ง\nEquip Best: %d ครั้ง · Trail: %d รอบ · Offline: %s\nเงิน: %s%s"):format(
+				st.act, st.shots, st.kills,
+				(e.snipe and st.snipeStart and os.clock() - st.snipeStart > 20) and ("%.1f"):format((st.kills - st.snipeKills0) / ((os.clock() - st.snipeStart) / 60)) or "-",
+				st.lastKill, st.refused, st.lastRefuse, st.taps or 0, st.equip, st.trails, st.offline,
 				short(money()), st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 			local lvl = tonumber(plr:GetAttribute("AfkTargetLevel")) or 0
 			local nxt = AfkStation.Levels[lvl + 1]
