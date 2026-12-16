@@ -417,8 +417,11 @@ local function winRun()
 		moveTo(target - Vector3.new(6, 0, 0), 6, 60)
 		return
 	end
-	local function lost()   -- the game ended the run under us (arena lost / sent back to the lobby)
-		if plr:GetAttribute("EnLobby") == true then return true end
+	-- the game ended the run under us (arena lost / sent back to the lobby).
+	-- EnLobby stays true for a moment after a teleport into the arena: it only counts once the game
+	-- has seen us inside (EnLobby false) during this stage, otherwise every fresh run looked "lost".
+	local function lost(seenIn)
+		if seenIn and plr:GetAttribute("EnLobby") == true then return true end
 		return cleared >= first and num("LimpioHasta", 0) < cleared
 	end
 	for s = math.max(first, cleared + 1), last do
@@ -451,16 +454,25 @@ local function winRun()
 		st.arena = box
 		st.fighting = true
 		local t0, hurt, out0, paused = os.clock(), false, nil, false
-		local lastHp
+		local lastHp, seenIn, minHp = nil, false, 1
 		while alive() and num("CarreraMax", 0) < s and os.clock() - t0 < STAGE_LIMIT do
 			local _, hum, hrp = charParts()
 			if not hum then st.fighting = false; st.deaths += 1; markDanger(s, "ตาย"); return end
 			if userBusy() then st.fighting = false; return end
-			if lost() then
+			if plr:GetAttribute("EnLobby") ~= true then seenIn = true end
+			minHp = math.min(minHp, hum.Health / math.max(hum.MaxHealth, 1))
+			if lost(seenIn) then
 				st.fighting = false
-				st.deaths += 1
-				markDanger(s, "แพ้ด่าน (เกมส่งกลับ lobby)")
-				st.act = ("ด่าน %d: แพ้ด่าน → เริ่มรอบใหม่"):format(s)
+				-- only a run that ended while we were actually getting hurt says the stage is too strong;
+				-- a reset at full HP (server reset, pad touch, lag) just starts a new run
+				if minHp < 0.5 then
+					st.deaths += 1
+					markDanger(s, "แพ้ด่าน (เกมส่งกลับ lobby)")
+					st.act = ("ด่าน %d: แพ้ด่าน → เริ่มรอบใหม่"):format(s)
+				else
+					st.resets = (st.resets or 0) + 1
+					st.act = ("ด่าน %d: เกมรีเซ็ตรอบ (เลือดยังเต็ม) → เริ่มรอบใหม่"):format(s)
+				end
 				return
 			end
 			if menuOpen() then paused = true break end
