@@ -480,6 +480,39 @@ if not alive() then return end
 restoreCaps()
 local Win = Lib:Window({Title = "Pixel Rangers", Subtitle = "Auto Boss + Infinity + Stage", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
 getgenv().__PXRW = Win
+-- the lobby's GARDEN door is a big TextButton right under where the window opens, and MacLib's background frames
+-- don't sink input: a click on an empty part of the menu went through and walked the player into the Garden.
+-- An invisible full-size button at the bottom of the window takes those clicks (its own buttons sit above it).
+task.spawn(function()
+	local roots = {game:GetService("CoreGui")}
+	pcall(function() if gethui then table.insert(roots, 1, gethui()) end end)
+	for _ = 1, 40 do
+		for _, root in ipairs(roots) do
+			for _, g in ipairs(root:GetChildren()) do
+				if g:IsA("ScreenGui") then
+					local mine = false
+					for _, d in ipairs(g:GetDescendants()) do
+						if d:IsA("TextLabel") and d.Text == "Pixel Rangers" then mine = true break end
+					end
+					local base = mine and g:FindFirstChild("Base", true)
+					if base then
+						local sinkBtn = Instance.new("TextButton")
+						sinkBtn.Name = "ClickSink"
+						sinkBtn.Text = ""
+						sinkBtn.AutoButtonColor = false
+						sinkBtn.BackgroundTransparency = 1
+						sinkBtn.Size = UDim2.fromScale(1, 1)
+						sinkBtn.ZIndex = 0
+						sinkBtn.Parent = base
+						base.Active = true
+						return
+					end
+				end
+			end
+		end
+		task.wait(0.25)
+	end
+end)
 local TG = Win:TabGroup()
 local Main = TG:Tab({Name = "Farm", Image = "rbxassetid://10723346959"})
 local ClaimTab = TG:Tab({Name = "Claim", Image = "rbxassetid://10723346959"})
