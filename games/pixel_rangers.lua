@@ -45,7 +45,7 @@ local SF = ("PixelRangers/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {
 	farm = false,
 	boss = false, bosses = {}, bossUntil = "cap", bossLoseSkip = 3,
-	fallback = "infinity", infMap = 0, story = "next",
+	fallback = "infinity", infMap = 0, story = "next", infStop = 1500, infBoss = false,
 	speed = 0, autoPlay = true,
 	quest = false, index = false,
 	antiAfk = false, reconnect = false,
@@ -260,56 +260,82 @@ end
 
 -- ------------------------------------------------------------------ one battle: start, play, wait, leave
 local BATTLE_LIMIT = 900
+local watch
 local function fight(kind, target, label)
 	lastReward = nil
 	st.act = "เริ่ม " .. label
+	local oldSnap = battleUI and battleUI.snap
 	local ok, err = pcall(function()
 		if kind == "boss" then gfn.startWorldBoss(target)
 		elseif kind == "infinity" then gfn.startInfinity(target)
 		else gfn.startStory(target) end
 	end)
 	if not ok then st.err = os.date("%H:%M ") .. tostring(err) return false end
-	-- the previous battle's result (snap.r / result panel) stays up until the new battle's first snapshot:
-	-- only count this battle as started once it is really running
+	-- the previous battle's snapshot (its result, its distance) stays until the new battle's first one arrives
+	-- (every snapshot is a new table): only count this battle as started once a new one is in
 	local function fresh()
 		if not inBattle() then return false end
 		local sn = battleUI.snap
-		return sn ~= nil and not sn.r and not (battleUI.resultOverlay and battleUI.resultOverlay.Visible)
+		return sn ~= nil and sn ~= oldSnap and not sn.r and (tonumber(sn.t) or 0) < 30
+			and not (battleUI.resultOverlay and battleUI.resultOverlay.Visible)
 	end
 	local t0 = os.clock()
 	while alive() and os.clock() - t0 < 10 and not fresh() do task.wait(0.1) end
 	if not fresh() then st.act = "เข้า " .. label .. " ไม่ได้ (ดูข้อความของเกม)"; return false end
 	lastReward = nil
+	return watch(kind, label)
+end
+fn.fight = fight
+watch = function(kind, label)
 	st.act = "กำลังสู้: " .. label
-	t0 = os.clock()
+	local t0 = os.clock()
 	local limit = kind == "infinity" and math.huge or BATTLE_LIMIT
-	while alive() and e.farm and inBattle() and not battleOver() and os.clock() - t0 < limit do task.wait(0.2) end
+	-- Infinity: leaving through the game's LOBBY button keeps the run's rewards ("Menu keeps the rewards"),
+	-- so stop at the chosen distance and start a fresh run, or step out when a picked world boss is up
+	local cut, nextBossCheck = nil, os.clock() + 15
+	while alive() and e.farm and inBattle() and not battleOver() and os.clock() - t0 < limit do
+		if kind == "infinity" then
+			local mt = battleUI.snap and tonumber(battleUI.snap.mt) or 0
+			local stop = tonumber(e.infStop) or 0
+			st.act = ("กำลังสู้: %s · %d m%s"):format(label, mt, stop > 0 and (" / " .. stop .. " m") or "")
+			if stop > 0 and mt >= stop then cut = ("ถึง %d m"):format(mt) break end
+			if e.boss and e.infBoss and os.clock() >= nextBossCheck then
+				nextBossCheck = os.clock() + 20
+				local id = bossTarget()
+				if id then cut = bossName(id) .. " ออกแล้ว → ไปตีบอส" break end
+			end
+		end
+		task.wait(0.2)
+	end
 	if not alive() then return false end
 	if not e.farm then st.act = "ปิด Auto Farm กลางการต่อสู้ (ปล่อยให้สู้ต่อเอง)"; return false end
+	if cut then
+		st.act = label .. ": " .. cut .. " → ออกเก็บรางวัล"
+		leaveBattle()
+	end
 	local tr = os.clock()
 	while alive() and not lastReward and os.clock() - tr < 3 do task.wait(0.1) end
 	local r = lastReward or {}
-	local won = r.won == true or (battleUI and battleUI.snap and battleUI.snap.r == "Victory")
+	local won = cut ~= nil or r.won == true or (battleUI and battleUI.snap and battleUI.snap.r == "Victory")
 	st.runs += 1
 	if won then st.wins += 1 else st.losses += 1 end
 	st.gems += tonumber(r.gems) or 0
 	st.gold += tonumber(r.gold) or 0
-	st.last = ("%s · %s · %s%s · +%s Gems +%s Gold"):format(os.date("%H:%M"), label, won and "ชนะ" or "แพ้",
-		r.waves and (" · " .. r.waves .. " waves") or "", short(r.gems), short(r.gold))
-	task.wait(0.8)
-	leaveBattle()
+	local dist = kind == "infinity" and battleUI.snap and battleUI.snap.mt
+	st.last = ("%s · %s · %s%s · +%s Gems +%s Gold"):format(os.date("%H:%M"), label, cut or (kind == "infinity" and "จบรอบ" or won and "ชนะ" or "แพ้"),
+		dist and (" · " .. tostring(dist) .. " m") or "", short(r.gems), short(r.gold))
+	if not cut then task.wait(0.8); leaveBattle() end
 	task.wait(1.2)
 	return true, won
 end
-fn.fight = fight
 
 local function farmStep()
 	if inBattle() then
 		-- a battle the player started (or one left over): play it out, then carry on
-		st.act = "กำลังสู้ (ที่เปิดไว้ก่อนแล้ว)"
-		local t0 = os.clock()
-		while alive() and e.farm and inBattle() and not battleOver() and os.clock() - t0 < BATTLE_LIMIT do task.wait(0.2) end
-		if alive() and e.farm and inBattle() then task.wait(0.8); leaveBattle(); task.wait(1.2) end
+		local info = battleUI.info
+		if battleOver() then leaveBattle(); task.wait(1.2) return end
+		lastReward = nil
+		watch(info.infinity and "infinity" or "other", "ด่านที่เปิดไว้ก่อน (" .. tostring(info.stage) .. ")")
 		return
 	end
 	if screen() ~= "Lobby" then st.act = "รอกลับ Lobby (" .. tostring(screen()) .. ")"; return end
@@ -527,6 +553,13 @@ dropdown(ML, "แพ้บอสติดกัน → พัก 30 นาที
 ML:Header({Text = "ตอนไม่มีบอสที่เลือก / ตีบอสเสร็จ"})
 dropdown(ML, "ไปฟาม", "fallback", "PXRFallback", {{"Infinity", "infinity"}, {"Main Stage", "story"}, {"ไม่ฟาม (รอบอส)", "none"}})
 dropdown(ML, "Infinity แมพ", "infMap", "PXRInf", infOpts)
+restoreCaps()
+ML:Input({Name = "Infinity: ถึงกี่เมตรแล้วออก + เริ่มรอบใหม่ (0 = สู้จนแพ้)", Placeholder = "1500", Default = tostring(e.infStop),
+	AcceptedCharacters = "Numeric", CharacterLimit = 6, Callback = function(v)
+		local n = tonumber(v)
+		if n then e.infStop = math.max(0, math.floor(n)); sv() end
+	end}, "PXRInfStop")
+toggle(ML, "Infinity: บอสที่เลือกออก → ออกไปตีก่อนแล้วกลับมา", "infBoss", "PXRInfBoss")
 dropdown(ML, "Main Stage ด่าน", "story", "PXRStory", storyOpts)
 ML:Header({Text = "ในการต่อสู้"})
 toggle(ML, "ลงตัวเองถ้า AUTO ของเกมล็อก", "autoPlay", "PXRAutoPlay")
