@@ -46,13 +46,14 @@ local function sv() ensureDir(); pcall(writefile, SF, HS:JSONEncode(e)) end
 sv()
 
 -- words the server accepted / rejected at your table (shared by every account on this PC)
-local verified = {accepted = {}, rejected = {}}
+local verified = {accepted = {}, rejected = {}, other = {}}
 local function loadVerified(path)
 	pcall(function()
 		if not isfile(path) then return end
 		local d = HS:JSONDecode(readfile(path))
 		for w, n in pairs(d.accepted or {}) do verified.accepted[w] = (verified.accepted[w] or 0) + n end
 		for w, n in pairs(d.rejected or {}) do if not verified.accepted[w] then verified.rejected[w] = n end end
+		for w, n in pairs(d.other or {}) do verified.other[w] = (verified.other[w] or 0) + n end
 	end)
 end
 local hadVF = false
@@ -237,15 +238,58 @@ hook("updateRound", function(info, _, turnPlayer, _, _, _, _, channel, meta)
 	if refresh then task.defer(refresh) end
 end)
 
-hook("correct", function(msgId)
+-- every table's answers reach this client (spectating); a table's MatchDisplay gets AnswerMessageId when one is accepted.
+-- Other tables can be other languages (Spanish players answered "estatuas"), and the server checks each player's own
+-- language, so words from other tables only count when they are in the English list; the rest are kept apart.
+local counted = {}
+local function inEnglish(w)
+	if commonRank[w] then return true end
+	return allText ~= nil and allText:find("\n" .. w .. "\n", 1, true) ~= nil
+end
+local function acceptMsg(msgId, mine)
+	if not msgId or counted[msgId] then return end
 	local function take(r)
-		mark("accepted", r.text)
-		st.used[norm(r.text)] = true
+		if counted[msgId] then return end
+		counted[msgId] = true
+		task.delay(120, function() counted[msgId] = nil end)
+		local w = norm(r.text)
+		if w == "" or not w:match("^%a+$") then return end
+		local ownTable = mine or (r.ch and r.ch.Name == "FTW_" .. tostring(plr:GetAttribute("InGame")))
+		if ownTable then
+			mark("accepted", w)
+			st.used[w] = true
+		elseif inEnglish(w) then
+			mark("accepted", w)
+			st.fromOthers = (st.fromOthers or 0) + 1
+		else
+			verified.other[w] = (verified.other[w] or 0) + 1
+			vDirty = true
+		end
 	end
-	local rec = msgs[msgId]
-	if rec then take(rec) return end
-	task.delay(1, function() local r = msgs[msgId] if r then take(r) end end)
-end)
+	if msgs[msgId] then take(msgs[msgId]) return end
+	task.spawn(function()
+		for _ = 1, 10 do
+			task.wait(0.3)
+			if msgs[msgId] then take(msgs[msgId]) return end
+		end
+	end)
+end
+
+hook("correct", function(msgId) acceptMsg(msgId, true) end)
+
+do
+	local CollectionService = game:GetService("CollectionService")
+	local watched = {}
+	local function watchBoard(b)
+		if watched[b] then return end
+		watched[b] = true
+		table.insert(conns, b:GetAttributeChangedSignal("AnswerMessageId"):Connect(function()
+			if alive() then acceptMsg(b:GetAttribute("AnswerMessageId"), false) end
+		end))
+	end
+	for _, b in ipairs(CollectionService:GetTagged("GameBillboard")) do watchBoard(b) end
+	table.insert(conns, CollectionService:GetInstanceAddedSignal("GameBillboard"):Connect(watchBoard))
+end
 
 hook("takeDamage", function()
 	local rec = st.channel and lastByChannel[st.channel]
@@ -502,7 +546,7 @@ dropdown(ML, "เรียงคำแบบ", "sort", "FTWSort", {
 dropdown(ML, "จำนวนคำที่โชว์", "count", "FTWCount", {{"10 คำ", 10}, {"6 คำ", 6}, {"16 คำ", 16}})
 toggle(ML, "กดคำแล้วส่งเลย (ไม่ต้องกด Enter)", "autoSend", "FTWAutoSend")
 dropdown(ML, "ความเร็วพิมพ์ตอนกดคำ", "typeDelay", "FTWDelay", {{"ไว (0.03 วิ/ตัว)", 0.03}, {"ทันที", 0}, {"เหมือนคน (0.08 วิ/ตัว)", 0.08}})
-ML:Label({Text = "ตอนเปิด จะมีกล่องคำแนะนำทางขวาของจอ (ลากย้ายได้)\nกดคำเพื่อพิมพ์ลงช่องตอบ แล้วกด Enter เอง (หรือเปิด 'กดคำแล้วส่งเลย')\n✓ สีเขียว = คำที่เซิร์ฟเวอร์เคยให้ผ่านจริง (จดอัตโนมัติจากทุกคนบนโต๊ะ)\nคำที่เคยโดนตีกลับจะไม่โชว์ · คำที่ใช้ไปแล้วในเกมนี้จะไม่โชว์"})
+ML:Label({Text = "ตอนเปิด จะมีกล่องคำแนะนำทางขวาของจอ (ลากย้ายได้)\nกดคำเพื่อพิมพ์ลงช่องตอบ แล้วกด Enter เอง (หรือเปิด 'กดคำแล้วส่งเลย')\n✓ สีเขียว = คำที่เซิร์ฟเวอร์เคยให้ผ่านจริง (จดอัตโนมัติจากทุกคน ทุกโต๊ะ)\nคำที่เคยโดนตีกลับจะไม่โชว์ · คำที่ใช้ไปแล้วในเกมนี้จะไม่โชว์"})
 local MR = Main:Section({Side = "Right"})
 MR:Header({Text = "สถานะ"})
 local stLbl = MR:Label({Text = "-"})
@@ -520,11 +564,11 @@ task.spawn(function()
 			local na, nr = 0, 0
 			for _ in pairs(verified.accepted) do na = na + 1 end
 			for _ in pairs(verified.rejected) do nr = nr + 1 end
-			stLbl:UpdateName(("ตัวช่วย: %s\n%s\n\nโต๊ะ: %s\nขึ้นต้น: %s · %s\nคำล่าสุดที่กด: %s\n\nเกมให้ผ่าน %d คำ · โดนตีกลับ %d คำ"):format(
+			stLbl:UpdateName(("ตัวช่วย: %s\n%s\n\nโต๊ะ: %s\nขึ้นต้น: %s · %s\nคำล่าสุดที่กด: %s\n\nเกมให้ผ่าน %d คำ · โดนตีกลับ %d คำ\nเก็บจากโต๊ะอื่นรอบนี้ %d คำ"):format(
 				e.helper and "เปิดอยู่" or "ปิดอยู่", st.listInfo,
 				plr:GetAttribute("InGame") and tostring(plr:GetAttribute("InGame")) or "ไม่ได้นั่งโต๊ะ",
 				st.prefix and st.prefix:upper() or "-", st.myTurn and "ตาคุณ" or ("ตา " .. st.turnName),
-				st.lastPick, na, nr))
+				st.lastPick, na, nr, st.fromOthers or 0))
 		end)
 		task.wait(1)
 	end
