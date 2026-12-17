@@ -201,6 +201,7 @@ getgenv().__FTWDBG.suggest = suggestions
 local msgs, lastByChannel = {}, {}
 local conns, evConns = {}, {}
 local refresh   -- forward
+local dirty = false   -- game-thread callbacks only flag; our own loop redraws (game threads cannot touch CoreGui)
 
 local function mark(bucket, word)
 	word = norm(word)
@@ -235,7 +236,7 @@ hook("updateRound", function(info, _, turnPlayer, _, _, _, _, channel, meta)
 	st.myTurn = turnPlayer == plr
 	st.turnName = typeof(turnPlayer) == "Instance" and turnPlayer.DisplayName or "-"
 	st.typed = ""
-	if refresh then task.defer(refresh) end
+	dirty = true
 end)
 
 -- every table's answers reach this client (spectating); a table's MatchDisplay gets AnswerMessageId when one is accepted.
@@ -302,14 +303,14 @@ end)
 hook("endGame", function()
 	st.prefix = nil
 	st.myTurn = false
-	if refresh then task.defer(refresh) end
+	dirty = true
 end)
 
 pcall(function()
 	evConns[#evConns + 1] = ev.connect("answerTextChanged", function(text)
 		if not alive() then return end
 		st.typed = norm(text)
-		if refresh then task.defer(refresh) end
+		dirty = true
 	end)
 end)
 
@@ -491,9 +492,15 @@ refresh = function()
 end
 
 task.spawn(function()
+	restoreCaps()
+	local last = 0
 	while alive() do
-		pcall(refresh)
-		task.wait(0.5)
+		if dirty or os.clock() - last >= 0.5 then
+			dirty = false
+			last = os.clock()
+			pcall(refresh)
+		end
+		task.wait(0.05)
 	end
 end)
 
@@ -521,7 +528,7 @@ local TG = Win:TabGroup()
 local Main = TG:Tab({Name = "ช่วยคิด", Image = "rbxassetid://10723346959"})
 local Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"})
 local function toggle(sec, name, key, flag)
-	sec:Toggle({Name = name, Default = e[key], Callback = function(v) e[key] = v; sv(); lastKey = nil; task.defer(refresh) end}, flag)
+	sec:Toggle({Name = name, Default = e[key], Callback = function(v) e[key] = v; sv(); lastKey = nil; dirty = true end}, flag)
 end
 local function dropdown(sec, name, key, flag, opts)
 	local labels, byLabel, def = {}, {}, 1
@@ -531,7 +538,7 @@ local function dropdown(sec, name, key, flag, opts)
 		if type(v) == "table" then
 			for k, on in pairs(v) do if type(k) == "number" and type(on) == "string" then v = on break elseif on == true then v = k break end end
 		end
-		if byLabel[v] ~= nil then e[key] = byLabel[v]; sv(); lastKey = nil; task.defer(refresh) end
+		if byLabel[v] ~= nil then e[key] = byLabel[v]; sv(); lastKey = nil; dirty = true end
 	end}, flag)
 end
 
