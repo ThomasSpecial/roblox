@@ -120,16 +120,44 @@ local function buildCands(letters)
 			if learned.ok[w] then known[#known + 1] = w else rest[#rest + 1] = w end
 		end
 	end
-	local function score(w)
-		local len = utf8.len(w) or 0
-		if e.order == "short" then return -len end
-		return math.min(len, 12) * 100 - math.max(0, len - 12)
+	local function len(w) return utf8.len(w) or 0 end
+	local function longSort(list)
+		table.sort(list, function(a, b)
+			local la, lb = len(a), len(b)
+			local sa, sb = math.min(la, 12) * 100 - math.max(0, la - 12), math.min(lb, 12) * 100 - math.max(0, lb - 12)
+			if sa ~= sb then return sa > sb end
+			return a < b
+		end)
 	end
-	table.sort(known, function(a, b) return score(a) > score(b) end)
-	table.sort(rest, function(a, b) return score(a) > score(b) end)
-	local out = {}
-	for _, w in ipairs(known) do out[#out + 1] = w end
-	for _, w in ipairs(rest) do out[#out + 1] = w end
+	local function shortSort(list)
+		table.sort(list, function(a, b)
+			local la, lb = len(a), len(b)
+			if la ~= lb then return la < lb end
+			return a < b
+		end)
+	end
+	local function merged(sorter)
+		local k, r = table.clone(known), table.clone(rest)
+		sorter(k); sorter(r)
+		local out = {}
+		for _, w in ipairs(k) do out[#out + 1] = w end
+		for _, w in ipairs(r) do out[#out + 1] = w end
+		return out
+	end
+	local out
+	if e.order == "short" then
+		out = merged(shortSort)
+	elseif e.order == "mix" then
+		local L, S, seen = merged(longSort), merged(shortSort), {}
+		out = {}
+		for i = 1, math.max(#L, #S) do
+			for _, w in ipairs({L[i], S[i]}) do
+				if w and not seen[w] then seen[w] = true; out[#out + 1] = w end
+			end
+		end
+	else
+		out = merged(longSort)
+	end
 	return out, #known
 end
 
@@ -300,6 +328,26 @@ local function label(y, h, size, color, font)
 end
 local head = label(6, 22, 16, Color3.fromRGB(235, 238, 245), Enum.Font.GothamBold)
 local sub = label(28, 16, 12, Color3.fromRGB(150, 156, 170), Enum.Font.Gotham)
+head.Size = UDim2.new(1, -96, 0, 22)
+local ORDER_NAME = {long = "ยาว", short = "สั้น", mix = "ผสม"}
+local ORDER_NEXT = {long = "short", short = "mix", mix = "long"}
+local modeBtn = Instance.new("TextButton")
+modeBtn.Size = UDim2.fromOffset(76, 22)
+modeBtn.Position = UDim2.new(1, -84, 0, 6)
+modeBtn.BackgroundColor3 = Color3.fromRGB(60, 70, 96)
+modeBtn.BorderSizePixel = 0
+modeBtn.Font = Enum.Font.GothamBold
+modeBtn.TextSize = 13
+modeBtn.TextColor3 = Color3.fromRGB(235, 238, 245)
+modeBtn.Text = "คำ: ยาว"
+modeBtn.Parent = panel
+Instance.new("UICorner", modeBtn).CornerRadius = UDim.new(0, 6)
+modeBtn.MouseButton1Click:Connect(function()
+	e.order = ORDER_NEXT[e.order] or "long"
+	sv()
+	st.needBuild = st.letters ~= nil
+	dirty = true
+end)
 
 local list = Instance.new("Frame")
 list.BackgroundTransparency = 1
@@ -353,6 +401,7 @@ for i = 1, 20 do button(i).Visible = false end   -- made up front, on the script
 
 local function refresh()
 	restoreCaps()
+	modeBtn.Text = "คำ: " .. (ORDER_NAME[e.order] or "ยาว")
 	panel.Visible = e.helper and (st.letters ~= nil or st.inMatch)
 	if not panel.Visible then return end
 	if not st.letters then
@@ -448,7 +497,7 @@ end
 local ML = Main:Section({Side = "Left"})
 ML:Header({Text = "ตัวช่วยหาคำ"})
 toggle(ML, "เปิดกล่องแนะนำคำ (กดคำเพื่อส่ง)", "helper", "TLBHelper")
-dropdown(ML, "เรียงคำแบบ", "order", "TLBOrder", {{"ยาวก่อน (คะแนนเยอะ)", "long"}, {"สั้นก่อน (คำง่าย)", "short"}})
+dropdown(ML, "เรียงคำแบบ", "order", "TLBOrder", {{"ยาวก่อน (คะแนนเยอะ)", "long"}, {"สั้นก่อน (พิมพ์ไว)", "short"}, {"ผสม ยาว + สั้น", "mix"}})
 dropdown(ML, "จำนวนคำที่โชว์", "count", "TLBCount", {{"12 คำ", 12}, {"8 คำ", 8}, {"20 คำ", 20}})
 ML:Label({Text = "คำสีเขียว = เช็คกับเซิร์ฟเวอร์แล้วว่าผ่าน · ตัวเลข = จำนวนตัวอักษร (ยิ่งยาวยิ่งได้เยอะ)\nคำสีเทา ? = ยังไม่ได้เช็ค\nคำที่โดนตีกลับว่าไม่มีในพจนานุกรม จะไม่โชว์อีก\nคะแนน = 10 ต่อตัวอักษร (สูงสุด 12 ตัว) + โบนัสถ้าไม่ซ้ำใคร"})
 
