@@ -38,7 +38,7 @@ local SF = ("%s/state_%d.json"):format(DIR, plr.UserId)
 local LF = DIR .. "/learned.json"
 local WF = DIR .. "/words_th.txt"
 local WURL = "https://raw.githubusercontent.com/PyThaiNLP/pythainlp/dev/pythainlp/corpus/words_th.txt"
-local DEFAULTS = {helper = false, order = "long", count = 12}
+local DEFAULTS = {helper = false, order = "family", count = 12}
 local e = {}
 pcall(function()
 	if isfile(SF) then
@@ -65,6 +65,7 @@ local function markBad(w, why) if w and w ~= "" and not learned.ok[w] then learn
 
 -- ------------------------------------------------------------------ word list
 local words = {}      -- cleaned Thai words
+local wordSet = {}    -- word -> true (to tell real compounds: base + another word)
 local st = {listInfo = "กำลังโหลดคำ", letters = nil, round = 0, rounds = 0, startsAt = 0, endsAt = 0, inMatch = false,
 	sent = {}, checked = {}, verified = 0, found = 0, points = 0, rejected = 0, lastPick = "-", cands = {}, games = 0}
 getgenv().__TLBDBG = {e = e, st = st, learned = learned}
@@ -95,13 +96,14 @@ task.spawn(function()
 			local len = utf8.len(w) or 0
 			if len >= 2 and len <= 30 and not seen[w] then
 				seen[w] = true
+				wordSet[w] = true
 				n += 1
 				words[n] = w
 			end
 		end
 		if n % 4000 == 0 then task.wait() end
 	end
-	for w in pairs(learned.ok) do if not seen[w] then seen[w] = true; n += 1; words[n] = w end end
+	for w in pairs(learned.ok) do wordSet[w] = true; if not seen[w] then seen[w] = true; n += 1; words[n] = w end end
 	st.listInfo = n > 0 and ("คลังคำ %d คำ"):format(n) or "โหลดคำไม่สำเร็จ (ต่อเน็ตไม่ได้?)"
 end)
 
@@ -145,7 +147,42 @@ local function buildCands(letters)
 		return out
 	end
 	local out
-	if e.order == "short" then
+	if e.order == "family" then
+		-- word families: a short base that already has the letters + every word built on it
+		-- (ทหาร -> ทหารบก, ทหารเรือ, ทหารไทย): one base gives many words that are quick to type
+		local all = {}
+		for _, w in ipairs(known) do all[#all + 1] = w end
+		for _, w in ipairs(rest) do all[#all + 1] = w end
+		table.sort(all)
+		local fams = {}
+		for i, b in ipairs(all) do
+			local lb = len(b)
+			if lb >= 2 and lb <= 7 then
+				local ext = {}
+				local j = i + 1
+				while j <= #all and all[j]:sub(1, #b) == b do
+					local tail = all[j]:sub(#b + 1)
+					if wordSet[tail] and (utf8.len(tail) or 0) >= 2 then ext[#ext + 1] = all[j] end
+					j += 1
+				end
+				if #ext > 1 then fams[#fams + 1] = {base = b, ext = ext} end
+			end
+		end
+		table.sort(fams, function(a, b)
+			if #a.ext ~= #b.ext then return #a.ext > #b.ext end
+			return len(a.base) < len(b.base)
+		end)
+		local seen = {}
+		out = {}
+		local function add(w) if not seen[w] then seen[w] = true; out[#out + 1] = w end end
+		for _, f in ipairs(fams) do
+			add(f.base)
+			shortSort(f.ext)
+			for _, w in ipairs(f.ext) do add(w) end
+		end
+		local leftover = merged(shortSort)
+		for _, w in ipairs(leftover) do add(w) end
+	elseif e.order == "short" then
 		out = merged(shortSort)
 	elseif e.order == "mix" then
 		local L, S, seen = merged(longSort), merged(shortSort), {}
@@ -328,12 +365,12 @@ local function label(y, h, size, color, font)
 end
 local head = label(6, 22, 16, Color3.fromRGB(235, 238, 245), Enum.Font.GothamBold)
 local sub = label(28, 16, 12, Color3.fromRGB(150, 156, 170), Enum.Font.Gotham)
-head.Size = UDim2.new(1, -96, 0, 22)
-local ORDER_NAME = {long = "ยาว", short = "สั้น", mix = "ผสม"}
-local ORDER_NEXT = {long = "short", short = "mix", mix = "long"}
+head.Size = UDim2.new(1, -112, 0, 22)
+local ORDER_NAME = {family = "ต่อยอด", long = "ยาว", short = "สั้น", mix = "ผสม"}
+local ORDER_NEXT = {family = "short", short = "long", long = "mix", mix = "family"}
 local modeBtn = Instance.new("TextButton")
-modeBtn.Size = UDim2.fromOffset(76, 22)
-modeBtn.Position = UDim2.new(1, -84, 0, 6)
+modeBtn.Size = UDim2.fromOffset(92, 22)
+modeBtn.Position = UDim2.new(1, -100, 0, 6)
 modeBtn.BackgroundColor3 = Color3.fromRGB(60, 70, 96)
 modeBtn.BorderSizePixel = 0
 modeBtn.Font = Enum.Font.GothamBold
@@ -415,14 +452,21 @@ local function refresh()
 	head.Text = ("ตัวอักษร: %s  ·  รอบ %d/%d"):format(table.concat(st.letters, " + "), st.round, st.rounds)
 	local left = math.max(0, math.floor(st.endsAt - now()))
 	sub.Text = ("%d วิ · เช็คผ่านแล้ว %d คำ · สีเขียว = ชัวร์ · กดคำเพื่อส่ง"):format(left, st.verified + (st.nKnown or 0))
-	local pick, nOk = {}, 0
-	for _, w in ipairs(st.cands) do
-		if #pick >= e.count then break end
-		if learned.ok[w] and not st.sent[w] then pick[#pick + 1] = w; nOk += 1 end
-	end
-	for _, w in ipairs(st.cands) do
-		if #pick >= e.count then break end
-		if not learned.ok[w] and not learned.bad[w] and not st.sent[w] then pick[#pick + 1] = w end
+	local pick = {}
+	if e.order == "family" then
+		for _, w in ipairs(st.cands) do
+			if #pick >= e.count then break end
+			if not learned.bad[w] and not st.sent[w] then pick[#pick + 1] = w end
+		end
+	else
+		for _, w in ipairs(st.cands) do
+			if #pick >= e.count then break end
+			if learned.ok[w] and not st.sent[w] then pick[#pick + 1] = w end
+		end
+		for _, w in ipairs(st.cands) do
+			if #pick >= e.count then break end
+			if not learned.ok[w] and not learned.bad[w] and not st.sent[w] then pick[#pick + 1] = w end
+		end
 	end
 	local shown = 0
 	for _, w in ipairs(pick) do
@@ -497,7 +541,7 @@ end
 local ML = Main:Section({Side = "Left"})
 ML:Header({Text = "ตัวช่วยหาคำ"})
 toggle(ML, "เปิดกล่องแนะนำคำ (กดคำเพื่อส่ง)", "helper", "TLBHelper")
-dropdown(ML, "เรียงคำแบบ", "order", "TLBOrder", {{"ยาวก่อน (คะแนนเยอะ)", "long"}, {"สั้นก่อน (พิมพ์ไว)", "short"}, {"ผสม ยาว + สั้น", "mix"}})
+dropdown(ML, "เรียงคำแบบ", "order", "TLBOrder", {{"คำต่อยอด (ทหาร → ทหารบก ทหารเรือ)", "family"}, {"สั้นก่อน (พิมพ์ไว)", "short"}, {"ยาวก่อน (คะแนนเยอะ)", "long"}, {"ผสม ยาว + สั้น", "mix"}})
 dropdown(ML, "จำนวนคำที่โชว์", "count", "TLBCount", {{"12 คำ", 12}, {"8 คำ", 8}, {"20 คำ", 20}})
 ML:Label({Text = "คำสีเขียว = เช็คกับเซิร์ฟเวอร์แล้วว่าผ่าน · ตัวเลข = จำนวนตัวอักษร (ยิ่งยาวยิ่งได้เยอะ)\nคำสีเทา ? = ยังไม่ได้เช็ค\nคำที่โดนตีกลับว่าไม่มีในพจนานุกรม จะไม่โชว์อีก\nคะแนน = 10 ต่อตัวอักษร (สูงสุด 12 ตัว) + โบนัสถ้าไม่ซ้ำใคร"})
 
