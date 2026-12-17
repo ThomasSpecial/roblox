@@ -148,6 +148,7 @@ local PLACE_SCRIPTS = {
     [81530008908818]  = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/pixel_rangers.lua",     -- [UPD] Pixel Rangers
     [91704854174760]  = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/finish_the_word.lua",   -- [NEW] Finish The Word (word helper)
     [134649509355224] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/snipe_for_animals.lua", -- [NEW] Snipe For Animals
+    [126700219837221] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/thai_letters_battle.lua", -- [NEW] Thai Letters Battle (word helper)
 }
 
 local url = PLACE_SCRIPTS[game.PlaceId]
