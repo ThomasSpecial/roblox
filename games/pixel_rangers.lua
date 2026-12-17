@@ -48,6 +48,7 @@ local DEFAULTS = {
 	fallback = "infinity", infMap = 0, story = "next", infStop = 1500, infBoss = false,
 	speed = 0, autoPlay = true,
 	quest = false, index = false,
+	gate = false, gateKinds = "red",
 	antiAfk = false, reconnect = false,
 }
 local e = {}
@@ -229,6 +230,85 @@ local function infinityTarget()
 	if best then return best.index, best.name end
 	return nil, "ยังไม่ปลด Infinity"
 end
+-- Garden gates: request("GateInfo") -> {ok, cleared, gate = {kind = "blue"/"red", open, cycle, closesAt, nextAt, now}}.
+-- A gate is open ~3 min every 20 min and pays one win per cycle (cleared = true after it). The garden's
+-- ENTER GATE button calls the client's enterGate(kind) = request("EnterGate", kind).
+local gateCache = {at = -100, info = nil}
+local gateTries = {}
+local function gateInfo(force)
+	if force or os.clock() - gateCache.at > 8 then
+		gateCache.at = os.clock()
+		local r = request("GateInfo")
+		if type(r) == "table" and r.ok ~= false then gateCache.info = r end
+	end
+	return gateCache.info
+end
+local function gateTarget()
+	if not e.gate then return nil, "ปิดอยู่" end
+	local r = gateInfo()
+	local g = r and r.gate
+	if type(g) ~= "table" then return nil, "อ่านข้อมูลประตูไม่ได้" end
+	local now = tonumber(g.now) and (g.now + (os.clock() - gateCache.at)) or os.time()
+	local name = g.kind == "red" and "Red Gate" or "Blue Gate"
+	if not (g.open and now < (tonumber(g.closesAt) or 0)) then
+		local wait = math.max(0, math.floor((tonumber(g.nextAt) or now) - now))
+		st.gateInfo = ("ประตูถัดไปใน %d:%02d"):format(wait // 60, wait % 60)
+		if wait <= 0 then gateCache.at = -100 end
+		return nil, st.gateInfo
+	end
+	local left = math.max(0, math.floor((tonumber(g.closesAt) or now) - now))
+	st.gateInfo = ("%s เปิดอยู่ · ปิดใน %d:%02d%s"):format(name, left // 60, left % 60, r.cleared and " · รอบนี้ชนะแล้ว" or "")
+	if r.cleared then return nil, name .. " รอบนี้ชนะแล้ว" end
+	if e.gateKinds == "red" and g.kind ~= "red" then return nil, name .. " ไม่ได้เลือกไว้" end
+	if left < 20 then return nil, name .. " ใกล้ปิดแล้ว" end
+	if (gateTries[g.cycle] or 0) >= 2 then return nil, name .. " แพ้ 2 ครั้งในรอบนี้แล้ว" end
+	return g.kind, name, g.cycle
+end
+fn.gateInfo, fn.gateTarget = gateInfo, gateTarget
+
+-- The server only lets you in when your garden avatar stands at the portal ("Walk up to the gate first.").
+-- The garden is server-driven: join with EnterSocialRoom, steer with SocialRoom:FireServer(direction Vector2)
+-- like the arrow keys do, read our x/y from the room updates. In range = ((dx/48)^2 + (dy/17)^2 <= 9).
+local SocialRoom = Remotes:WaitForChild("SocialRoom")
+local GardenMap do local ok, m = pcall(function() return require(G2.Config.GardenMap) end) GardenMap = ok and m or nil end
+local function walkToGate(kind, spot)
+	local r = request("EnterSocialRoom")
+	if not (type(r) == "table" and r.ok) then return false, "เข้าสวนไม่ได้" end
+	local pos
+	local function readRoom(room)
+		if type(room) ~= "table" then return end
+		for _, a in pairs(room) do
+			if type(a) == "table" and tonumber(a.id) == plr.UserId and tonumber(a.x) and tonumber(a.y) then pos = Vector2.new(a.x, a.y) end
+		end
+	end
+	readRoom(r.room)
+	local conn = SocialRoom.OnClientEvent:Connect(function(room) readRoom(room) end)
+	local target
+	pcall(function()
+		local name = kind == "red" and "RedPortal" or "BluePortal"
+		local at = GardenMap.setGate(kind, spot, true)
+		for _, p in pairs(GardenMap.portals) do if p.name == name then target = p.point end end
+		target = target or (typeof(at) == "Vector2" and at)
+	end)
+	if not (target and pos) then conn:Disconnect() return false, "หาตำแหน่งประตูไม่เจอ" end
+	local function near() local d = pos - target return (d.X / 48) ^ 2 + (d.Y / 17) ^ 2 <= 6 end
+	local t0, lastPos, lastMove, side = os.clock(), pos, os.clock(), 0
+	while alive() and not near() and os.clock() - t0 < 45 do
+		local dir = (target - pos)
+		dir = dir.Magnitude > 0 and dir.Unit or Vector2.zero
+		if (pos - lastPos).Magnitude > 4 then lastPos, lastMove = pos, os.clock() end
+		if os.clock() - lastMove > 1.2 then side = side == 1 and -1 or 1; lastMove = os.clock() end   -- blocked: slide sideways for a bit
+		if side ~= 0 and os.clock() - lastMove < 0.8 then dir = (dir + Vector2.new(-dir.Y, dir.X) * side * 1.5).Unit else side = 0 end
+		st.act = ("เดินไป %s (%d)"):format(kind == "red" and "Red Gate" or "Blue Gate", math.floor((target - pos).Magnitude))
+		SocialRoom:FireServer(dir)
+		task.wait(0.06)
+	end
+	SocialRoom:FireServer(Vector2.zero)
+	conn:Disconnect()
+	return near(), near() and "ถึงประตูแล้ว" or "เดินไม่ถึงประตู"
+end
+fn.walkToGate = walkToGate
+
 local storyLoss = {streak = 0, skipUntil = 0}
 local function storyTarget()
 	local info = request("StageInfo")
@@ -266,7 +346,19 @@ local function fight(kind, target, label)
 	st.act = "เริ่ม " .. label
 	local oldSnap = battleUI and battleUI.snap
 	local ok, err = pcall(function()
-		if kind == "boss" then gfn.startWorldBoss(target)
+		if kind == "gate" then
+			local g = gateCache.info and gateCache.info.gate
+			local ok2, why = walkToGate(target, g and g.spot)
+			if not ok2 then error(why) end
+			task.wait(0.3)
+			if gfn.enterGate then
+				if not gfn.enterGate(target) then error("เกมไม่ให้เข้าประตู") end
+			else
+				local r = request("EnterGate", target)
+				if not (r and r.ok) then error(tostring(r and r.err or "EnterGate failed")) end
+				if not r.countdown and gfn.show then gfn.show("Battle") end
+			end
+		elseif kind == "boss" then gfn.startWorldBoss(target)
 		elseif kind == "infinity" then gfn.startInfinity(target)
 		else gfn.startStory(target) end
 	end)
@@ -280,7 +372,8 @@ local function fight(kind, target, label)
 			and not (battleUI.resultOverlay and battleUI.resultOverlay.Visible)
 	end
 	local t0 = os.clock()
-	while alive() and os.clock() - t0 < 10 and not fresh() do task.wait(0.1) end
+	local startWait = kind == "gate" and 25 or 10   -- a gate can open with a short countdown first
+	while alive() and os.clock() - t0 < startWait and not fresh() do task.wait(0.1) end
 	if not fresh() then st.act = "เข้า " .. label .. " ไม่ได้ (ดูข้อความของเกม)"; return false end
 	lastReward = nil
 	return watch(kind, label)
@@ -292,8 +385,14 @@ watch = function(kind, label)
 	local limit = kind == "infinity" and math.huge or BATTLE_LIMIT
 	-- Infinity: leaving through the game's LOBBY button keeps the run's rewards ("Menu keeps the rewards"),
 	-- so stop at the chosen distance and start a fresh run, or step out when a picked world boss is up
-	local cut, nextBossCheck = nil, os.clock() + 15
+	local cut, nextBossCheck, nextGateCheck = nil, os.clock() + 15, os.clock() + 5
 	while alive() and e.farm and inBattle() and not battleOver() and os.clock() - t0 < limit do
+		-- a picked gate opened: step out of Infinity (rewards are kept) or a story stage and go fight it
+		if e.gate and (kind == "infinity" or kind == "story") and os.clock() >= nextGateCheck then
+			nextGateCheck = os.clock() + 10
+			local gk, gname = gateTarget()
+			if gk then cut = gname .. " เปิด → ไปตีประตู" break end
+		end
 		if kind == "infinity" then
 			local mt = battleUI.snap and tonumber(battleUI.snap.mt) or 0
 			local stop = tonumber(e.infStop) or 0
@@ -339,6 +438,20 @@ local function farmStep()
 		return
 	end
 	if screen() ~= "Lobby" then st.act = "รอกลับ Lobby (" .. tostring(screen()) .. ")"; return end
+	local gk, gname, gcycle = gateTarget()
+	if gk then
+		local done, won = fight("gate", gk, gname)
+		if done then
+			st.gateRuns = (st.gateRuns or 0) + 1
+			if won then st.gateWins = (st.gateWins or 0) + 1 else gateTries[gcycle] = (gateTries[gcycle] or 0) + 1 end
+		else
+			gateTries[gcycle] = (gateTries[gcycle] or 0) + 1
+		end
+		gateInfo(true)
+		request("LeaveSocialRoom")
+		if gfn.show and screen() ~= "Lobby" and not inBattle() then pcall(gfn.show, "Lobby") end
+		return
+	end
 	local id, why = bossTarget()
 	if id then
 		local done, won = fight("boss", id, bossName(id))
@@ -583,6 +696,9 @@ do
 end
 dropdown(ML, "ตีบอสจนกว่า", "bossUntil", "PXRBossUntil", {{"เพชรบอสวันนี้ครบ (700)", "cap"}, {"ตีไปเรื่อยๆ", "forever"}, {"ครบ 5 รอบ", 5}, {"ครบ 10 รอบ", 10}, {"ครบ 20 รอบ", 20}})
 dropdown(ML, "แพ้บอสติดกัน → พัก 30 นาที", "bossLoseSkip", "PXRBossLose", {{"แพ้ 3 ครั้ง", 3}, {"แพ้ 1 ครั้ง", 1}, {"แพ้ 5 ครั้ง", 5}, {"ไม่พัก", 0}})
+ML:Header({Text = "Garden Gate (ประตูแดง / ฟ้า)"})
+toggle(ML, "ตีประตูตอนเปิด แล้วกลับลูปเดิม", "gate", "PXRGate")
+dropdown(ML, "ประตูที่จะตี", "gateKinds", "PXRGateKinds", {{"Red Gate อย่างเดียว", "red"}, {"Red + Blue Gate", "both"}})
 ML:Header({Text = "ตอนไม่มีบอสที่เลือก / ตีบอสเสร็จ"})
 dropdown(ML, "ไปฟาม", "fallback", "PXRFallback", {{"Infinity", "infinity"}, {"Main Stage", "story"}, {"ไม่ฟาม (รอบอส)", "none"}})
 dropdown(ML, "Infinity แมพ", "infMap", "PXRInf", infOpts)
@@ -628,8 +744,8 @@ task.spawn(function()
 			local s = ui and ui.snap
 			local bat = inBattle() and s and ("แร่ %s/%s (Lv %s) · ลงไป %d ตัว · อัปแร่ %d ครั้ง%s"):format(tostring(s.m), tostring(s.mc), tostring(s.ml), st.deploys, st.upgrades,
 				ui.info and ui.info.autoLocked and " · AUTO ล็อก (สคริปต์ลงเอง)" or " · ใช้ AUTO ของเกม") or "-"
-			stLbl:UpdateName(("กำลังทำ: %s\nบอส: %s%s\nการต่อสู้: %s\n\nสู้ไปแล้ว %d ครั้ง (ชนะ %d · แพ้ %d) · บอส %d ครั้ง\nได้ %s Gems · %s Gold\nล่าสุด: %s\nเชื่อมต่อ: %s%s"):format(
-				st.act, st.bossInfo, (st.bossWhy and not st.act:find("บอส", 1, true)) and ("\nไม่ตีบอสเพราะ: " .. st.bossWhy) or "", bat,
+			stLbl:UpdateName(("กำลังทำ: %s\nประตู: %s · ตีไป %d (ชนะ %d)\nบอส: %s%s\nการต่อสู้: %s\n\nสู้ไปแล้ว %d ครั้ง (ชนะ %d · แพ้ %d) · บอส %d ครั้ง\nได้ %s Gems · %s Gold\nล่าสุด: %s\nเชื่อมต่อ: %s%s"):format(
+				st.act, e.gate and (st.gateInfo or "-") or "ปิดอยู่", st.gateRuns or 0, st.gateWins or 0, st.bossInfo, (st.bossWhy and not st.act:find("บอส", 1, true)) and ("\nไม่ตีบอสเพราะ: " .. st.bossWhy) or "", bat,
 				st.runs, st.wins, st.losses, st.bossRuns, short(st.gems), short(st.gold), st.last, st.wd,
 				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 			clLbl:UpdateName(("Quest: %s\nเคลมไปแล้ว %d อัน\nล่าสุด: %s\n\nIndex: %s\nเคลมไปแล้ว %d ตัว\nล่าสุด: %s"):format(
