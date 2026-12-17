@@ -28,6 +28,9 @@ local MatchScreen = require(Client:WaitForChild("MatchScreen"))
 local ThaiText = require(RS.Shared.ThaiText)
 local Remotes = RS:WaitForChild("Remotes")
 local myKey = "u" .. plr.UserId
+-- calling the game's own functions drops this thread to the game's rights (then it cannot touch our CoreGui panel),
+-- so time comes straight from workspace and every game call is followed by restoreCaps()
+local function now() return workspace:GetServerTimeNow() end
 
 -- ------------------------------------------------------------------ settings (every feature starts OFF)
 local DIR = "ThaiLettersBattle"
@@ -185,7 +188,7 @@ table.insert(conns, Remotes.Match.OnClientEvent:Connect(function(a)
 end))
 
 local function playing()
-	local now = State.now()
+	local now = now()
 	return st.letters ~= nil and now >= st.startsAt and now < st.endsAt - 0.2
 end
 
@@ -196,6 +199,7 @@ local function send(w)
 		pcall(State.send, {t = "word", text = w})
 		r = true
 	end
+	restoreCaps()
 	if r then
 		st.sent[w] = true
 		st.lastPick = w
@@ -223,11 +227,12 @@ task.spawn(function()
 	restoreCaps()
 	while alive() do
 		local did = false
-		if e.helper and st.letters and #st.cands > 0 and State.now() < st.endsAt - 0.5 then
+		if e.helper and st.letters and #st.cands > 0 and now() < st.endsAt - 0.5 then
 			for _, w in ipairs(st.cands) do
 				if not learned.ok[w] and not learned.bad[w] and not st.checked[w] then
 					st.checked[w] = true
 					local ok, r = pcall(State.request, "check", w)
+					restoreCaps()
 					local state = ok and type(r) == "table" and r.state or nil
 					if state == "ok" or state == "used" then
 						markOk(w)
@@ -344,7 +349,10 @@ local function button(i)
 	return b
 end
 
+for i = 1, 20 do button(i).Visible = false end   -- made up front, on the script's own thread
+
 local function refresh()
+	restoreCaps()
 	panel.Visible = e.helper and (st.letters ~= nil or st.inMatch)
 	if not panel.Visible then return end
 	if not st.letters then
@@ -356,7 +364,7 @@ local function refresh()
 		return
 	end
 	head.Text = ("ตัวอักษร: %s  ·  รอบ %d/%d"):format(table.concat(st.letters, " + "), st.round, st.rounds)
-	local left = math.max(0, math.floor(st.endsAt - State.now()))
+	local left = math.max(0, math.floor(st.endsAt - now()))
 	sub.Text = ("%d วิ · เช็คผ่านแล้ว %d คำ · สีเขียว = ชัวร์ · กดคำเพื่อส่ง"):format(left, st.verified + (st.nKnown or 0))
 	local pick, nOk = {}, 0
 	for _, w in ipairs(st.cands) do
@@ -373,8 +381,7 @@ local function refresh()
 		local b = button(shown)
 		b.Visible = true
 		b:SetAttribute("Word", w)
-		local pts = math.min(utf8.len(w) or 0, 12) * 10
-		b.Text = learned.ok[w] and ("%s +%d"):format(w, pts) or ("%s ?"):format(w)
+		b.Text = learned.ok[w] and ("%s · %d"):format(w, utf8.len(w) or 0) or ("%s ?"):format(w)
 		b.TextColor3 = learned.ok[w] and Color3.fromRGB(120, 230, 140) or Color3.fromRGB(150, 154, 166)
 	end
 	for i = shown + 1, #buttons do buttons[i].Visible = false end
@@ -390,7 +397,8 @@ task.spawn(function()
 		if dirty or os.clock() - last >= 0.5 then
 			dirty = false
 			last = os.clock()
-			pcall(refresh)
+			local ok, err = pcall(refresh)
+			if not ok then st.err = tostring(err) end
 		end
 		task.wait(0.05)
 	end
@@ -442,7 +450,7 @@ ML:Header({Text = "ตัวช่วยหาคำ"})
 toggle(ML, "เปิดกล่องแนะนำคำ (กดคำเพื่อส่ง)", "helper", "TLBHelper")
 dropdown(ML, "เรียงคำแบบ", "order", "TLBOrder", {{"ยาวก่อน (คะแนนเยอะ)", "long"}, {"สั้นก่อน (คำง่าย)", "short"}})
 dropdown(ML, "จำนวนคำที่โชว์", "count", "TLBCount", {{"12 คำ", 12}, {"8 คำ", 8}, {"20 คำ", 20}})
-ML:Label({Text = "คำสีเขียว = เช็คกับเซิร์ฟเวอร์แล้วว่าผ่าน (+คะแนนที่จะได้) เรียงคะแนนสูงก่อน\nคำสีเทา ? = ยังไม่ได้เช็ค\nคำที่โดนตีกลับว่าไม่มีในพจนานุกรม จะไม่โชว์อีก\nคะแนน = 10 ต่อตัวอักษร (สูงสุด 12 ตัว) + โบนัสถ้าไม่ซ้ำใคร"})
+ML:Label({Text = "คำสีเขียว = เช็คกับเซิร์ฟเวอร์แล้วว่าผ่าน · ตัวเลข = จำนวนตัวอักษร (ยิ่งยาวยิ่งได้เยอะ)\nคำสีเทา ? = ยังไม่ได้เช็ค\nคำที่โดนตีกลับว่าไม่มีในพจนานุกรม จะไม่โชว์อีก\nคะแนน = 10 ต่อตัวอักษร (สูงสุด 12 ตัว) + โบนัสถ้าไม่ซ้ำใคร"})
 
 local MR = Main:Section({Side = "Right"})
 MR:Header({Text = "สถานะ"})
