@@ -1027,6 +1027,23 @@ pcall(function() idleConn = plr.Idled:Connect(function()
 	pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end)
 	st.wd = "anti-AFK · " .. os.date("%H:%M:%S")
 end) end)
+-- The game has its own AFK rejoin (PlayerScripts.Client: Defs.Afk.rejoinAt = 1080 s with no UserInputService
+-- input -> "YOU ARE AFK: REJOINING", a server hop every ~18.7 min). VirtualUser does not reach UserInputService;
+-- a VirtualInputManager mouse move at the current cursor position does (verified: resets its last-input clock).
+task.spawn(function()
+	local VIM = game:GetService("VirtualInputManager")
+	local UIS = game:GetService("UserInputService")
+	while alive() do
+		task.wait(60)
+		if e.antiAfk and alive() then
+			local ok = pcall(function()
+				local m = UIS:GetMouseLocation()
+				VIM:SendMouseMoveEvent(m.X, m.Y, game)
+			end)
+			if ok then st.wd = "anti-AFK (เมาส์) · " .. os.date("%H:%M:%S") end
+		end
+	end
+end)
 local GuiService = game:GetService("GuiService")
 local TeleportService = game:GetService("TeleportService")
 local rejoining = false
