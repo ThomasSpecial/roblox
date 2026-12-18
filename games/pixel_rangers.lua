@@ -234,7 +234,7 @@ end
 -- A gate is open ~3 min every 20 min and pays one win per cycle (cleared = true after it). The garden's
 -- ENTER GATE button calls the client's enterGate(kind) = request("EnterGate", kind).
 local gateCache = {at = -100, info = nil}
-local gateTries = {}
+local gateTries, gateFails = {}, {}
 local function gateInfo(force)
 	if force or os.clock() - gateCache.at > 8 then
 		gateCache.at = os.clock()
@@ -254,7 +254,7 @@ local function gateTarget()
 		local wait = math.max(0, math.floor((tonumber(g.nextAt) or now) - now))
 		st.gateInfo = ("ประตูถัดไปใน %d:%02d"):format(wait // 60, wait % 60)
 		if wait <= 0 then gateCache.at = -100 end
-		return nil, st.gateInfo
+		return nil, st.gateInfo, nil, wait
 	end
 	local left = math.max(0, math.floor((tonumber(g.closesAt) or now) - now))
 	st.gateInfo = ("%s เปิดอยู่ · ปิดใน %d:%02d%s"):format(name, left // 60, left % 60, r.cleared and " · รอบนี้ชนะแล้ว" or "")
@@ -262,6 +262,7 @@ local function gateTarget()
 	if e.gateKinds == "red" and g.kind ~= "red" then return nil, name .. " ไม่ได้เลือกไว้" end
 	if left < 20 then return nil, name .. " ใกล้ปิดแล้ว" end
 	if (gateTries[g.cycle] or 0) >= 2 then return nil, name .. " แพ้ 2 ครั้งในรอบนี้แล้ว" end
+	if (gateFails[g.cycle] or 0) >= 5 then return nil, name .. " เข้าไม่ได้ 5 ครั้งในรอบนี้" end
 	return g.kind, name, g.cycle
 end
 fn.gateInfo, fn.gateTarget = gateInfo, gateTarget
@@ -271,6 +272,51 @@ fn.gateInfo, fn.gateTarget = gateInfo, gateTarget
 -- like the arrow keys do, read our x/y from the room updates. In range = ((dx/48)^2 + (dy/17)^2 <= 9).
 local SocialRoom = Remotes:WaitForChild("SocialRoom")
 local GardenMap do local ok, m = pcall(function() return require(G2.Config.GardenMap) end) GardenMap = ok and m or nil end
+-- The garden floor is GardenMap.streets (5 rectangles); gates sit on 8 spots all over it, so a straight line
+-- toward a far spot runs into a corner. BFS over a 20-unit grid of GardenMap.canWalk, then follow it.
+local function segmentClear(a, b)
+	local d = b - a
+	local n = math.max(1, math.ceil(d.Magnitude / 10))
+	for i = 1, n do if not GardenMap.canWalk(a + d * (i / n)) then return false end end
+	return true
+end
+local function gatePath(from, goal, isGoal)
+	if not (GardenMap and GardenMap.canWalk) then return nil end
+	local C = 20
+	local W, H = math.floor((GardenMap.width or 3000) / C), math.floor((GardenMap.height or 2000) / C)
+	local function key(i, j) return j * (W + 1) + i end
+	local function pt(i, j) return Vector2.new(i * C, j * C) end
+	local si, sj = math.floor(from.X / C + 0.5), math.floor(from.Y / C + 0.5)
+	if not GardenMap.canWalk(pt(si, sj)) then   -- snap the start onto the nearest walkable cell
+		local best, bd
+		for di = -3, 3 do for dj = -3, 3 do
+			if GardenMap.canWalk(pt(si + di, sj + dj)) and (not bd or di * di + dj * dj < bd) then best, bd = {si + di, sj + dj}, di * di + dj * dj end
+		end end
+		if not best then return nil end
+		si, sj = best[1], best[2]
+	end
+	local prev, q, head = {[key(si, sj)] = false}, {{si, sj}}, 1
+	local found
+	while q[head] do
+		local c = q[head]; head += 1
+		if isGoal(pt(c[1], c[2])) then found = c break end
+		for _, d in ipairs({{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {1, -1}, {-1, 1}, {-1, -1}}) do
+			local i, j = c[1] + d[1], c[2] + d[2]
+			local k = key(i, j)
+			if i >= 0 and j >= 0 and i <= W and j <= H and prev[k] == nil and GardenMap.canWalk(pt(i, j))
+				and (d[1] == 0 or d[2] == 0 or (GardenMap.canWalk(pt(c[1] + d[1], c[2])) and GardenMap.canWalk(pt(c[1], c[2] + d[2])))) then
+				prev[k] = c
+				q[#q + 1] = {i, j}
+			end
+		end
+	end
+	if not found then return nil end
+	local path, c = {}, found
+	while c do table.insert(path, 1, pt(c[1], c[2])); c = prev[key(c[1], c[2])] end
+	return path
+end
+fn.gatePath = gatePath
+
 local function walkToGate(kind, spot)
 	local r = request("EnterSocialRoom")
 	if not (type(r) == "table" and r.ok) then return false, "เข้าสวนไม่ได้" end
@@ -291,21 +337,29 @@ local function walkToGate(kind, spot)
 		target = target or (typeof(at) == "Vector2" and at)
 	end)
 	if not (target and pos) then conn:Disconnect() return false, "หาตำแหน่งประตูไม่เจอ" end
-	local function near() local d = pos - target return (d.X / 48) ^ 2 + (d.Y / 17) ^ 2 <= 6 end
-	local t0, lastPos, lastMove, side = os.clock(), pos, os.clock(), 0
-	while alive() and not near() and os.clock() - t0 < 45 do
-		local dir = (target - pos)
+	local function nearAt(p, lim) local d = p - target return (d.X / 48) ^ 2 + (d.Y / 17) ^ 2 <= lim end
+	local function near() return nearAt(pos, 6) end
+	local gname = kind == "red" and "Red Gate" or "Blue Gate"
+	local path, wp = gatePath(pos, target, function(p) return nearAt(p, 4) end), 1
+	local t0, lastPos, lastMove, replans = os.clock(), pos, os.clock(), 0
+	while alive() and not near() and os.clock() - t0 < 90 do
+		-- follow the street path; skip waypoints already reached
+		while path and path[wp] and ((path[wp] - pos).Magnitude < 22 or (path[wp + 1] and GardenMap and segmentClear(pos, path[wp + 1]))) and wp < #path do wp += 1 end
+		local aim = path and path[wp] or target
+		local dir = aim - pos
 		dir = dir.Magnitude > 0 and dir.Unit or Vector2.zero
 		if (pos - lastPos).Magnitude > 4 then lastPos, lastMove = pos, os.clock() end
-		if os.clock() - lastMove > 1.2 then side = side == 1 and -1 or 1; lastMove = os.clock() end   -- blocked: slide sideways for a bit
-		if side ~= 0 and os.clock() - lastMove < 0.8 then dir = (dir + Vector2.new(-dir.Y, dir.X) * side * 1.5).Unit else side = 0 end
-		st.act = ("เดินไป %s (%d)"):format(kind == "red" and "Red Gate" or "Blue Gate", math.floor((target - pos).Magnitude))
+		if os.clock() - lastMove > 1.5 and replans < 6 then   -- stuck: plan again from where the server says we are
+			replans += 1
+			path, wp, lastMove = gatePath(pos, target, function(p) return nearAt(p, 4) end), 1, os.clock()
+		end
+		st.act = ("เดินไป %s (%d)%s"):format(gname, math.floor((target - pos).Magnitude), path and "" or " · หาทางไม่เจอ เดินตรง")
 		SocialRoom:FireServer(dir)
 		task.wait(0.06)
 	end
 	SocialRoom:FireServer(Vector2.zero)
 	conn:Disconnect()
-	return near(), near() and "ถึงประตูแล้ว" or "เดินไม่ถึงประตู"
+	return near(), near() and "ถึงประตูแล้ว" or ("เดินไม่ถึง %s (เหลือ %d)"):format(gname, math.floor((target - pos).Magnitude))
 end
 fn.walkToGate = walkToGate
 
@@ -388,8 +442,8 @@ watch = function(kind, label)
 	local cut, nextBossCheck, nextGateCheck = nil, os.clock() + 15, os.clock() + 5
 	while alive() and e.farm and inBattle() and not battleOver() and os.clock() - t0 < limit do
 		-- a picked gate opened: step out of Infinity (rewards are kept) or a story stage and go fight it
-		if e.gate and (kind == "infinity" or kind == "story") and os.clock() >= nextGateCheck then
-			nextGateCheck = os.clock() + 10
+		if e.gate and (kind == "infinity" or kind == "story" or kind == "boss") and os.clock() >= nextGateCheck then
+			nextGateCheck = os.clock() + 5
 			local gk, gname = gateTarget()
 			if gk then cut = gname .. " เปิด → ไปตีประตู" break end
 		end
@@ -415,7 +469,7 @@ watch = function(kind, label)
 	local tr = os.clock()
 	while alive() and not lastReward and os.clock() - tr < 3 do task.wait(0.1) end
 	local r = lastReward or {}
-	local won = cut ~= nil or r.won == true or (battleUI and battleUI.snap and battleUI.snap.r == "Victory")
+	local won = (cut ~= nil and kind ~= "boss") or r.won == true or (battleUI and battleUI.snap and battleUI.snap.r == "Victory")
 	st.runs += 1
 	if won then st.wins += 1 else st.losses += 1 end
 	st.gems += tonumber(r.gems) or 0
@@ -425,7 +479,7 @@ watch = function(kind, label)
 		dist and (" · " .. tostring(dist) .. " m") or "", short(r.gems), short(r.gold))
 	if not cut then task.wait(0.8); leaveBattle() end
 	task.wait(1.2)
-	return true, won
+	return true, won, cut
 end
 
 local function farmStep()
@@ -438,24 +492,26 @@ local function farmStep()
 		return
 	end
 	if screen() ~= "Lobby" then st.act = "รอกลับ Lobby (" .. tostring(screen()) .. ")"; return end
-	local gk, gname, gcycle = gateTarget()
+	local gk, gname, gcycle, gwait = gateTarget()
 	if gk then
 		local done, won = fight("gate", gk, gname)
 		if done then
 			st.gateRuns = (st.gateRuns or 0) + 1
 			if won then st.gateWins = (st.gateWins or 0) + 1 else gateTries[gcycle] = (gateTries[gcycle] or 0) + 1 end
 		else
-			gateTries[gcycle] = (gateTries[gcycle] or 0) + 1
+			gateFails[gcycle] = (gateFails[gcycle] or 0) + 1   -- could not walk in / enter: try again while it is open
 		end
 		gateInfo(true)
 		request("LeaveSocialRoom")
 		if gfn.show and screen() ~= "Lobby" and not inBattle() then pcall(gfn.show, "Lobby") end
 		return
 	end
+	-- the gate opens in a moment: stay in the lobby instead of starting something it would have to cut
+	if e.gate and gwait and gwait <= 25 then st.act = ("รอประตูเปิด (%d วิ)"):format(gwait); task.wait(1) return end
 	local id, why = bossTarget()
 	if id then
-		local done, won = fight("boss", id, bossName(id))
-		if done then
+		local done, won, cut = fight("boss", id, bossName(id))
+		if done and not cut then
 			st.bossRuns += 1
 			bossCount[id] = (bossCount[id] or 0) + 1
 			if won then bossLoss.streak = 0
