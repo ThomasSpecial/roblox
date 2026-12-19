@@ -381,11 +381,39 @@ task.spawn(function() -- pull + collect (these walk)
 	end
 end)
 
+-- the server runs one laser roll per player at a time (a second Start answers "Busy"), so the game's AUTO
+-- button and ours can't add up; while our Auto Roll is on the game's button is switched off through its
+-- own click handler (firesignal is a no-op in Real) and switched back on when ours goes off.
+local function autoBtn()
+	local ok, b = pcall(function() return plr.PlayerGui.MainUI.Bottom.AutoRoll end)
+	return ok and b or nil
+end
+local function gameAutoOn()
+	local b = autoBtn()
+	local m = b and b:FindFirstChild("Mode")
+	return m ~= nil and m.Text == "ON"
+end
+local function clickGameAuto()
+	local b = autoBtn()
+	if not b or not getconnections then return end
+	for _, c in ipairs(getconnections(b.Activated)) do
+		if c.Function then pcall(c.Function) end
+	end
+	restoreCaps()
+end
+st.gameAutoPaused = false
 task.spawn(function() -- roll (no movement needed)
 	while alive() do
-		if e.roll then pcall(tryRoll) end
+		if e.roll then
+			if gameAutoOn() then clickGameAuto() st.gameAutoPaused = true end
+			pcall(tryRoll)
+		elseif st.gameAutoPaused then
+			if not gameAutoOn() then clickGameAuto() end
+			st.gameAutoPaused = false
+		end
 		task.wait(e.rollFast and 0.05 or 0.3)
 	end
+	if st.gameAutoPaused and not gameAutoOn() then clickGameAuto() end
 end)
 
 task.spawn(function() -- upgrades / rebirth / claims
@@ -477,7 +505,7 @@ ML:Header({Text = "ยิงเลเซอร์ (ใช้เงิน)"})
 toggle(ML, "Auto Roll (ยิงเลเซอร์เพิ่มโชคในแปลง)", "roll", "PAPRoll")
 toggle(ML, "ข้ามอนิเมชัน (ยิงไวสุดเท่าที่เซิร์ฟให้)", "rollFast", "PAPRollFast")
 slider(ML, "เก็บเงินไว้อย่างน้อย (B)", "rollKeep", "PAPRollKeep", 0, 1000, " B")
-ML:Label({Text = "ไม่ดับเองตอนแปลงเต็ม ดึงเสร็จก็ยิงต่อ\nข้ามอนิเมชัน: ผลเหมือนเดิม แต่โมเดลในแปลงบนจอเราไม่ขยับ\n(ค่าโชคจริงดูได้ในช่องสถานะ)\nปิดข้ามอนิเมชัน = ใช้ระบบยิงของเกมเอง มีอนิเมชันครบ"})
+ML:Label({Text = "เปิดอันนี้ = ปุ่ม AUTO ของเกมปิดให้เอง (เซิร์ฟยิงได้ทีละนัด)\nปิดอันนี้ = ปุ่ม AUTO ของเกมกลับมาเปิดเหมือนเดิม\nไม่ดับเองตอนแปลงเต็ม ดึงเสร็จก็ยิงต่อ\nข้ามอนิเมชัน: ผลเหมือนเดิม แต่โมเดลในแปลงบนจอเราไม่ขยับ\n(ค่าโชคจริงดูได้ในช่องสถานะ)\nปิดข้ามอนิเมชัน = ใช้ระบบยิงของเกมเอง มีอนิเมชันครบ"})
 ML:Header({Text = "เก็บเงิน"})
 toggle(ML, "Auto Collect (เดินไปแท่น Collect All)", "collect", "PAPCollect")
 slider(ML, "เก็บทุก (นาที)", "collectMin", "PAPCollectMin", 1, 30, " นาที")
