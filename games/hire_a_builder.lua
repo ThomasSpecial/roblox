@@ -731,8 +731,18 @@ local function stations(kind)
 	return out
 end
 
+-- Strength tops out at Config.Strength[#] (carry 150), Speed at Config.Speed[#]; points past the last level do nothing
+local function statMaxed(kind)
+	local tbl = Config[kind]
+	return type(tbl) == "table" and #tbl > 0 and num(kind .. "Level") >= #tbl
+end
 local function trainKindNow()
-	if e.trainKind == "Alternate" then return (math.floor(os.time() / 120) % 2 == 0) and "Strength" or "Speed" end
+	if e.trainKind == "Alternate" then
+		local sM, pM = statMaxed("Strength"), statMaxed("Speed")
+		if sM and not pM then return "Speed" end
+		if pM and not sM then return "Strength" end
+		return (math.floor(os.time() / 120) % 2 == 0) and "Strength" or "Speed"
+	end
 	return e.trainKind
 end
 
@@ -788,7 +798,12 @@ task.spawn(function()
 				task.wait(0.5) return
 			end
 			local doTrain
-			if e.farm and e.train then
+			local trainUseless = e.train and (e.trainKind == "Alternate" and statMaxed("Strength") and statMaxed("Speed")
+				or e.trainKind ~= "Alternate" and statMaxed(e.trainKind))
+			if trainUseless then
+				doTrain = false
+				st.cyc = (e.trainKind == "Alternate" and "Strength + Speed" or e.trainKind) .. " เต็มแล้ว ไม่เทรน" .. (e.farm and " ส่งอิฐอย่างเดียว" or "")
+			elseif e.farm and e.train then
 				if os.clock() - blockStart >= math.max(1, tonumber(e.cycleMin) or 5) * 60 then
 					blockStart = os.clock(); blockTrain = not blockTrain
 				end
