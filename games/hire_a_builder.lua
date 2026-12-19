@@ -63,7 +63,8 @@ local SF = ("%s/state_%d.json"):format(DIR, plr.UserId)
 local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0,
 	train = false, trainKind = "Strength", cycleMin = 5,
 	nextBuilding = false, bestTeam = false, daily = false, truck = false, contracts = false,
-	hire = false, hireMin = "Mythic", hireKeep = 0, reroll = false, coins = false, gifts = false, antiAfk = true}
+	hire = false, hireMin = "Mythic", hireKeep = 0, reroll = false, coins = false, gifts = false, antiAfk = true,
+	estate = false, estateMin = 1.5, estateDecline = false}
 local e = {}
 pcall(function()
 	if isfile and isfile(SF) then
@@ -82,7 +83,8 @@ sv()
 
 local st = {act = "-", err = "-", trips = 0, bricks = 0, lastTrip = "-", cyc = "-", trainGain = 0,
 	next = 0, daily = 0, truck = 0, contracts = 0, hires = 0, lastHire = "-", best = 0, afk = "-",
-	rerolls = 0, offers = "-", coins = 0, coinCash = 0, gifts = 0, giftCash = 0}
+	rerolls = 0, offers = "-", coins = 0, coinCash = 0, gifts = 0, giftCash = 0,
+	estateSold = 0, estateCash = 0, estateKept = 0, estateLast = "-"}
 getgenv().__HABDBG = {e = e, st = st}
 
 local function A(k, d) local v = plr:GetAttribute(k) if v == nil then return d end return v end
@@ -191,8 +193,31 @@ end
 -- ------------------------------------------------------------------ hire podium: reroll + buy
 -- PodiumSpin is free (verified: 3 new offers, cash unchanged), server shows the result after spinSeconds and
 -- allows the next one after rerollCooldown. Stand next to plot.Recruiter for it; buy next to the podium.
-local SPIN_GAP = ((Config.Podium and Config.Podium.spinSeconds) or 2.6) + ((Config.Podium and Config.Podium.rerollCooldown) or 1) + 0.2
-local nextSpin = 0
+-- measured: spamming PodiumSpin every 0.15 s gives a new result every 3.92-3.96 s (the spin lands ~2.7 s after
+-- it is accepted, then ~1.2 s cooldown); extra fires in between are ignored. A fixed timer kept firing a hair
+-- early and lost whole cycles, so we watch the OfferSpin counters for the real result and fire again from
+-- result + 1.1 s, retrying every 0.2 s.
+local lastResult, lastSpinFire, spinSig = 0, 0, ""
+local function readSpinSig()
+	local p = plots() and plots():FindFirstChild("Plot" .. num("PlotId"))
+	if not p then return "" end
+	return tostring(p:GetAttribute("OfferSpin")) .. "/" .. tostring(p:GetAttribute("OfferSpin2")) .. "/" .. tostring(p:GetAttribute("OfferSpin3"))
+end
+task.spawn(function()
+	spinSig = readSpinSig()
+	while alive() do
+		local sg = readSpinSig()
+		if sg ~= spinSig then
+			spinSig = sg
+			lastResult = os.clock()
+			if os.clock() - lastSpinFire < 6 then st.rerolls = st.rerolls + 1 end
+		end
+		task.wait(0.05)
+	end
+end)
+local function canSpin()
+	return os.clock() >= lastResult + 1.1 and os.clock() - lastSpinFire >= 0.2
+end
 
 local function offer(plot, slot)
 	local sfx = slot == 1 and "" or tostring(slot)
@@ -319,14 +344,14 @@ local function podiumStep()
 	local open = 0
 	for _, o in ipairs(list) do if not o.locked then open = open + 1 end end
 	if #list > 0 and open == 0 then st.offers = st.offers .. " · ทุกช่อง Freeze อยู่" return false end
-	if os.clock() >= nextSpin and plr:GetAttribute("OfferCanReroll") ~= false then
+	if canSpin() and plr:GetAttribute("OfferCanReroll") ~= false then
 		local rec = plot:FindFirstChild("Recruiter")
 		if not rec then return false end
-		goTo(rec:GetPivot().Position + Vector3.new(0, 0, 4))
-		task.wait(0.4)
+		local rp = rec:GetPivot().Position + Vector3.new(0, 0, 4)
+		local hrp = charParts()
+		if not hrp or flat(hrp.Position, rp) > 5 then goTo(rp) task.wait(0.3) end
 		pcall(function() R("PodiumSpin"):FireServer() end)
-		nextSpin = os.clock() + SPIN_GAP
-		st.rerolls = st.rerolls + 1
+		lastSpinFire = os.clock()
 		return true
 	end
 	return false
@@ -412,6 +437,65 @@ local function doGift(s)
 	end
 end
 
+-- ------------------------------------------------------------------ real estate agents
+-- Agents in workspace.RealEstateAgents queue at the market; the front one (Phase "wait", OwnerUserId = us)
+-- wants BuildingName. RealEstateRespond(VisitId, "open") rolls Multiplier (0.5-2.5) and Offer = Value * x once
+-- per visit (re-open keeps the same roll, verified). Then "sell" or "keep".
+local estateDone, estateTries = {}, {}
+local function myAgent()
+	if not e.estate then return nil end
+	local folder = workspace:FindFirstChild("RealEstateAgents")
+	if not folder then return nil end
+	for _, a in ipairs(folder:GetChildren()) do
+		local vid = a:GetAttribute("VisitId")
+		if type(vid) == "number" and not estateDone[vid] and (estateTries[vid] or 0) < 3
+			and a:GetAttribute("OwnerUserId") == plr.UserId and a:GetAttribute("Phase") == "wait" and a:GetAttribute("Sold") ~= true then
+			return a
+		end
+	end
+	return nil
+end
+local function doEstate(a)
+	local vid = a:GetAttribute("VisitId")
+	local name = tostring(a:GetAttribute("BuildingName") or "?")
+	local RE = R("RealEstateRespond")
+	if not RE then st.err = "ไม่เจอรีโมต RealEstateRespond" estateDone[vid] = true return end
+	st.act = "คุยกับนายหน้า: " .. name
+	estateTries[vid] = (estateTries[vid] or 0) + 1
+	goTo(a:GetPivot().Position + Vector3.new(0, 0, 5))
+	task.wait(0.3)
+	if (tonumber(a:GetAttribute("Multiplier")) or 0) <= 0 then pcall(function() RE:FireServer(vid, "open") end) end
+	local t0 = os.clock()
+	while alive() and a.Parent and (tonumber(a:GetAttribute("Multiplier")) or 0) <= 0 and os.clock() - t0 < 3 do task.wait(0.1) end
+	local m = tonumber(a:GetAttribute("Multiplier")) or 0
+	if m <= 0 then return end
+	local offer = tonumber(a:GetAttribute("Offer")) or 0
+	local minX = tonumber(e.estateMin) or 1.5
+	st.estateLast = ("%s x%.1f ($%s)"):format(name, m, short(offer))
+	if m + 1e-6 >= minX then
+		local cash0 = num("Cash")
+		pcall(function() RE:FireServer(vid, "sell") end)
+		local t1 = os.clock()
+		while alive() and a.Parent and a:GetAttribute("Sold") ~= true and a:GetAttribute("Phase") == "wait" and os.clock() - t1 < 3 do task.wait(0.1) end
+		if a:GetAttribute("Sold") == true or num("Cash") > cash0 then
+			estateDone[vid] = true
+			st.estateSold = st.estateSold + 1
+			st.estateCash = st.estateCash + math.max(offer, num("Cash") - cash0)
+			st.estateLast = st.estateLast .. " · ขายแล้ว"
+		else
+			st.estateLast = st.estateLast .. " · ขายไม่ผ่าน"
+		end
+	elseif e.estateDecline then
+		pcall(function() RE:FireServer(vid, "keep") end)
+		estateDone[vid] = true
+		st.estateKept = st.estateKept + 1
+		st.estateLast = st.estateLast .. (" · ไม่ขาย (ต่ำกว่า x%.1f)"):format(minX)
+	else
+		estateDone[vid] = true
+		st.estateLast = st.estateLast .. (" · ต่ำกว่า x%.1f ปล่อยรอไว้"):format(minX)
+	end
+end
+
 -- ------------------------------------------------------------------ brick farm
 local function inPad(z, pos)
 	local ok, r = pcall(Config.inPickupZone, z, pos, 0)
@@ -452,9 +536,11 @@ local function dropAll(pz, dz)
 		if left > 0 then
 			-- the server only times pad -> drop, so the wait is spent at the hire podium (reroll / buy)
 			local tEnd = os.clock() + left
-			pcall(podiumStep)
-			st.act = ("ถืออิฐ %d · รอเวลาเดินทาง %.1f วิ"):format(carried, math.max(0, tEnd - os.clock()))
-			if tEnd - os.clock() > 0 then task.wait(tEnd - os.clock()) end
+			while alive() and os.clock() < tEnd do
+				pcall(podiumStep)
+				st.act = ("ถืออิฐ %d · รอเวลาเดินทาง %.1f วิ"):format(carried, math.max(0, tEnd - os.clock()))
+				task.wait(math.min(0.1, math.max(0, tEnd - os.clock())))
+			end
 		end
 	end
 	local refused = false
@@ -586,10 +672,11 @@ task.spawn(function()
 				doTrain = e.train
 				st.cyc = "-"
 			end
-			trainingNow = doTrain and not coinsPending() and nextGift() == nil
-			local gift = nextGift()
+			local gift, agent = nextGift(), myAgent()
+			trainingNow = doTrain and not coinsPending() and gift == nil and agent == nil
 			if coinsPending() then doCoins()
 			elseif gift then doGift(gift)
+			elseif agent then doEstate(agent)
 			elseif doTrain and buyReady() then
 				trainingNow = false
 				st.act = "ลุกไปซื้อช่าง"
@@ -600,7 +687,7 @@ task.spawn(function()
 				farmOnce()
 			elseif (e.reroll or e.hire) then
 				st.act = "สุ่ม / จ้างช่าง"
-				if not podiumStep() then task.wait(0.3) end
+				if not podiumStep() then task.wait(0.1) end
 			else
 				if st.act ~= "-" and A("TrainingStation", "") ~= "" then pcall(function() R("TrainLeave"):FireServer() end) end
 				st.act = "-"
@@ -751,6 +838,11 @@ toggle(XL, "Auto กล่องของขวัญตามแมพ (วา�
 XL:Header({Text = "ตึก / ทีม"})
 toggle(XL, "Auto Start Next Building (สร้างเสร็จเริ่มตึกใหม่)", "nextBuilding", "HABNext")
 toggle(XL, "Auto Best Team (ได้ช่างใหม่ → จัดทีมดีสุด)", "bestTeam", "HABBest")
+XL:Header({Text = "นายหน้าขอซื้อตึก (ขายตึกจริง)"})
+toggle(XL, "Auto ขายตึกให้นายหน้า (วาร์ปไปคุย)", "estate", "HABEstate")
+slider(XL, "ขายเมื่อได้ราคาอย่างน้อย x", "estateMin", "HABEstateMin", 0.5, 2.5, " x", 1)
+toggle(XL, "ต่ำกว่า x ที่ตั้ง = กด KEEP ไล่ไป (คนใหม่มาเร็วขึ้น)", "estateDecline", "HABEstateDecline")
+XL:Label({Text = "เกมสุ่มตัวคูณ x0.5 - x2.5 ครั้งเดียวต่อนายหน้า 1 คน\nราคาที่ได้ = มูลค่าตึก × x (มูลค่าขึ้นเรื่อยๆ ตามเวลา)\nไม่เปิด KEEP = ต่ำกว่า x ปล่อยให้คุณตัดสินใจเอง"})
 local XR = Extra:Section({Side = "Right"})
 XR:Header({Text = "จ้างช่าง (ใช้เงิน)"})
 toggle(XR, "Auto Reroll (สุ่มใหม่ฟรี จนกว่าจะได้ระดับที่ตั้ง)", "reroll", "HABReroll")
@@ -759,7 +851,7 @@ local rOpts = {}
 for i, id in ipairs(RARITIES) do if i >= 3 then rOpts[#rOpts + 1] = {id .. " ขึ้นไป", id} end end
 dropdown(XR, "ระดับขั้นต่ำ", "hireMin", "HABHireMin", rOpts)
 slider(XR, "เก็บเงินไว้อย่างน้อย (K)", "hireKeep", "HABHireKeep", 0, 100000, " K")
-XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.8 วิ\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม แต่เจอตัวที่ดีกว่า = ปลดตัวเก่า Freeze ตัวใหม่\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
+XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.9 วิ (เร็วสุดที่เซิร์ฟให้)\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม แต่เจอตัวที่ดีกว่า = ปลดตัวเก่า Freeze ตัวใหม่\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
 
 local S = Settings:Section({Side = "Left"})
 S:Header({Text = "ทั่วไป"})
@@ -778,14 +870,15 @@ task.spawn(function()
 			local hrp, hum = charParts()
 			local pz, dz = pickupZone(), depositZone()
 			local need = (pz and dz and hum) and math.max(0, flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN) or 0
-			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nAnti-AFK ล่าสุด %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nนายหน้า: ขาย %d (+$%s) · ไม่ขาย %d · ล่าสุด %s\nAnti-AFK ล่าสุด %s%s"):format(
 				st.act, st.cyc, short(num("Cash")), carrying(), capacity(),
 				tostring(bIdx or "?"), p and short(p:GetAttribute("Delivered")) or "?",
 				p and p:GetAttribute("AwaitingNext") == true and " (เสร็จแล้ว รอเริ่มตึกใหม่)" or "",
 				need, st.tripT and ("%.1f วิ"):format(st.tripT) or "-", st.pad or 0.3, st.trips, st.bricks, st.lastTrip, short(st.trainGain), short(num("StrengthPoints")), short(num("SpeedPoints")),
 				st.next, st.best, st.daily, st.truck, st.contracts, st.offers, st.rerolls, st.hires, st.lastHire,
 				st.coins, short(st.coinCash), st.gifts, short(st.giftCash),
-				#(tostring(A("GiftsFound", "")):split(",")) - (A("GiftsFound", "") == "" and 1 or 0), tostring(A("GiftsTotal", "?")), st.afk,
+				#(tostring(A("GiftsFound", "")):split(",")) - (A("GiftsFound", "") == "" and 1 or 0), tostring(A("GiftsTotal", "?")),
+				st.estateSold, short(st.estateCash), st.estateKept, st.estateLast, st.afk,
 				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 		end)
 		task.wait(1)
