@@ -341,6 +341,14 @@ local function podiumStep()
 		end
 	end
 
+	-- a target is on an unfrozen slot and every freeze is in use: spinning would throw it away -> hold until we can buy
+	for _, o in ipairs(goods) do
+		if not o.locked then
+			st.offers = st.offers .. (" · Freeze เต็ม (%d ช่อง) หยุดสุ่ม รอเงินซื้อ"):format(math.max(limit, 1))
+			return false
+		end
+	end
+
 	local open = 0
 	for _, o in ipairs(list) do if not o.locked then open = open + 1 end end
 	if #list > 0 and open == 0 then st.offers = st.offers .. " · ทุกช่อง Freeze อยู่" return false end
@@ -851,7 +859,7 @@ local rOpts = {}
 for i, id in ipairs(RARITIES) do if i >= 3 then rOpts[#rOpts + 1] = {id .. " ขึ้นไป", id} end end
 dropdown(XR, "ระดับขั้นต่ำ", "hireMin", "HABHireMin", rOpts)
 slider(XR, "เก็บเงินไว้อย่างน้อย (K)", "hireKeep", "HABHireKeep", 0, 100000, " K")
-XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.9 วิ (เร็วสุดที่เซิร์ฟให้)\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม แต่เจอตัวที่ดีกว่า = ปลดตัวเก่า Freeze ตัวใหม่\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
+XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.9 วิ (เร็วสุดที่เซิร์ฟให้)\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม (เกมให้ 1 ช่อง) แล้วเจออีกตัว = หยุดสุ่ม\n    รอเงินซื้อก่อน ไม่ทิ้งตัวไหน (ตัวดีกว่าได้ช่อง Freeze)\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
 
 local S = Settings:Section({Side = "Left"})
 S:Header({Text = "ทั่วไป"})
