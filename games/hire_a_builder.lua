@@ -458,11 +458,28 @@ local chestConn = R("RewardChest") and R("RewardChest").OnClientEvent:Connect(fu
 		table.clear(coinQ)
 	end
 end)
+-- the game's own client picks a coin up when the root is within 6 studs (flat) of it and fires the collect
+-- itself, so walking the ChestCoin parts in workspace.RewardChestFx also clears coins whose "open" event we never
+-- saw (script reloaded mid-spill) or whose remote collect was refused
+local looseTries = setmetatable({}, {__mode = "k"})
+local function looseCoins()
+	local out = {}
+	local f = workspace:FindFirstChild("RewardChestFx")
+	if not f then return out end
+	for _, c in ipairs(f:GetChildren()) do
+		if c.Name == "ChestCoin" and (looseTries[c] or 0) < 3 then
+			local ok, pos = pcall(function() return c:GetPivot().Position end)
+			if ok then out[#out + 1] = {part = c, pos = pos} end
+		end
+	end
+	return out
+end
 local function coinsPending()
 	if not e.coins or os.clock() < coinAt then return false end
-	return next(coinQ) ~= nil
+	return next(coinQ) ~= nil or #looseCoins() > 0
 end
 local function doCoins()
+	leaveMachine() -- anchored on a machine = teleports never reach the server and every collect is "refused"
 	pcall(function() R("RewardChestUnlock"):FireServer() end)
 	local cash0 = num("Cash")
 	local ids = {}
@@ -478,6 +495,16 @@ local function doCoins()
 			c.tries = c.tries + 1
 			if c.tries >= 4 then coinQ[id] = nil end
 			task.wait(0.12)
+		end
+	end
+	for _, c in ipairs(looseCoins()) do
+		if not alive() then break end
+		if c.part.Parent then
+			looseTries[c.part] = (looseTries[c.part] or 0) + 1
+			st.act = "เก็บเหรียญที่ตกอยู่"
+			goTo(c.pos)
+			local t0 = os.clock()
+			while alive() and c.part.Parent and os.clock() - t0 < 0.5 do task.wait(0.05) end
 		end
 	end
 	task.wait(0.6)
@@ -523,6 +550,10 @@ end
 -- wants BuildingName. RealEstateRespond(VisitId, "open") rolls Multiplier (0.5-2.5) and Offer = Value * x once
 -- per visit (re-open keeps the same roll, verified). Then "sell" or "keep".
 local estateDone, estateTries, estateRetryAt = {}, {}, {}
+local lastNotify = ""
+pcall(function()
+	R("Notify").OnClientEvent:Connect(function(msg) if type(msg) == "string" then lastNotify = msg:sub(1, 80) end end)
+end)
 local function myAgent()
 	if not e.estate then return nil end
 	local folder = workspace:FindFirstChild("RealEstateAgents")
@@ -562,16 +593,18 @@ local function doEstate(a)
 	st.estateLast = ("%s x%.1f ($%s)"):format(name, m, short(offer))
 	if m + 1e-6 >= minX then
 		local cash0 = num("Cash")
+		lastNotify = ""
 		pcall(function() RE:FireServer(vid, "sell") end)
 		local t1 = os.clock()
 		while alive() and a.Parent and a:GetAttribute("Sold") ~= true and a:GetAttribute("Phase") == "wait" and os.clock() - t1 < 3 do task.wait(0.1) end
-		if a:GetAttribute("Sold") == true or num("Cash") > cash0 then
+		-- cash alone is no proof (brick / showcase income lands all the time); the agent flips Sold and walks off
+		if a:GetAttribute("Sold") == true or (a.Parent and a:GetAttribute("Phase") ~= "wait" and num("Cash") - cash0 >= offer * 0.9) then
 			estateDone[vid] = true
 			st.estateSold = st.estateSold + 1
-			st.estateCash = st.estateCash + math.max(offer, num("Cash") - cash0)
+			st.estateCash = st.estateCash + offer
 			st.estateLast = st.estateLast .. " · ขายแล้ว"
 		else
-			st.estateLast = st.estateLast .. " · ขายไม่ผ่าน"
+			st.estateLast = st.estateLast .. " · ขายไม่ผ่าน" .. (lastNotify ~= "" and (" (" .. lastNotify .. ")") or "") .. " ลองใหม่"
 		end
 	elseif e.estateDecline then
 		pcall(function() RE:FireServer(vid, "keep") end)
