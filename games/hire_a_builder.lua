@@ -64,7 +64,7 @@ local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0,
 	train = false, trainKind = "Strength", cycleMin = 5,
 	nextBuilding = false, bestTeam = false, daily = false, truck = false, contracts = false,
 	hire = false, hireMin = "Mythic", hireKeep = 0, reroll = false, coins = false, gifts = false, antiAfk = true,
-	estate = false, estateMin = 1.5, estateDecline = false}
+	estate = false, estateMin = 1.5, estateDecline = false, gameRoll = true}
 local e = {}
 pcall(function()
 	if isfile and isfile(SF) then
@@ -254,10 +254,10 @@ end
 
 -- ToggleRollLock:FireServer(slot) flips the freeze (verified); a second flip right after is ignored, so wait
 local lastLock = 0
-local function setLock(plot, o, want)
+local function setLock(plot, o, want, far)
 	local sfx = o.slot == 1 and "" or tostring(o.slot)
 	if (plot:GetAttribute("OfferLocked" .. sfx) == true) == want then return true end
-	if not atPodium(plot, o.slot) then return false end
+	if not far and not atPodium(plot, o.slot) then return false end
 	for _ = 1, 3 do
 		local gap = 0.7 - (os.clock() - lastLock)
 		if gap > 0 then task.wait(gap) end
@@ -269,6 +269,97 @@ local function setLock(plot, o, want)
 	end
 	return false
 end
+
+-- keep every target we can't buy yet frozen, best first. "acted" = changed a freeze, "hold" = a target sits on an
+-- unfrozen slot with every freeze in use (rolling would throw it away), nil = free to roll
+local function freezeStep(plot, list, goods, far)
+	local limit = math.max(num("LockLimit"), 1)
+	for _, o in ipairs(goods) do
+		if not o.locked then
+			local used, weakest = 0, nil
+			for _, x in ipairs(list) do
+				if x.locked then
+					used = used + 1
+					if not weakest or x.rank < weakest.rank or (x.rank == weakest.rank and x.price > weakest.price) then weakest = x end
+				end
+			end
+			if used < limit then
+				if setLock(plot, o, true, far) then st.locks = (st.locks or 0) + 1 return "acted" end
+			elseif weakest and weakest.rank < o.rank then
+				if setLock(plot, weakest, false, far) and setLock(plot, o, true, far) then st.locks = (st.locks or 0) + 1 return "acted" end
+			end
+			break
+		end
+	end
+	for _, o in ipairs(goods) do
+		if not o.locked then
+			st.offers = st.offers .. (" · Freeze เต็ม (%d ช่อง) หยุดสุ่ม รอเงินซื้อ"):format(limit)
+			return "hold"
+		end
+	end
+	return nil
+end
+
+-- Game Pass auto roll (Remotes.AutoRoll): "toggle" true/false, "stopAt" rarity. Verified: it rolls ~every 3.2 s
+-- server-side from anywhere (tested 105 studs away), stops by itself (AutoRollOn -> false) when any unfrozen slot
+-- reaches stopAt, frozen slots are skipped and don't stop it, and ToggleRollLock also works from afar. So with the
+-- pass the whole reroll loop runs without moving the character: training / bricks keep going.
+local AR_STOPS = {}
+for _, id in ipairs((Config.AutoRoll and Config.AutoRoll.stopRarities) or {}) do AR_STOPS[id] = true end
+local function GAME_ROLL()
+	return e.reroll and e.gameRoll ~= false and plr:GetAttribute("AutoRollPass") == true and R("AutoRoll") ~= nil
+end
+local arOwned, arLastFire = false, 0
+local function arFire(...)
+	if os.clock() - arLastFire < 0.6 then return false end
+	arLastFire = os.clock()
+	local args = table.pack(...)
+	pcall(function() R("AutoRoll"):FireServer(table.unpack(args, 1, args.n)) end)
+	return true
+end
+local function gameRollStep()
+	local on = plr:GetAttribute("AutoRollOn") == true
+	if not GAME_ROLL() then
+		if arOwned and on then arFire("toggle", false) end
+		if not on then arOwned = false end
+		return
+	end
+	local plot = myPlot()
+	if not plot then return end
+	local stopAt = AR_STOPS[e.hireMin] and e.hireMin or "Rare"
+	if plr:GetAttribute("AutoRollStopAt") ~= stopAt then arFire("stopAt", stopAt) return end
+	local minRank = RANK[e.hireMin] or 6
+	local list, goods = offerList(plot), {}
+	local names = {}
+	for _, o in ipairs(list) do
+		names[#names + 1] = o.rar .. (o.locked and "❄" or "")
+		if o.rank >= minRank then goods[#goods + 1] = o end
+	end
+	table.sort(goods, function(x, y) if x.rank ~= y.rank then return x.rank > y.rank end return x.price < y.price end)
+	st.offers = (#names > 0 and table.concat(names, ", ") or "-") .. " · Auto Roll เกม " .. (on and "ON" or "OFF")
+	if goods[1] then st.offers = st.offers .. (" · ได้ %s $%s"):format(goods[1].rar, short(goods[1].price)) end
+	local f = freezeStep(plot, list, goods, true)
+	if f == "acted" then return end
+	if f == "hold" then
+		if on then arFire("toggle", false) end
+		return
+	end
+	local open = 0
+	for _, o in ipairs(list) do if not o.locked then open = open + 1 end end
+	if #list > 0 and open == 0 then
+		st.offers = st.offers .. " · ทุกช่อง Freeze อยู่"
+		if on then arFire("toggle", false) end
+		return
+	end
+	if not on and arFire("toggle", true) then arOwned = true end
+end
+task.spawn(function()
+	while alive() do
+		local ok, err = pcall(gameRollStep)
+		if not ok then st.err = "AutoRoll: " .. tostring(err) end
+		task.wait(0.3)
+	end
+end)
 
 -- an offer at/above the target that we can pay for right now (lets training step off to buy it)
 local function buyReady()
@@ -299,7 +390,7 @@ local function podiumStep()
 		if o.rank >= minRank then goods[#goods + 1] = o end
 	end
 	table.sort(goods, function(x, y) if x.rank ~= y.rank then return x.rank > y.rank end return x.price < y.price end)
-	st.offers = #names > 0 and table.concat(names, ", ") or "-"
+	if not GAME_ROLL() then st.offers = #names > 0 and table.concat(names, ", ") or "-" end
 
 	if e.hire then
 		for _, o in ipairs(goods) do
@@ -319,40 +410,17 @@ local function podiumStep()
 	end
 
 	local best = goods[1]
-	if best then
+	if best and not GAME_ROLL() then
 		st.offers = st.offers .. (e.hire and (" · รอเงินซื้อ %s $%s"):format(best.rar, short(best.price))
 			or (" · ได้ %s แล้ว (Auto Hire ปิด กดซื้อเอง)"):format(best.rar))
 	end
 	if not e.reroll then return false end
 
-	-- keep every target we can't buy yet frozen, best first
-	local limit = num("LockLimit")
-	for _, o in ipairs(goods) do
-		if not o.locked then
-			local used = 0
-			local weakest
-			for _, x in ipairs(list) do
-				if x.locked then
-					used = used + 1
-					if not weakest or x.rank < weakest.rank or (x.rank == weakest.rank and x.price > weakest.price) then weakest = x end
-				end
-			end
-			if used < math.max(limit, 1) then
-				if setLock(plot, o, true) then st.locks = (st.locks or 0) + 1 return true end
-			elseif weakest and weakest.rank < o.rank then
-				if setLock(plot, weakest, false) and setLock(plot, o, true) then st.locks = (st.locks or 0) + 1 return true end
-			end
-			break
-		end
-	end
+	if GAME_ROLL() then return false end -- freezing + rolling run in gameRollStep, off the character
 
-	-- a target is on an unfrozen slot and every freeze is in use: spinning would throw it away -> hold until we can buy
-	for _, o in ipairs(goods) do
-		if not o.locked then
-			st.offers = st.offers .. (" · Freeze เต็ม (%d ช่อง) หยุดสุ่ม รอเงินซื้อ"):format(math.max(limit, 1))
-			return false
-		end
-	end
+	local f = freezeStep(plot, list, goods, false)
+	if f == "acted" then return true end
+	if f == "hold" then return false end
 
 	local open = 0
 	for _, o in ipairs(list) do if not o.locked then open = open + 1 end end
@@ -872,12 +940,13 @@ XL:Label({Text = "เกมสุ่มตัวคูณ x0.5 - x2.5 ครั�
 local XR = Extra:Section({Side = "Right"})
 XR:Header({Text = "จ้างช่าง (ใช้เงิน)"})
 toggle(XR, "Auto Reroll (สุ่มใหม่ฟรี จนกว่าจะได้ระดับที่ตั้ง)", "reroll", "HABReroll")
+toggle(XR, "ใช้ Auto Roll ของเกม (ถ้ามี Game Pass)", "gameRoll", "HABGameRoll")
 toggle(XR, "Auto Hire (ซื้อช่างบนแท่นเมื่อถึงระดับที่ตั้ง)", "hire", "HABHire")
 local rOpts = {}
 for i, id in ipairs(RARITIES) do if i >= 3 then rOpts[#rOpts + 1] = {id .. " ขึ้นไป", id} end end
 dropdown(XR, "ระดับขั้นต่ำ", "hireMin", "HABHireMin", rOpts)
 slider(XR, "เก็บเงินไว้อย่างน้อย (K)", "hireKeep", "HABHireKeep", 0, 100000, " K")
-XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.9 วิ (เร็วสุดที่เซิร์ฟให้)\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม (เกมให้ 1 ช่อง) แล้วเจออีกตัว = หยุดสุ่ม\n    รอเงินซื้อก่อน ไม่ทิ้งตัวไหน (ตัวดีกว่าได้ช่อง Freeze)\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
+XR:Label({Text = "มี Game Pass Auto Roll + เปิดสวิตช์ด้านบน = ใช้ Auto Roll ของเกม\n  สุ่มทุก ~3.2 วิ ไม่ต้องวาร์ป เทรน/ส่งอิฐได้ต่อ\n  ปุ่ม STOP AT ในเกมจะถูกตั้งตามระดับขั้นต่ำด้านบน\n  เกมหยุดเมื่อเจอ → Freeze ให้ → เปิดสุ่มต่อเอง\nไม่มี Pass = Reroll ฟรีเอง ครั้งละ ~3.9 วิ\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม (เกมให้ 1 ช่อง) แล้วเจออีกตัว = หยุดสุ่ม\n    รอเงินซื้อก่อน ไม่ทิ้งตัวไหน (ตัวดีกว่าได้ช่อง Freeze)\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
 
 local S = Settings:Section({Side = "Left"})
 S:Header({Text = "ทั่วไป"})
