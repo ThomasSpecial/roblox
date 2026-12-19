@@ -60,7 +60,7 @@ for i, id in ipairs(RARITIES) do RANK[id] = i end
 -- ------------------------------------------------------------------ settings
 local DIR = "HireABuilder"
 local SF = ("%s/state_%d.json"):format(DIR, plr.UserId)
-local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0.3,
+local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0,
 	train = false, trainKind = "Strength", cycleMin = 5,
 	nextBuilding = false, bestTeam = false, daily = false, truck = false, contracts = false,
 	hire = false, hireMin = "Mythic", hireKeep = 0, reroll = false, coins = false, gifts = false, antiAfk = true}
@@ -419,20 +419,25 @@ local function inPad(z, pos)
 	return flat(z.Position, pos) <= math.min(z.Size.X, z.Size.Z) / 2
 end
 
-local lastGrab = 0
+-- the server's travel clock starts when we land on the pickup pad (measured: drop OK at 3.30 s after landing,
+-- refused at 3.15 s, for 121.7 studs at WalkSpeed 19.2 -> d / (ws * 1.6) - 1 = 2.96 + ~0.25 s latency).
+-- Grabbing happens inside that window, so it costs nothing. pad self-tunes: +0.15 s per refusal, -0.03 s per
+-- 6 clean drops in a row (floor 0.2 s).
+local arriveAt, pad, cleanRun = 0, 0.3, 0
 local function grabFull(pz)
 	local G = R("GrabBricks")
 	if not G then st.err = "ไม่เจอรีโมต GrabBricks" return false end
 	local hrp = charParts()
 	if not hrp then return false end
-	if not inPad(pz, hrp.Position) then goTo(pz.Position) task.wait(0.15) end
+	if not inPad(pz, hrp.Position) then goTo(pz.Position) arriveAt = os.clock() end
 	local cap = capacity()
 	local t0, before = os.clock(), carrying()
+	pcall(function() G:FireServer("hold") end)
 	while alive() and e.farm and carrying() < cap and os.clock() - t0 < 6 do
 		G:FireServer("tap")
-		lastGrab = os.clock()
 		task.wait(TAP_GAP + 0.01)
 	end
+	pcall(function() G:FireServer("release") end)
 	if carrying() <= before and carrying() == 0 then st.err = "กดหยิบแล้วไม่ได้อิฐ (อยู่นอกแท่น?)" return false end
 	return carrying() > 0
 end
@@ -442,29 +447,39 @@ local function dropAll(pz, dz)
 	if not hrp then return false end
 	local carried = carrying()
 	if e.move ~= "tween" then
-		local need = flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN + (tonumber(e.safety) or 0.3)
-		local left = need - (os.clock() - lastGrab)
+		local need = flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN + pad + (tonumber(e.safety) or 0)
+		local left = need - (os.clock() - arriveAt)
 		if left > 0 then
-			-- the server only times grab -> drop, so the wait is spent at the hire podium (reroll / buy)
+			-- the server only times pad -> drop, so the wait is spent at the hire podium (reroll / buy)
 			local tEnd = os.clock() + left
 			pcall(podiumStep)
 			st.act = ("ถืออิฐ %d · รอเวลาเดินทาง %.1f วิ"):format(carried, math.max(0, tEnd - os.clock()))
 			if tEnd - os.clock() > 0 then task.wait(tEnd - os.clock()) end
 		end
 	end
+	local refused = false
 	st.act = ("ส่งอิฐ %d ก้อน"):format(carried)
 	goTo(dz.Position)
 	for attempt = 1, 3 do
 		local t0 = os.clock()
 		while alive() and carrying() > 0 and os.clock() - t0 < 1.2 do task.wait(0.05) end
 		if carrying() == 0 then break end
+		refused = true
 		-- refused on entry (too early) -> step out, wait, step back in
 		local back = dz.Position + (pz.Position - dz.Position).Unit * (math.max(dz.Size.X, dz.Size.Z) + 6)
 		goTo(back) task.wait(1 + attempt * 0.5) goTo(dz.Position)
 	end
+	if refused then pad = math.min(pad + 0.15, 2) cleanRun = 0
+	else
+		cleanRun = cleanRun + 1
+		if cleanRun >= 6 then pad = math.max(0.2, pad - 0.03) cleanRun = 0 end
+	end
+	st.pad = pad
 	local done = carried - carrying()
 	if done > 0 then
 		st.trips = st.trips + 1
+		st.tripT = os.clock() - (st.tripStart or os.clock())
+		st.tripStart = os.clock()
 		st.bricks = st.bricks + done
 		st.lastTrip = ("+%d · %s"):format(done, os.date("%H:%M:%S"))
 		return true
@@ -716,7 +731,7 @@ ML:Header({Text = "ส่งอิฐ"})
 toggle(ML, "Auto Bricks (วาร์ปหยิบ → วาร์ปส่ง)", "farm", "HABFarm")
 dropdown(ML, "วิธีไป", "move", "HABMove", {{"Teleport (วาร์ป + รอเวลาให้เซิร์ฟรับ)", "teleport"}, {"Tween (ลอยไป ความเร็วไม่เกินที่เซิร์ฟยอม)", "tween"}})
 slider(ML, "เวลาเผื่อก่อนส่ง (วินาที)", "safety", "HABSafety", 0, 2, " วิ", 1)
-ML:Label({Text = "เซิร์ฟจับเวลาเดินทางจากแท่นหยิบไปแท่นส่ง\nวาร์ปถึงเร็วเกิน = เซิร์ฟไม่รับอิฐ\nสคริปต์เลยหยิบเต็ม → รอเท่าเวลาขั้นต่ำ → วาร์ปไปส่ง\nส่งจากระยะไกลโดยไม่ไปถึงแท่น เซิร์ฟไม่รับ (ลองแล้ว)\nกด WASD = บอทหยุดให้ 3 วินาที"})
+ML:Label({Text = "เซิร์ฟจับเวลาเดินทางจากแท่นหยิบไปแท่นส่ง\nวาร์ปถึงเร็วเกิน = เซิร์ฟไม่รับอิฐ\nสคริปต์เลยหยิบเต็ม → รอเท่าเวลาขั้นต่ำ → วาร์ปไปส่ง\nส่งจากระยะไกลโดยไม่ไปถึงแท่น เซิร์ฟไม่รับ (ลองแล้ว)\nเวลาหยิบนับรวมในเวลารอแล้ว + ปรับเวลาเผื่อเองอัตโนมัติ\nอยากไวขึ้นอีก = เทรน Speed (เดินไว = รอสั้นลง)\nกด WASD = บอทหยุดให้ 3 วินาที"})
 ML:Header({Text = "ฟิตเนส"})
 toggle(ML, "Auto Train (วาร์ปขึ้นเครื่อง + กดรัว)", "train", "HABTrain")
 dropdown(ML, "เทรนอะไร", "trainKind", "HABTrainKind", {{"Strength (แบกได้มากขึ้น)", "Strength"}, {"Speed (เดินไว = รอส่งสั้นลง)", "Speed"}, {"สลับทุก 2 นาที", "Alternate"}})
@@ -763,11 +778,11 @@ task.spawn(function()
 			local hrp, hum = charParts()
 			local pz, dz = pickupZone(), depositZone()
 			local need = (pz and dz and hum) and math.max(0, flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN) or 0
-			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nAnti-AFK ล่าสุด %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nAnti-AFK ล่าสุด %s%s"):format(
 				st.act, st.cyc, short(num("Cash")), carrying(), capacity(),
 				tostring(bIdx or "?"), p and short(p:GetAttribute("Delivered")) or "?",
 				p and p:GetAttribute("AwaitingNext") == true and " (เสร็จแล้ว รอเริ่มตึกใหม่)" or "",
-				need, st.trips, st.bricks, st.lastTrip, short(st.trainGain), short(num("StrengthPoints")), short(num("SpeedPoints")),
+				need, st.tripT and ("%.1f วิ"):format(st.tripT) or "-", st.pad or 0.3, st.trips, st.bricks, st.lastTrip, short(st.trainGain), short(num("StrengthPoints")), short(num("SpeedPoints")),
 				st.next, st.best, st.daily, st.truck, st.contracts, st.offers, st.rerolls, st.hires, st.lastHire,
 				st.coins, short(st.coinCash), st.gifts, short(st.giftCash),
 				#(tostring(A("GiftsFound", "")):split(",")) - (A("GiftsFound", "") == "" and 1 or 0), tostring(A("GiftsTotal", "?")), st.afk,
