@@ -163,9 +163,14 @@ local function leaveMachine()
 	if A("TrainingStation", "") == "" then return end
 	pcall(function() R("TrainLeave"):FireServer() end)
 	local t0 = os.clock()
-	while alive() and os.clock() - t0 < 2 do
+	while alive() and os.clock() - t0 < 3 do
 		local hrp = charParts()
-		if A("TrainingStation", "") == "" and not (hrp and hrp.Anchored) then break end
+		if A("TrainingStation", "") == "" and not (hrp and hrp.Anchored) then
+			-- the server anchors us on the machine, so we only get the character back a moment after it lets go;
+			-- a teleport before that stays client-side and the server still sees us at the machine
+			task.wait(0.35)
+			break
+		end
 		task.wait(0.1)
 	end
 end
@@ -449,15 +454,16 @@ end
 -- Agents in workspace.RealEstateAgents queue at the market; the front one (Phase "wait", OwnerUserId = us)
 -- wants BuildingName. RealEstateRespond(VisitId, "open") rolls Multiplier (0.5-2.5) and Offer = Value * x once
 -- per visit (re-open keeps the same roll, verified). Then "sell" or "keep".
-local estateDone, estateTries = {}, {}
+local estateDone, estateTries, estateRetryAt = {}, {}, {}
 local function myAgent()
 	if not e.estate then return nil end
 	local folder = workspace:FindFirstChild("RealEstateAgents")
 	if not folder then return nil end
 	for _, a in ipairs(folder:GetChildren()) do
 		local vid = a:GetAttribute("VisitId")
-		if type(vid) == "number" and not estateDone[vid] and (estateTries[vid] or 0) < 3
-			and a:GetAttribute("OwnerUserId") == plr.UserId and a:GetAttribute("Phase") == "wait" and a:GetAttribute("Sold") ~= true then
+		if type(vid) == "number" and not estateDone[vid] and (estateTries[vid] or 0) < 6
+			and a:GetAttribute("OwnerUserId") == plr.UserId and a:GetAttribute("Phase") == "wait" and a:GetAttribute("Sold") ~= true
+			and os.clock() >= (estateRetryAt[vid] or 0) then
 			return a
 		end
 	end
@@ -470,8 +476,14 @@ local function doEstate(a)
 	if not RE then st.err = "ไม่เจอรีโมต RealEstateRespond" estateDone[vid] = true return end
 	st.act = "คุยกับนายหน้า: " .. name
 	estateTries[vid] = (estateTries[vid] or 0) + 1
+	estateRetryAt[vid] = os.clock() + 4
+	-- sell / keep are distance-checked; "open" is not, so a teleport the server never saw (still anchored on a
+	-- training machine) used to roll x fine and then lose the answer
+	leaveMachine()
+	local hrp0 = charParts()
+	if A("TrainingStation", "") ~= "" or (hrp0 and hrp0.Anchored) then st.estateLast = name .. " · ยังลุกจากเครื่องไม่ได้ ลองใหม่" return end
 	goTo(a:GetPivot().Position + Vector3.new(0, 0, 5))
-	task.wait(0.3)
+	task.wait(0.4)
 	if (tonumber(a:GetAttribute("Multiplier")) or 0) <= 0 then pcall(function() RE:FireServer(vid, "open") end) end
 	local t0 = os.clock()
 	while alive() and a.Parent and (tonumber(a:GetAttribute("Multiplier")) or 0) <= 0 and os.clock() - t0 < 3 do task.wait(0.1) end
@@ -495,6 +507,12 @@ local function doEstate(a)
 		end
 	elseif e.estateDecline then
 		pcall(function() RE:FireServer(vid, "keep") end)
+		local t1 = os.clock()
+		while alive() and a.Parent and a:GetAttribute("Phase") == "wait" and os.clock() - t1 < 3 do task.wait(0.1) end
+		if a.Parent and a:GetAttribute("Phase") == "wait" then
+			st.estateLast = st.estateLast .. " · กด KEEP ไม่ผ่าน ลองใหม่"
+			return
+		end
 		estateDone[vid] = true
 		st.estateKept = st.estateKept + 1
 		st.estateLast = st.estateLast .. (" · ไม่ขาย (ต่ำกว่า x%.1f)"):format(minX)
