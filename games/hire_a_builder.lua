@@ -204,46 +204,122 @@ local function offerList(plot)
 	local slots = math.clamp(tonumber(plot:GetAttribute("RollSlots")) or 1, 1, 3)
 	for slot = 1, slots do
 		local rar, price = offer(plot, slot)
-		if rar and rar ~= "" then out[#out + 1] = {slot = slot, rar = rar, rank = RANK[rar] or 0, price = price or 0} end
+		local sfx = slot == 1 and "" or tostring(slot)
+		if rar and rar ~= "" then
+			out[#out + 1] = {slot = slot, rar = rar, rank = RANK[rar] or 0, price = price or 0,
+				locked = plot:GetAttribute("OfferLocked" .. sfx) == true}
+		end
 	end
 	return out
 end
 
+local function atPodium(plot, slot)
+	local pod = plot:FindFirstChild(PODIUM_MODELS[slot] or "")
+	if not pod then return false end
+	local hrp = charParts()
+	local pp = pod:GetPivot().Position
+	if hrp and flat(hrp.Position, pp + Vector3.new(0, 0, 6)) > 4 then goTo(pp + Vector3.new(0, 0, 6)) task.wait(0.5) end
+	return true
+end
+
+-- ToggleRollLock:FireServer(slot) flips the freeze (verified); a second flip right after is ignored, so wait
+local lastLock = 0
+local function setLock(plot, o, want)
+	local sfx = o.slot == 1 and "" or tostring(o.slot)
+	if (plot:GetAttribute("OfferLocked" .. sfx) == true) == want then return true end
+	if not atPodium(plot, o.slot) then return false end
+	for _ = 1, 3 do
+		local gap = 0.7 - (os.clock() - lastLock)
+		if gap > 0 then task.wait(gap) end
+		pcall(function() R("ToggleRollLock"):FireServer(o.slot) end)
+		lastLock = os.clock()
+		local t0 = os.clock()
+		while alive() and os.clock() - t0 < 1.2 and (plot:GetAttribute("OfferLocked" .. sfx) == true) ~= want do task.wait(0.05) end
+		if (plot:GetAttribute("OfferLocked" .. sfx) == true) == want then return true end
+	end
+	return false
+end
+
+-- an offer at/above the target that we can pay for right now (lets training step off to buy it)
+local function buyReady()
+	if not e.hire then return false end
+	local plot = myPlot()
+	if not plot then return false end
+	local minRank = RANK[e.hireMin] or 6
+	local keep = (tonumber(e.hireKeep) or 0) * 1000
+	for _, o in ipairs(offerList(plot)) do
+		if o.rank >= minRank and o.price > 0 and num("Cash") - o.price >= keep then return true end
+	end
+	return false
+end
+
 -- returns true when it used the character this call
+-- order: buy the best affordable target -> freeze an unaffordable target (swap out a weaker freeze if all
+-- freezes are used) -> reroll the rest. Frozen slots survive the reroll, so the target waits for the cash.
 local function podiumStep()
 	if not (e.reroll or e.hire) then return false end
 	local plot = myPlot()
 	if not plot then return false end
 	local minRank = RANK[e.hireMin] or 6
+	local keep = (tonumber(e.hireKeep) or 0) * 1000
 	local list = offerList(plot)
-	local names = {}
-	local good
+	local names, goods = {}, {}
 	for _, o in ipairs(list) do
-		names[#names + 1] = o.rar
-		if o.rank >= minRank and (not good or o.rank > good.rank) then good = o end
+		names[#names + 1] = o.rar .. (o.locked and "❄" or "")
+		if o.rank >= minRank then goods[#goods + 1] = o end
 	end
+	table.sort(goods, function(x, y) if x.rank ~= y.rank then return x.rank > y.rank end return x.price < y.price end)
 	st.offers = #names > 0 and table.concat(names, ", ") or "-"
-	if good then
-		if not e.hire then st.offers = st.offers .. " · ได้ " .. good.rar .. " แล้ว (หยุดสุ่ม รอกดซื้อเอง)" return false end
-		if num("Cash") - good.price < (tonumber(e.hireKeep) or 0) * 1000 then
-			st.offers = st.offers .. (" · รอเงินซื้อ %s $%s"):format(good.rar, short(good.price))
-			return false
+
+	if e.hire then
+		for _, o in ipairs(goods) do
+			if o.price > 0 and num("Cash") - o.price >= keep then
+				if not atPodium(plot, o.slot) then return false end
+				local cash0 = num("Cash")
+				pcall(function() R("PodiumBuy"):FireServer(o.slot, false) end)
+				local t0 = os.clock()
+				while alive() and os.clock() - t0 < 2 and num("Cash") >= cash0 do task.wait(0.1) end
+				if num("Cash") < cash0 then
+					st.hires = st.hires + 1
+					st.lastHire = ("%s $%s · %s"):format(o.rar, short(o.price), os.date("%H:%M:%S"))
+				end
+				return true
+			end
 		end
-		local pod = plot:FindFirstChild(PODIUM_MODELS[good.slot] or "")
-		if not pod then return false end
-		goTo(pod:GetPivot().Position + Vector3.new(0, 0, 6))
-		task.wait(0.5)
-		local cash0 = num("Cash")
-		pcall(function() R("PodiumBuy"):FireServer(good.slot, false) end)
-		local t0 = os.clock()
-		while alive() and os.clock() - t0 < 2 and num("Cash") >= cash0 do task.wait(0.1) end
-		if num("Cash") < cash0 then
-			st.hires = st.hires + 1
-			st.lastHire = ("%s $%s · %s"):format(good.rar, short(good.price), os.date("%H:%M:%S"))
-		end
-		return true
 	end
-	if e.reroll and os.clock() >= nextSpin and plr:GetAttribute("OfferCanReroll") ~= false then
+
+	local best = goods[1]
+	if best then
+		st.offers = st.offers .. (e.hire and (" · รอเงินซื้อ %s $%s"):format(best.rar, short(best.price))
+			or (" · ได้ %s แล้ว (Auto Hire ปิด กดซื้อเอง)"):format(best.rar))
+	end
+	if not e.reroll then return false end
+
+	-- keep every target we can't buy yet frozen, best first
+	local limit = num("LockLimit")
+	for _, o in ipairs(goods) do
+		if not o.locked then
+			local used = 0
+			local weakest
+			for _, x in ipairs(list) do
+				if x.locked then
+					used = used + 1
+					if not weakest or x.rank < weakest.rank or (x.rank == weakest.rank and x.price > weakest.price) then weakest = x end
+				end
+			end
+			if used < math.max(limit, 1) then
+				if setLock(plot, o, true) then st.locks = (st.locks or 0) + 1 return true end
+			elseif weakest and weakest.rank < o.rank then
+				if setLock(plot, weakest, false) and setLock(plot, o, true) then st.locks = (st.locks or 0) + 1 return true end
+			end
+			break
+		end
+	end
+
+	local open = 0
+	for _, o in ipairs(list) do if not o.locked then open = open + 1 end end
+	if #list > 0 and open == 0 then st.offers = st.offers .. " · ทุกช่อง Freeze อยู่" return false end
+	if os.clock() >= nextSpin and plr:GetAttribute("OfferCanReroll") ~= false then
 		local rec = plot:FindFirstChild("Recruiter")
 		if not rec then return false end
 		goTo(rec:GetPivot().Position + Vector3.new(0, 0, 4))
@@ -499,6 +575,10 @@ task.spawn(function()
 			local gift = nextGift()
 			if coinsPending() then doCoins()
 			elseif gift then doGift(gift)
+			elseif doTrain and buyReady() then
+				trainingNow = false
+				st.act = "ลุกไปซื้อช่าง"
+				podiumStep()
 			elseif doTrain then trainTick()
 			elseif e.farm then
 				if e.move == "tween" then pcall(podiumStep) end
@@ -664,7 +744,7 @@ local rOpts = {}
 for i, id in ipairs(RARITIES) do if i >= 3 then rOpts[#rOpts + 1] = {id .. " ขึ้นไป", id} end end
 dropdown(XR, "ระดับขั้นต่ำ", "hireMin", "HABHireMin", rOpts)
 slider(XR, "เก็บเงินไว้อย่างน้อย (K)", "hireKeep", "HABHireKeep", 0, 100000, " K")
-XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.8 วิ\nเจอระดับที่ตั้ง → หยุดสุ่ม\n  · เปิด Auto Hire = ซื้อให้เลย\n  · ปิด Auto Hire = เก็บไว้ให้กดซื้อเอง\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nAuto Hire ใช้เงินจริง"})
+XR:Label({Text = "Reroll ฟรี (ลองแล้ว เงินไม่ลด) ครั้งละ ~3.8 วิ\nเจอระดับที่ตั้ง:\n  · เงินพอ + เปิด Auto Hire = ซื้อเลย\n  · เงินไม่พอ = Freeze ตัวนั้นไว้ แล้วสุ่มช่องอื่นต่อ\n    เงินพอเมื่อไหร่ค่อยซื้อ\n  · Freeze เต็ม แต่เจอตัวที่ดีกว่า = ปลดตัวเก่า Freeze ตัวใหม่\nเปิด Auto Bricks ด้วย = สุ่มตอนรอเวลาส่งอิฐ ไม่เสียรอบ\nช่วง Auto Train ไม่สุ่ม (เซิร์ฟล็อกตัวไว้ที่เครื่อง)\n  แต่เงินพอซื้อเมื่อไหร่ จะลุกไปซื้อแล้วกลับมาเทรน\nAuto Hire ใช้เงินจริง"})
 
 local S = Settings:Section({Side = "Left"})
 S:Header({Text = "ทั่วไป"})
