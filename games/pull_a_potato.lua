@@ -55,7 +55,7 @@ local DIR = "PullAPotato"
 local SF = ("%s/state_%d.json"):format(DIR, plr.UserId)
 local DEFAULTS = {pull = false, pullMaxed = true, pullStage = 0, roll = false, rollKeep = 0,
 	collect = false, collectMin = 5, placeBest = false, upSlots = false, upKeep = 0, rebirth = false,
-	quests = false, daily = false, antiAfk = true, move = "walk", tweenSpeed = 60}
+	quests = false, daily = false, antiAfk = true, move = "walk", tweenSpeed = 60, rollFast = true}
 local e = {}
 pcall(function()
 	if isfile and isfile(SF) then
@@ -242,12 +242,43 @@ local function doCollect()
 end
 
 -- ------------------------------------------------------------------ spend / claim helpers
+-- fast roll: the server decides the result in StartGrowLaser and only holds the ack until its own
+-- finalizeDelay; the long laser animation is client-side, so skipping it just means calling the same
+-- two remotes without playing it. The field models on our own screen don't animate in this mode.
+local acked = {}
+local ackConn = RB.GrowLaserFinalizeAck and RB.GrowLaserFinalizeAck.OnClientEvent:Connect(function(id) acked[id] = os.clock() end)
+local MIN_ROLL = (Config.GrowLaser and Config.GrowLaser.MinimumRollTime) or 0.49
+local fastBusy = false
+local function fastRoll()
+	if fastBusy or (GLR and GLR.IsRolling()) then return false, "Busy" end
+	fastBusy = true
+	local ok, r = pcall(function() return RB.StartGrowLaser:InvokeServer(false, true) end)
+	if not ok or type(r) ~= "table" or r.success ~= true then
+		fastBusy = false
+		return false, ok and type(r) == "table" and tostring(r.error or r.message) or tostring(r)
+	end
+	local id, t0 = r.upgradeId, os.clock()
+	task.wait(MIN_ROLL + 0.02)
+	pcall(function() RB.FinalizeGrowLaser:FireServer(id) end)
+	local limit = math.max(0, tonumber(r.finalizeDelay) or 0) + 5
+	while alive() and not acked[id] and os.clock() - t0 < limit do task.wait(0.03) end
+	local got = acked[id] ~= nil
+	acked[id] = nil
+	st.rollTime = os.clock() - t0
+	fastBusy = false
+	return got, got and "ok" or "ไม่ได้ ack จากเซิร์ฟ"
+end
+
 local function tryRoll()
-	if not GLR then return end
 	local price = laserPrice()
 	if not price or price < 0 then return end
-	if GLR.IsRolling() then return end
 	if cash() - price < (tonumber(e.rollKeep) or 0) * 1e9 then return end
+	if e.rollFast then
+		local ok, why = fastRoll()
+		if ok then st.rolls = st.rolls + 1 elseif why ~= "Busy" then st.err = "Roll: " .. tostring(why) task.wait(1) end
+		return
+	end
+	if not GLR or GLR.IsRolling() then return end
 	local ok = pcall(GLR.StartUpgradeRoll, {priority = -10, autoRoll = true})
 	restoreCaps()
 	if ok then st.rolls = st.rolls + 1 end
@@ -353,7 +384,7 @@ end)
 task.spawn(function() -- roll (no movement needed)
 	while alive() do
 		if e.roll then pcall(tryRoll) end
-		task.wait(0.3)
+		task.wait(e.rollFast and 0.05 or 0.3)
 	end
 end)
 
@@ -399,7 +430,7 @@ task.spawn(function()
 end)
 task.spawn(function()
 	while alive() do task.wait(1) end
-	for _, c in ipairs({idleConn, inputConn}) do if c then pcall(function() c:Disconnect() end) end end
+	for _, c in ipairs({idleConn, inputConn, ackConn}) do if c then pcall(function() c:Disconnect() end) end end
 end)
 
 -- ------------------------------------------------------------------ UI
@@ -444,8 +475,9 @@ slider(ML, "ดึงช่องที่โชคถึง x2^N ด้วย (
 ML:Label({Text = "ดึงช่องที่โชคสูงสุดก่อนเสมอ\nเดินไปที่ช่อง แล้วกด Pull ให้เหมือนกดเอง\nอยู่ใน Tower = บอทไม่ขยับ รอให้จบก่อน\nกด WASD = บอทหยุดให้ 3 วินาที"})
 ML:Header({Text = "ยิงเลเซอร์ (ใช้เงิน)"})
 toggle(ML, "Auto Roll (ยิงเลเซอร์เพิ่มโชคในแปลง)", "roll", "PAPRoll")
+toggle(ML, "ข้ามอนิเมชัน (ยิงไวสุดเท่าที่เซิร์ฟให้)", "rollFast", "PAPRollFast")
 slider(ML, "เก็บเงินไว้อย่างน้อย (B)", "rollKeep", "PAPRollKeep", 0, 1000, " B")
-ML:Label({Text = "เรียกฟังก์ชันเดียวกับปุ่ม AUTO ของเกม\nแต่ไม่ดับเองตอนแปลงเต็ม ดึงเสร็จก็ยิงต่อ"})
+ML:Label({Text = "ไม่ดับเองตอนแปลงเต็ม ดึงเสร็จก็ยิงต่อ\nข้ามอนิเมชัน: ผลเหมือนเดิม แต่โมเดลในแปลงบนจอเราไม่ขยับ\n(ค่าโชคจริงดูได้ในช่องสถานะ)\nปิดข้ามอนิเมชัน = ใช้ระบบยิงของเกมเอง มีอนิเมชันครบ"})
 ML:Header({Text = "เก็บเงิน"})
 toggle(ML, "Auto Collect (เดินไปแท่น Collect All)", "collect", "PAPCollect")
 slider(ML, "เก็บทุก (นาที)", "collectMin", "PAPCollectMin", 1, 30, " นาที")
@@ -490,10 +522,11 @@ task.spawn(function()
 			end
 			local okR, rcost = pcall(RebirthUtils.GetNextCost, d)
 			local up = cheapestUpgrade()
-			stLbl:UpdateName(("กำลังทำ: %s\n\nเงิน $%s · รายได้ $%s/วิ\nเงินค้างในแปลง $%s\nเลเซอร์: %s\nแปลง %d ช่อง · โชคสูงสุด x2^%d\n\nดึง %d ครั้ง · ล่าสุด %s\nยิงเลเซอร์ %d · เก็บเงิน %d (%s)\nอัปเกรด %d · %s%s\nRebirth %d (ต่อไป $%s) · ตอนนี้ %s\nQuest %d · %s · Tix %s\nAnti-AFK ล่าสุด %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\n\nเงิน $%s · รายได้ $%s/วิ\nเงินค้างในแปลง $%s\nเลเซอร์: %s\nแปลง %d ช่อง · โชคสูงสุด x2^%d\n\nดึง %d ครั้ง · ล่าสุด %s\nยิงเลเซอร์ %d%s · เก็บเงิน %d (%s)\nอัปเกรด %d · %s%s\nRebirth %d (ต่อไป $%s) · ตอนนี้ %s\nQuest %d · %s · Tix %s\nAnti-AFK ล่าสุด %s%s"):format(
 				st.act, short(d.Cash), short(d.CashPerSec), short(storedTotal()),
 				price == nil and "-" or (price < 0 and "แปลงเต็ม ต้องดึง" or ("$" .. short(price) .. " ต่อครั้ง")),
-				filled, top, st.pulls, st.lastPull, st.rolls, st.collects, st.lastCollect,
+				filled, top, st.pulls, st.lastPull, st.rolls,
+				st.rollTime and (" (%.2f วิ/ครั้ง)"):format(st.rollTime) or "", st.collects, st.lastCollect,
 				st.ups, st.lastUp, up and (" · ถัดไป $" .. short(up.price)) or "",
 				st.rebirths, okR and short(rcost) or "?", tostring(d.Rebirths), st.quests, st.lastQuest, short(d.Tix),
 				st.afk, st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
