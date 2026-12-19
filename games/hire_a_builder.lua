@@ -1,0 +1,549 @@
+-- Hire a Builder! Construction Tycoon (place 103216309503071, universe 10768894927) - Llama Party House
+-- Read from the game's own client code (2026-12-20, placeVersion 1983):
+--   Plot:      workspace.Plots["Plot" .. player.PlotId]. Pickup pad = plot part {"MidPalletPickupZone",
+--              "PalletPickupZone"}[plot.ConveyorLevel] (level 0 -> Map.SharedPickupZone). Drop pad = plot.DepositZone.
+--   Grab:      Remotes.GrabBricks:FireServer("tap") while standing in a pickup pad (server caps 10 taps/s);
+--              player attr Carrying, capacity = Config.carryCapacity(StrengthLevel, StrengthBoostTier).
+--   Deposit:   standing in DepositZone drains Carrying. Config.Carry.travelCheck {speedSlack 1.6, margin 1 s}:
+--              the server refuses the drop if you arrive sooner than dist / (WalkSpeed * 1.6) - 1 s after the
+--              last grab, and does not re-check while you stand there. Grabbing has no travel check.
+--              -> teleport grab, wait that long, teleport drop = 30 bricks per ~4.5 s (verified live, 3/3 drops).
+--              firetouchinterest on DepositZone from afar does nothing.
+--   Train:     Map.RoadGymN.{TreadmillN,BenchN}.StandPoint.TrainPrompt (reach 9) -> attr TrainingStation,
+--              Remotes.TrainTap:FireServer() up to 5/s, Remotes.TrainLeave:FireServer(). Passive gain too.
+--   Next:      plot attr AwaitingNext -> Remotes.StartNextBuilding:FireServer() (same as the arrow trigger).
+--   Hire:      Remotes.PodiumBuy:FireServer(slot, false); offer attrs on plot OfferRarity/OfferPrice (slot 1),
+--              OfferRarity2/OfferPrice2 ... ; server distance 24 from the podium.
+--   Claims:    ClaimDaily:FireServer() when DailyNextAt passed; PlaytimeTruck:FireServer("claim", i) when
+--              TruckPlayed + (now - TruckAt) >= steps[i].minutes*60 and TruckGot[i] == "0";
+--              Contracts:FireServer("claim", i, id) when list[i].p >= n.
+
+getgenv().__HAB = (getgenv().__HAB or 0) + 1
+local G = getgenv().__HAB
+pcall(function() if getgenv().__HABW then getgenv().__HABW:Unload() end end)
+getgenv().__HABW = nil
+local function alive() return getgenv().__HAB == G end
+
+local setIdentity = setthreadidentity or set_thread_identity or setidentity or setthreadcontext
+local function restoreCaps() pcall(function() if setIdentity then setIdentity(8) end end) end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HS = game:GetService("HttpService")
+local TS = game:GetService("TweenService")
+local VirtualUser = game:GetService("VirtualUser")
+local plr = Players.LocalPlayer
+
+local Remotes = RS:WaitForChild("Remotes", 30)
+local okC, Config = pcall(require, RS:WaitForChild("Shared", 30):WaitForChild("Config", 10))
+restoreCaps()
+if not (Remotes and okC and Config) then warn("[HireABuilder] game modules not ready") return end
+local function R(n) return Remotes:FindFirstChild(n) end
+
+local PICKUP_NAMES = {"MidPalletPickupZone", "PalletPickupZone"}
+local SPEED_SLACK = (Config.Carry and Config.Carry.travelCheck and Config.Carry.travelCheck.speedSlack) or 1.6
+local TRAVEL_MARGIN = (Config.Carry and Config.Carry.travelCheck and Config.Carry.travelCheck.marginSeconds) or 1
+local TAP_GAP = 1 / math.max(1, (Config.Carry and Config.Carry.tapMaxPerSecond) or 10)
+local TRAIN_GAP = 1 / math.max(1, (Config.Training and Config.Training.maxTapsPerSecond) or 5)
+local PODIUM_MODELS = (Config.Podium and Config.Podium.slotModels) or {"RollPodium2", "RollPodium", "RollPodium3"}
+
+local RARITIES = {}
+for i, r in ipairs(Config.Rarities or {}) do RARITIES[i] = r.id end
+local RANK = {}
+for i, id in ipairs(RARITIES) do RANK[id] = i end
+
+-- ------------------------------------------------------------------ settings
+local DIR = "HireABuilder"
+local SF = ("%s/state_%d.json"):format(DIR, plr.UserId)
+local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0.3,
+	train = false, trainKind = "Strength", cycleMin = 5,
+	nextBuilding = false, bestTeam = false, daily = false, truck = false, contracts = false,
+	hire = false, hireMin = "Mythic", hireKeep = 0, antiAfk = true}
+local e = {}
+pcall(function()
+	if isfile and isfile(SF) then
+		local t = HS:JSONDecode(readfile(SF))
+		if type(t) == "table" then e = t end
+	end
+end)
+for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
+local function sv()
+	pcall(function()
+		if makefolder and not isfolder(DIR) then makefolder(DIR) end
+		writefile(SF, HS:JSONEncode(e))
+	end)
+end
+sv()
+
+local st = {act = "-", err = "-", trips = 0, bricks = 0, lastTrip = "-", cyc = "-", trainGain = 0,
+	next = 0, daily = 0, truck = 0, contracts = 0, hires = 0, lastHire = "-", best = 0, afk = "-"}
+getgenv().__HABDBG = {e = e, st = st}
+
+local function A(k, d) local v = plr:GetAttribute(k) if v == nil then return d end return v end
+local function num(k) return tonumber(plr:GetAttribute(k)) or 0 end
+local function now() return workspace:GetServerTimeNow() end
+local function short(n)
+	n = tonumber(n) or 0
+	local s = {"", "K", "M", "B", "T", "Qa", "Qi"}
+	local i = 1
+	while math.abs(n) >= 1000 and i < #s do n = n / 1000; i = i + 1 end
+	return (i == 1 and tostring(math.floor(n)) or ("%.2f"):format(n)) .. s[i]
+end
+local function json(k)
+	local s = plr:GetAttribute(k)
+	if type(s) ~= "string" or s == "" then return nil end
+	local ok, t = pcall(HS.JSONDecode, HS, s)
+	return ok and t or nil
+end
+
+local function plots() return workspace:FindFirstChild("Plots") end
+local function plotById(id)
+	local p = plots()
+	return id ~= 0 and p and p:FindFirstChild("Plot" .. id) or nil
+end
+local function myPlot() return plotById(num("PlotId")) end
+local function workPlot()
+	local w = num("WorkPlotId")
+	return (w ~= 0 and plotById(w)) or myPlot()
+end
+
+local function charParts()
+	local ch = plr.Character
+	local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+	if not hrp or not hum or hum.Health <= 0 then return nil end
+	return hrp, hum
+end
+
+local function capacity()
+	local ok, c = pcall(Config.carryCapacity, math.clamp(math.floor(num("StrengthLevel")), 1, #Config.Strength), num("StrengthBoostTier"))
+	return ok and tonumber(c) or 30
+end
+local function carrying() return num("Carrying") end
+
+local function pickupZone()
+	local p = workPlot()
+	local lvl = p and tonumber(p:GetAttribute("ConveyorLevel")) or 0
+	local name = PICKUP_NAMES[lvl]
+	local z = name and p:FindFirstChild(name, true)
+	if z and z:IsA("BasePart") then return z end
+	local map = workspace:FindFirstChild("Map")
+	z = map and map:FindFirstChild("SharedPickupZone", true)
+	return z and z:IsA("BasePart") and z or nil
+end
+local function depositZone()
+	local p = workPlot()
+	local z = p and p:FindFirstChild("DepositZone", true)
+	return z and z:IsA("BasePart") and z or nil
+end
+
+-- ------------------------------------------------------------------ movement
+local userHold = 0
+local inputConn = game:GetService("UserInputService").InputBegan:Connect(function(i, gp)
+	if gp then return end
+	local k = i.KeyCode
+	if k == Enum.KeyCode.W or k == Enum.KeyCode.A or k == Enum.KeyCode.S or k == Enum.KeyCode.D or k == Enum.KeyCode.Space then
+		userHold = os.clock() + 3
+	end
+end)
+local function flat(a, b) return (Vector3.new(a.X, 0, a.Z) - Vector3.new(b.X, 0, b.Z)).Magnitude end
+
+-- tween speed is capped under the server's own travel allowance (WalkSpeed * 1.6) so drops still count
+local function goTo(pos)
+	local hrp, hum = charParts()
+	if not hrp then return false end
+	local target = CFrame.new(pos + Vector3.new(0, 3, 0))
+	if e.move == "tween" then
+		local cap = hum.WalkSpeed * SPEED_SLACK * 0.95
+		local spd = math.clamp(tonumber(e.tweenSpeed) or 28, 10, math.max(10, cap))
+		local tw = TS:Create(hrp, TweenInfo.new((hrp.Position - target.Position).Magnitude / spd, Enum.EasingStyle.Linear), {CFrame = target})
+		tw:Play()
+		while alive() and tw.PlaybackState == Enum.PlaybackState.Playing do task.wait(0.05) end
+		pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+	else
+		hrp.CFrame = target
+		pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+	end
+	return true
+end
+
+-- ------------------------------------------------------------------ brick farm
+local function inPad(z, pos)
+	local ok, r = pcall(Config.inPickupZone, z, pos, 0)
+	if ok then return r end
+	return flat(z.Position, pos) <= math.min(z.Size.X, z.Size.Z) / 2
+end
+
+local lastGrab = 0
+local function grabFull(pz)
+	local G = R("GrabBricks")
+	if not G then st.err = "ไม่เจอรีโมต GrabBricks" return false end
+	local hrp = charParts()
+	if not hrp then return false end
+	if not inPad(pz, hrp.Position) then goTo(pz.Position) task.wait(0.15) end
+	local cap = capacity()
+	local t0, before = os.clock(), carrying()
+	while alive() and e.farm and carrying() < cap and os.clock() - t0 < 6 do
+		G:FireServer("tap")
+		lastGrab = os.clock()
+		task.wait(TAP_GAP + 0.01)
+	end
+	if carrying() <= before and carrying() == 0 then st.err = "กดหยิบแล้วไม่ได้อิฐ (อยู่นอกแท่น?)" return false end
+	return carrying() > 0
+end
+
+local function dropAll(pz, dz)
+	local hrp, hum = charParts()
+	if not hrp then return false end
+	local carried = carrying()
+	if e.move ~= "tween" then
+		local need = flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN + (tonumber(e.safety) or 0.3)
+		local left = need - (os.clock() - lastGrab)
+		if left > 0 then st.act = ("ถืออิฐ %d · รอเวลาเดินทาง %.1f วิ"):format(carried, left) task.wait(left) end
+	end
+	st.act = ("ส่งอิฐ %d ก้อน"):format(carried)
+	goTo(dz.Position)
+	for attempt = 1, 3 do
+		local t0 = os.clock()
+		while alive() and carrying() > 0 and os.clock() - t0 < 1.2 do task.wait(0.05) end
+		if carrying() == 0 then break end
+		-- refused on entry (too early) -> step out, wait, step back in
+		local back = dz.Position + (pz.Position - dz.Position).Unit * (math.max(dz.Size.X, dz.Size.Z) + 6)
+		goTo(back) task.wait(1 + attempt * 0.5) goTo(dz.Position)
+	end
+	local done = carried - carrying()
+	if done > 0 then
+		st.trips = st.trips + 1
+		st.bricks = st.bricks + done
+		st.lastTrip = ("+%d · %s"):format(done, os.date("%H:%M:%S"))
+		return true
+	end
+	st.err = "เซิร์ฟไม่รับอิฐ (ลองเพิ่มเวลาเผื่อ)"
+	return false
+end
+
+local function farmOnce()
+	local pz, dz = pickupZone(), depositZone()
+	if not (pz and dz) then st.err = "หาแท่นหยิบ/ส่งอิฐไม่เจอ" task.wait(2) return end
+	if A("TrainingStation", "") ~= "" then pcall(function() R("TrainLeave"):FireServer() end) task.wait(0.5) end
+	if carrying() < capacity() then
+		st.act = "หยิบอิฐ"
+		if not grabFull(pz) then task.wait(1) return end
+	end
+	dropAll(pz, dz)
+end
+
+-- ------------------------------------------------------------------ training
+local function stations(kind)
+	local out = {}
+	local map = workspace:FindFirstChild("Map")
+	if not map then return out end
+	local pat = kind == "Speed" and "^Treadmill%d+$" or "^Bench%d+$"
+	for _, d in ipairs(map:GetDescendants()) do
+		if d:IsA("Model") and d.Name:match(pat) then
+			local sp = d:FindFirstChild("StandPoint")
+			local pr = sp and sp:FindFirstChild("TrainPrompt")
+			if pr and pr:IsA("ProximityPrompt") then out[#out + 1] = {m = d, sp = sp, pr = pr} end
+		end
+	end
+	local p = myPlot()
+	local home = p and (p:FindFirstChild("PlayerSpawn") or p:FindFirstChild("DepositZone"))
+	if home then table.sort(out, function(a, b) return flat(a.sp.Position, home.Position) < flat(b.sp.Position, home.Position) end) end
+	return out
+end
+
+local function trainKindNow()
+	if e.trainKind == "Alternate" then return (math.floor(os.time() / 120) % 2 == 0) and "Strength" or "Speed" end
+	return e.trainKind
+end
+
+local function trainTick()
+	local kind = trainKindNow()
+	local cur = A("TrainingStation", "")
+	local want = kind == "Speed" and "^Treadmill" or "^Bench"
+	if cur ~= "" and not cur:match(want) then
+		pcall(function() R("TrainLeave"):FireServer() end)
+		task.wait(1.1)
+		cur = ""
+	end
+	if cur == "" then
+		for _, s in ipairs(stations(kind)) do
+			local occ = tonumber(s.m:GetAttribute("OccupantUserId")) or 0
+			if occ == 0 or occ == plr.UserId then
+				st.act = ("ไปเครื่อง %s"):format(s.m.Name)
+				goTo(s.sp.Position)
+				task.wait(1.2)
+				for _ = 1, 3 do
+					pcall(fireproximityprompt, s.pr)
+					local t0 = os.clock()
+					while alive() and os.clock() - t0 < 1.5 and A("TrainingStation", "") == "" do task.wait(0.1) end
+					if A("TrainingStation", "") ~= "" then break end
+					goTo(s.sp.Position)
+					task.wait(1)
+				end
+				if A("TrainingStation", "") ~= "" then break end
+			end
+		end
+		if A("TrainingStation", "") == "" then st.err = "ขึ้นเครื่องเทรนไม่ได้ (เต็ม/ไกลไป)" task.wait(2) return end
+	end
+	local key = kind == "Speed" and "SpeedPoints" or "StrengthPoints"
+	local before = num(key)
+	st.act = ("เทรน %s ที่ %s"):format(kind == "Speed" and "Speed" or "Strength", A("TrainingStation", "?"))
+	local T = R("TrainTap")
+	local t0 = os.clock()
+	while alive() and e.train and os.clock() - t0 < 3 and A("TrainingStation", "") ~= "" do
+		if T then T:FireServer() end
+		task.wait(TRAIN_GAP + 0.01)
+	end
+	st.trainGain = st.trainGain + math.max(0, num(key) - before)
+end
+
+-- ------------------------------------------------------------------ main work loop
+-- both on -> alternate in blocks of cycleMin minutes: train first (stronger = more bricks per trip)
+local blockStart, blockTrain = os.clock(), true
+task.spawn(function()
+	while alive() do
+		local ok, err = pcall(function()
+			if not charParts() or os.clock() < userHold or plr:GetAttribute("DataLoaded") ~= true then
+				if os.clock() < userHold then st.act = "ผู้เล่นกำลังเดินเอง · พัก 3 วิ" end
+				task.wait(0.5) return
+			end
+			local doTrain
+			if e.farm and e.train then
+				if os.clock() - blockStart >= math.max(1, tonumber(e.cycleMin) or 5) * 60 then
+					blockStart = os.clock(); blockTrain = not blockTrain
+				end
+				doTrain = blockTrain
+				st.cyc = ("%s อีก %d วิ"):format(blockTrain and "เทรน" or "ส่งอิฐ",
+					math.max(0, math.floor((tonumber(e.cycleMin) or 5) * 60 - (os.clock() - blockStart))))
+			else
+				doTrain = e.train
+				st.cyc = "-"
+			end
+			if doTrain then trainTick()
+			elseif e.farm then farmOnce()
+			else
+				if st.act ~= "-" and A("TrainingStation", "") ~= "" then pcall(function() R("TrainLeave"):FireServer() end) end
+				st.act = "-"
+				task.wait(0.5)
+			end
+		end)
+		if not ok then st.err = tostring(err) task.wait(1) end
+	end
+end)
+
+-- ------------------------------------------------------------------ free claims / next building / hire
+local function claimTruck()
+	local got = tostring(A("TruckGot", ""))
+	local steps = Config.PlaytimeTruck and Config.PlaytimeTruck.steps
+	if not steps or got == "" then return end
+	local played = num("TruckPlayed") + math.max(0, now() - num("TruckAt"))
+	for i, s in ipairs(steps) do
+		if got:sub(i, i) == "0" then
+			if played >= (tonumber(s.minutes) or math.huge) * 60 then
+				pcall(function() R("PlaytimeTruck"):FireServer("claim", i) end)
+				st.truck = st.truck + 1
+				task.wait(1)
+			end
+			return
+		end
+	end
+end
+
+local function claimContracts()
+	local c = json("Contracts")
+	if not c or type(c.list) ~= "table" then return end
+	for i, q in ipairs(c.list) do
+		if not q.c and (tonumber(q.p) or 0) >= (tonumber(q.n) or math.huge) then
+			pcall(function() R("Contracts"):FireServer("claim", i, c.id) end)
+			st.contracts = st.contracts + 1
+			task.wait(0.8)
+		end
+	end
+end
+
+local function offer(plot, slot)
+	local sfx = slot == 1 and "" or tostring(slot)
+	return plot:GetAttribute("OfferRarity" .. sfx), tonumber(plot:GetAttribute("OfferPrice" .. sfx)),
+		plot:GetAttribute("OfferLocked" .. sfx) == true
+end
+
+local function tryHire()
+	local plot = myPlot()
+	if not plot then return end
+	local minRank = RANK[e.hireMin] or 6
+	local slots = math.clamp(tonumber(plot:GetAttribute("RollSlots")) or 1, 1, 3)
+	for slot = 1, slots do
+		local rar, price = offer(plot, slot)
+		local rank = rar and RANK[rar]
+		if rank and rank >= minRank and price and price > 0 and num("Cash") - price >= (tonumber(e.hireKeep) or 0) * 1000 then
+			local pod = plot:FindFirstChild(PODIUM_MODELS[slot] or "")
+			local hrp = charParts()
+			if pod and hrp then
+				local pp = pod:GetPivot().Position
+				local back
+				if flat(hrp.Position, pp) > 10 then back = hrp.Position goTo(pp + Vector3.new(0, 0, 6)) task.wait(0.6) end
+				local cash0 = num("Cash")
+				pcall(function() R("PodiumBuy"):FireServer(slot, false) end)
+				local t0 = os.clock()
+				while alive() and os.clock() - t0 < 2 and num("Cash") >= cash0 do task.wait(0.1) end
+				if num("Cash") < cash0 then
+					st.hires = st.hires + 1
+					st.lastHire = ("%s $%s · %s"):format(rar, short(price), os.date("%H:%M:%S"))
+				end
+				if back then goTo(back) end
+				return
+			end
+		end
+	end
+end
+
+local lastTeam = ""
+task.spawn(function()
+	local lastClaim, lastNext, lastHire = 0, 0, 0
+	while alive() do
+		pcall(function()
+			if e.nextBuilding and os.clock() - lastNext > 5 then
+				local p = myPlot()
+				if p and p:GetAttribute("AwaitingNext") == true and p:GetAttribute("Completing") ~= true then
+					lastNext = os.clock()
+					R("StartNextBuilding"):FireServer()
+					st.next = st.next + 1
+				end
+			end
+			if e.bestTeam then
+				local b = tostring(A("Builders", ""))
+				if b ~= lastTeam then
+					lastTeam = b
+					task.wait(2)
+					R("AutoBestTeam"):FireServer()
+					st.best = st.best + 1
+				end
+			end
+			if os.clock() - lastClaim > 20 then
+				lastClaim = os.clock()
+				if e.daily and A("DailyEnabled", true) ~= false and num("DailyNextAt") > 0 and now() >= num("DailyNextAt") then
+					R("ClaimDaily"):FireServer()
+					st.daily = st.daily + 1
+				end
+				if e.truck then claimTruck() end
+				if e.contracts then claimContracts() end
+			end
+			if e.hire and os.clock() - lastHire > 2 then
+				lastHire = os.clock()
+				tryHire()
+			end
+		end)
+		task.wait(1)
+	end
+end)
+
+-- ------------------------------------------------------------------ anti-AFK
+local idleConn = plr.Idled:Connect(function()
+	if e.antiAfk and alive() then
+		pcall(function() VirtualUser:CaptureController() VirtualUser:ClickButton2(Vector2.new()) end)
+		st.afk = os.date("%H:%M:%S")
+	end
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	for _, c in ipairs({idleConn, inputConn}) do if c then pcall(function() c:Disconnect() end) end end
+	pcall(function() if A("TrainingStation", "") ~= "" then R("TrainLeave"):FireServer() end end)
+end)
+
+-- ------------------------------------------------------------------ UI
+restoreCaps()
+local okL, Lib = pcall(function()
+	local src = getgenv().__TS_MACLIB or game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt")
+	return loadstring(src)()
+end)
+if not okL or not Lib then warn("[HireABuilder] MacLib failed: " .. tostring(Lib)) return end
+if not alive() then return end
+restoreCaps()
+local Win = Lib:Window({Title = "Hire a Builder", Subtitle = "Instant Bricks + Train + Claims", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
+getgenv().__HABW = Win
+local TG = Win:TabGroup()
+local Main = TG:Tab({Name = "Main", Image = "rbxassetid://10723346959"})
+local Extra = TG:Tab({Name = "Claim / Hire", Image = "rbxassetid://10723346959"})
+local Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"})
+local function toggle(sec, name, key, flag)
+	restoreCaps()
+	sec:Toggle({Name = name, Default = e[key], Callback = function(v) e[key] = v; sv() end}, flag)
+end
+local function slider(sec, name, key, flag, mn, mx, suffix, prec)
+	restoreCaps()
+	sec:Slider({Name = name, Minimum = mn, Maximum = mx, Default = tonumber(e[key]) or mn, Precision = prec or 0,
+		DisplayMethod = "Round", Suffix = suffix or "", Callback = function(v)
+			e[key] = prec and prec > 0 and v or math.floor(v + 0.5); sv()
+		end}, flag)
+end
+local function dropdown(sec, name, key, flag, opts)
+	local labels, byLabel, def = {}, {}, 1
+	for i, o in ipairs(opts) do labels[i] = o[1]; byLabel[o[1]] = o[2]; if o[2] == e[key] then def = i end end
+	restoreCaps()
+	sec:Dropdown({Name = name, Multi = false, Required = true, Options = labels, Default = def, Callback = function(v)
+		if type(v) == "table" then v = v[1] or next(v) end
+		if byLabel[v] ~= nil then e[key] = byLabel[v]; sv() end
+	end}, flag)
+end
+
+local ML = Main:Section({Side = "Left"})
+ML:Header({Text = "ส่งอิฐ"})
+toggle(ML, "Auto Bricks (วาร์ปหยิบ → วาร์ปส่ง)", "farm", "HABFarm")
+dropdown(ML, "วิธีไป", "move", "HABMove", {{"Teleport (วาร์ป + รอเวลาให้เซิร์ฟรับ)", "teleport"}, {"Tween (ลอยไป ความเร็วไม่เกินที่เซิร์ฟยอม)", "tween"}})
+slider(ML, "เวลาเผื่อก่อนส่ง (วินาที)", "safety", "HABSafety", 0, 2, " วิ", 1)
+ML:Label({Text = "เซิร์ฟจับเวลาเดินทางจากแท่นหยิบไปแท่นส่ง\nวาร์ปถึงเร็วเกิน = เซิร์ฟไม่รับอิฐ\nสคริปต์เลยหยิบเต็ม → รอเท่าเวลาขั้นต่ำ → วาร์ปไปส่ง\nส่งจากระยะไกลโดยไม่ไปถึงแท่น เซิร์ฟไม่รับ (ลองแล้ว)\nกด WASD = บอทหยุดให้ 3 วินาที"})
+ML:Header({Text = "ฟิตเนส"})
+toggle(ML, "Auto Train (วาร์ปขึ้นเครื่อง + กดรัว)", "train", "HABTrain")
+dropdown(ML, "เทรนอะไร", "trainKind", "HABTrainKind", {{"Strength (แบกได้มากขึ้น)", "Strength"}, {"Speed (เดินไว = รอส่งสั้นลง)", "Speed"}, {"สลับทุก 2 นาที", "Alternate"}})
+slider(ML, "เปิดทั้งคู่: สลับเทรน/ส่งอิฐ ทุก", "cycleMin", "HABCycle", 1, 30, " นาที")
+
+local MR = Main:Section({Side = "Right"})
+MR:Header({Text = "สถานะ"})
+local stLbl = MR:Label({Text = "-"})
+
+local XL = Extra:Section({Side = "Left"})
+XL:Header({Text = "ของฟรี"})
+toggle(XL, "Auto Claim Daily", "daily", "HABDaily")
+toggle(XL, "Auto Claim Playtime Rewards (รถของขวัญ)", "truck", "HABTruck")
+toggle(XL, "Auto Claim Contracts (ภารกิจ)", "contracts", "HABContracts")
+XL:Header({Text = "ตึก / ทีม"})
+toggle(XL, "Auto Start Next Building (สร้างเสร็จเริ่มตึกใหม่)", "nextBuilding", "HABNext")
+toggle(XL, "Auto Best Team (ได้ช่างใหม่ → จัดทีมดีสุด)", "bestTeam", "HABBest")
+local XR = Extra:Section({Side = "Right"})
+XR:Header({Text = "จ้างช่าง (ใช้เงิน)"})
+toggle(XR, "Auto Hire (ซื้อช่างบนแท่นเมื่อถึงระดับที่ตั้ง)", "hire", "HABHire")
+local rOpts = {}
+for i, id in ipairs(RARITIES) do if i >= 3 then rOpts[#rOpts + 1] = {id .. " ขึ้นไป", id} end end
+dropdown(XR, "ระดับขั้นต่ำ", "hireMin", "HABHireMin", rOpts)
+slider(XR, "เก็บเงินไว้อย่างน้อย (K)", "hireKeep", "HABHireKeep", 0, 100000, " K")
+XR:Label({Text = "วาร์ปไปที่แท่นจ้างแล้วกด Buy ให้ แล้ววาร์ปกลับ\nใช้เงินจริง เปิดเองเมื่อพร้อม"})
+
+local S = Settings:Section({Side = "Left"})
+S:Header({Text = "ทั่วไป"})
+pcall(function() S:Keybind({Name = "ซ่อน / โชว์หน้าต่าง", Default = Enum.KeyCode.RightShift, onBinded = function(k) pcall(function() Win:SetKeybind(k) end) end}, "HABKey") end)
+toggle(S, "Anti-AFK", "antiAfk", "HABAfk")
+S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
+pcall(function() Win:SetKeybind(Enum.KeyCode.RightShift) end)
+pcall(function() Main:Select() end)
+
+task.spawn(function()
+	while alive() do
+		pcall(function()
+			restoreCaps()
+			local p = myPlot()
+			local bIdx = p and p:GetAttribute("BuildingIndex")
+			local hrp, hum = charParts()
+			local pz, dz = pickupZone(), depositZone()
+			local need = (pz and dz and hum) and math.max(0, flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN) or 0
+			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nจ้าง %d · ล่าสุด %s\nAnti-AFK ล่าสุด %s%s"):format(
+				st.act, st.cyc, short(num("Cash")), carrying(), capacity(),
+				tostring(bIdx or "?"), p and short(p:GetAttribute("Delivered")) or "?",
+				p and p:GetAttribute("AwaitingNext") == true and " (เสร็จแล้ว รอเริ่มตึกใหม่)" or "",
+				need, st.trips, st.bricks, st.lastTrip, short(st.trainGain), short(num("StrengthPoints")), short(num("SpeedPoints")),
+				st.next, st.best, st.daily, st.truck, st.contracts, st.hires, st.lastHire, st.afk,
+				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
+		end)
+		task.wait(1)
+	end
+end)
