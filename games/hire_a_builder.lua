@@ -887,9 +887,14 @@ local function autoPlaceStep()
 	for _ in pairs(occupancy(items)) do usedCells = usedCells + 1 end
 	st.board = ("%d ชิ้น · ใช้ %d/%d ช่อง · รอวาง %d"):format(#items, usedCells, cells, #avail)
 	if #avail == 0 or #items >= ((Config.City and Config.City.maxItems) or 80) then return end
-	-- smallest first = most minis on the board; later (pricier) buildings first among equals
+	-- priciest first (Config.getMiniValue = what an agent / sale is based on), later building breaks ties
+	local worth = {}
+	for _, en in ipairs(avail) do
+		local ok, v = pcall(Config.getMiniValue, en.id)
+		worth[en.id] = ok and tonumber(v) or en.index
+	end
 	table.sort(avail, function(a, b)
-		if a.fx * a.fy ~= b.fx * b.fy then return a.fx * a.fy < b.fx * b.fy end
+		if worth[a.id] ~= worth[b.id] then return worth[a.id] > worth[b.id] end
 		return a.index > b.index
 	end)
 	local occ = occupancy(items)
@@ -936,14 +941,30 @@ end
 -- the server's travel clock starts when we land on the pickup pad (measured: drop OK at 3.30 s after landing,
 -- refused at 3.15 s, for 121.7 studs at WalkSpeed 19.2 -> d / (ws * 1.6) - 1 = 2.96 + ~0.25 s latency).
 -- Grabbing happens inside that window, so it costs nothing. pad self-tunes: +0.15 s per refusal, -0.03 s per
--- 6 clean drops in a row (floor 0.2 s).
-local arriveAt, pad, cleanRun = 0, 0.3, 0
+-- 4 clean drops in a row (floor 0.2 s).
+local arriveAt, pad, cleanRun = 0, tonumber(getgenv().__HAB_PAD) or 0.3, 0
+-- the server times the trip with the distance between where we really grabbed and where we really dropped, not
+-- the zone centres (verified: same 2.75 s wait refused centre->centre, accepted edge->edge). Grabbing from outside
+-- the pad only works now and then, so both spots sit 0.8 studs inside the edge: pad point nearest the deposit,
+-- deposit point nearest that (121.7 -> ~109 studs here).
+local function boxPoint(part, toward, grow)
+	local lp = part.CFrame:PointToObjectSpace(toward)
+	local hx, hz = part.Size.X / 2 + grow, part.Size.Z / 2 + grow
+	local wp = part.CFrame:PointToWorldSpace(Vector3.new(math.clamp(lp.X, -hx, hx), 0, math.clamp(lp.Z, -hz, hz)))
+	return Vector3.new(wp.X, part.Position.Y, wp.Z)
+end
+local function tripSpots(pz, dz)
+	local a = boxPoint(pz, dz.Position, -0.8)
+	return a, boxPoint(dz, a, -0.8)
+end
 local function grabFull(pz)
 	local G = R("GrabBricks")
 	if not G then st.err = "ไม่เจอรีโมต GrabBricks" return false end
 	local hrp = charParts()
 	if not hrp then return false end
-	if not inPad(pz, hrp.Position) then goTo(pz.Position) arriveAt = os.clock() end
+	local dz = depositZone()
+	local spot = dz and (tripSpots(pz, dz)) or pz.Position
+	if flat(hrp.Position, spot) > 1.5 and not (dz == nil and inPad(pz, hrp.Position)) then goTo(spot) arriveAt = os.clock() end
 	local cap = capacity()
 	local t0, before = os.clock(), carrying()
 	pcall(function() G:FireServer("hold") end)
@@ -961,7 +982,8 @@ local function dropAll(pz, dz)
 	if not hrp then return false end
 	local carried = carrying()
 	if e.move ~= "tween" then
-		local need = flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN + pad + (tonumber(e.safety) or 0)
+		local a, b = tripSpots(pz, dz)
+		local need = flat(a, b) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN + pad + (tonumber(e.safety) or 0)
 		local left = need - (os.clock() - arriveAt)
 		if left > 0 then
 			-- the server only times pad -> drop, so the wait is spent at the hire podium (reroll / buy)
@@ -975,7 +997,8 @@ local function dropAll(pz, dz)
 	end
 	local refused = false
 	st.act = ("ส่งอิฐ %d ก้อน"):format(carried)
-	goTo(dz.Position)
+	local _, dropAt = tripSpots(pz, dz)
+	goTo(e.move == "tween" and dz.Position or dropAt)
 	for attempt = 1, 3 do
 		local t0 = os.clock()
 		while alive() and carrying() > 0 and os.clock() - t0 < 1.2 do task.wait(0.05) end
@@ -988,9 +1011,10 @@ local function dropAll(pz, dz)
 	if refused then pad = math.min(pad + 0.15, 2) cleanRun = 0
 	else
 		cleanRun = cleanRun + 1
-		if cleanRun >= 6 then pad = math.max(0.2, pad - 0.03) cleanRun = 0 end
+		if cleanRun >= 4 then pad = math.max(0.2, pad - 0.05) cleanRun = 0 end
 	end
 	st.pad = pad
+	getgenv().__HAB_PAD = pad
 	local done = carried - carrying()
 	if done > 0 then
 		st.trips = st.trips + 1
@@ -1290,9 +1314,9 @@ toggle(XL, "Auto ขายตึกให้นายหน้า (วาร์�
 slider(XL, "ขายเมื่อได้ราคาอย่างน้อย x", "estateMin", "HABEstateMin", 0.5, 2.5, " x", 1)
 toggle(XL, "ต่ำกว่า x ที่ตั้ง = กด KEEP ไล่ไป (คนใหม่มาเร็วขึ้น)", "estateDecline", "HABEstateDecline")
 XL:Header({Text = "ตลาด (My Market)"})
-toggle(XL, "Auto Place ตึกเล็กลงตลาด", "autoPlace", "HABAutoPlace")
+toggle(XL, "Auto Place มินิลงตลาด (แพงก่อน)", "autoPlace", "HABAutoPlace")
 toggle(XL, "ที่ไม่พอ = ย้ายตึกเล็กรวมช่องว่าง (สูงสุด 4 ชิ้น/ครั้ง)", "autoPlaceRepack", "HABAutoPlaceRepack")
-XL:Label({Text = "วางทุกตึกที่ปลดล็อกแล้วยังไม่อยู่บนกระดาน (ไม่ต้องเปิดหน้าตลาด)\nเลือกตัวเล็กก่อน = ได้จำนวนชิ้นมากสุด (+1% ต่อชิ้น)\nเลือกจุดที่เหลือช่อง 2x2 ว่างไว้มากสุด ชิดขอบ/ชิดตึกอื่น\nการย้ายไม่รีเซ็ตมูลค่าตึก (ลองแล้ว)"})
+XL:Label({Text = "วางทุกตึกที่ปลดล็อกแล้วยังไม่อยู่บนกระดาน (ไม่ต้องเปิดหน้าตลาด)\nวางตัวราคาสูงก่อน ตัวที่ไม่มีที่ค่อยวางทีหลัง\nเลือกจุดที่เหลือช่อง 2x2 ว่างไว้มากสุด ชิดขอบ/ชิดตึกอื่น\nการย้ายไม่รีเซ็ตมูลค่าตึก (ลองแล้ว)"})
 XL:Label({Text = "เกมสุ่มตัวคูณ x0.5 - x2.5 ครั้งเดียวต่อนายหน้า 1 คน\nราคาที่ได้ = มูลค่าตึก × x (มูลค่าขึ้นเรื่อยๆ ตามเวลา)\nไม่เปิด KEEP = ต่ำกว่า x ปล่อยให้คุณตัดสินใจเอง"})
 local XR = Extra:Section({Side = "Right"})
 XR:Header({Text = "จ้างช่าง (ใช้เงิน)"})
