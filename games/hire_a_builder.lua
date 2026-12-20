@@ -64,7 +64,7 @@ local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0,
 	train = false, trainKind = "Strength", cycleMin = 5,
 	nextBuilding = false, bestTeam = false, daily = false, truck = false, contracts = false,
 	hire = false, hireMin = "Mythic", hireKeep = 0, reroll = false, coins = false, gifts = false, antiAfk = true,
-	estate = false, estateMin = 1.5, estateDecline = false, gameRoll = true}
+	estate = false, estateMin = 1.5, estateDecline = false, gameRoll = true, autoPlace = false, autoPlaceRepack = false}
 local e = {}
 pcall(function()
 	if isfile and isfile(SF) then
@@ -84,7 +84,8 @@ sv()
 local st = {act = "-", err = "-", trips = 0, bricks = 0, lastTrip = "-", cyc = "-", trainGain = 0,
 	next = 0, daily = 0, truck = 0, contracts = 0, hires = 0, lastHire = "-", best = 0, afk = "-",
 	rerolls = 0, offers = "-", coins = 0, coinCash = 0, gifts = 0, giftCash = 0,
-	estateSold = 0, estateCash = 0, estateKept = 0, estateLast = "-"}
+	estateSold = 0, estateCash = 0, estateKept = 0, estateLast = "-",
+	placed = 0, moved = 0, placeLast = "-", board = "-"}
 getgenv().__HABDBG = {e = e, st = st}
 
 local function A(k, d) local v = plr:GetAttribute(k) if v == nil then return d end return v end
@@ -623,6 +624,235 @@ local function doEstate(a)
 	end
 end
 
+-- ------------------------------------------------------------------ market auto place
+-- Market board = CityLayout.boardSize() (8x5) plus Config.marketExtraRows(MarketExpansions) rows at negative y.
+-- Placed minis are plot.CityItems children (attrs Id/X/Y/Rot). Remotes.CityEdit:FireServer("place", id, x, y, rot)
+-- and ("move", fromX, fromY, toX, toY, rot) work from anywhere (verified 27 studs off the board) and a move keeps
+-- the mini's MiniSince (its value keeps appreciating). Every placed mini is +1% delivery cash (cap
+-- showcaseBonusMax) and something real estate agents can buy, so the goal is "as many minis as fit".
+local okL, CityLayout = pcall(require, RS.Shared:WaitForChild("CityLayout", 10))
+local function idSet(attr)
+	local out = {}
+	for s in tostring(A(attr, "")):gmatch("[^,]+") do out[s] = true end
+	return out
+end
+local function boardRange()
+	local bx, by = CityLayout.boardSize()
+	local extra = 0
+	pcall(function() extra = Config.marketExtraRows(num("MarketExpansions")) or 0 end)
+	return bx, by, extra
+end
+local function readBoard()
+	local plot = myPlot()
+	local folder = plot and plot:FindFirstChild("CityItems")
+	local items = {}
+	if not folder then return nil end
+	for _, j in ipairs(folder:GetChildren()) do
+		local id, x, y, r = j:GetAttribute("Id"), j:GetAttribute("X"), j:GetAttribute("Y"), j:GetAttribute("Rot")
+		if type(id) == "string" and type(x) == "number" and type(y) == "number" and type(r) == "number" then
+			items[#items + 1] = {id = id, x = x, y = y, rot = r}
+		end
+	end
+	return items
+end
+local function occupancy(items, skip)
+	local occ = {}
+	for i, it in ipairs(items) do
+		if not (skip and skip[i]) then
+			local fx, fy = CityLayout.footprint(it.id, it.rot)
+			for dx = 0, fx - 1 do for dy = 0, fy - 1 do occ[(it.x + dx) .. "," .. (it.y + dy)] = i end end
+		end
+	end
+	return occ
+end
+local function fits(occ, id, x, y, rot, bx, by, extra, banned)
+	local fx, fy = CityLayout.footprint(id, rot)
+	if x < 0 or y < -extra or x + fx > bx or y + fy > by then return false end
+	for dx = 0, fx - 1 do
+		for dy = 0, fy - 1 do
+			local k = (x + dx) .. "," .. (y + dy)
+			if occ[k] or (banned and banned[k]) then return false end
+		end
+	end
+	return true
+end
+local function mark(occ, id, x, y, rot, v)
+	local fx, fy = CityLayout.footprint(id, rot)
+	for dx = 0, fx - 1 do for dy = 0, fy - 1 do occ[(x + dx) .. "," .. (y + dy)] = v end end
+end
+-- keep big holes intact: count free 2x2 / 2x1 windows left, then prefer spots hugging walls and other minis
+local function spotScore(occ, bx, by, extra)
+	local quads, pairs_ = 0, 0
+	for x = 0, bx - 1 do
+		for y = -extra, by - 1 do
+			local f = function(a, b) return a < bx and b < by and not occ[a .. "," .. b] end
+			if f(x, y) then
+				if f(x + 1, y) and f(x, y + 1) and f(x + 1, y + 1) then quads = quads + 1 end
+				if f(x + 1, y) then pairs_ = pairs_ + 1 end
+				if f(x, y + 1) then pairs_ = pairs_ + 1 end
+			end
+		end
+	end
+	return quads * 100 + pairs_
+end
+local function contact(occ, id, x, y, rot, bx, by, extra)
+	local fx, fy = CityLayout.footprint(id, rot)
+	local n = 0
+	local function solid(a, b) return a < 0 or a >= bx or b < -extra or b >= by or occ[a .. "," .. b] ~= nil end
+	for dx = 0, fx - 1 do
+		if solid(x + dx, y - 1) then n = n + 1 end
+		if solid(x + dx, y + fy) then n = n + 1 end
+	end
+	for dy = 0, fy - 1 do
+		if solid(x - 1, y + dy) then n = n + 1 end
+		if solid(x + fx, y + dy) then n = n + 1 end
+	end
+	return n
+end
+local function bestSpot(occ, id, bx, by, extra, banned)
+	local best
+	for rot = 0, 1 do
+		local fx, fy = CityLayout.footprint(id, rot)
+		if rot == 1 and fx == fy then break end
+		for x = 0, bx - fx do
+			for y = -extra, by - fy do
+				if fits(occ, id, x, y, rot, bx, by, extra, banned) then
+					mark(occ, id, x, y, rot, -1)
+					local s = spotScore(occ, bx, by, extra) * 10 + contact(occ, id, x, y, rot, bx, by, extra)
+					mark(occ, id, x, y, rot, nil)
+					if not best or s > best.s then best = {x = x, y = y, rot = rot, s = s} end
+				end
+			end
+		end
+	end
+	return best
+end
+local function waitBoard(pred, t)
+	local t0 = os.clock()
+	while alive() and os.clock() - t0 < (t or 2) do
+		local items = readBoard()
+		if items and pred(items) then return true end
+		task.wait(0.1)
+	end
+	return false
+end
+local function itemAt(items, id) for _, it in ipairs(items) do if it.id == id then return it end end end
+local function placeMini(id, s)
+	pcall(function() R("CityEdit"):FireServer("place", id, s.x, s.y, s.rot) end)
+	if waitBoard(function(items) return itemAt(items, id) ~= nil end, 2) then
+		st.placed = st.placed + 1
+		st.placeLast = ("วาง %s ที่ (%d,%d)"):format(CityLayout.getEntry(id) and CityLayout.getEntry(id).name or id, s.x, s.y)
+		return true
+	end
+	st.placeLast = "วาง " .. id .. " ไม่ผ่าน (" .. (lastNotify ~= "" and lastNotify or "ไม่มีคำตอบ") .. ")"
+	return false
+end
+local function moveMini(it, s)
+	pcall(function() R("CityEdit"):FireServer("move", it.x, it.y, s.x, s.y, s.rot) end)
+	local ok = waitBoard(function(items) local n = itemAt(items, it.id) return n and n.x == s.x and n.y == s.y end, 2)
+	if ok then st.moved = st.moved + 1 end
+	return ok
+end
+-- free a spot for `id` by moving the fewest small minis out of one window into holes elsewhere
+local function planRepack(items, id, bx, by, extra)
+	local occ = occupancy(items)
+	local best
+	for rot = 0, 1 do
+		local fx, fy = CityLayout.footprint(id, rot)
+		if rot == 1 and fx == fy then break end
+		for x = 0, bx - fx do
+			for y = -extra, by - fy do
+				local window, hit, okW = {}, {}, true
+				for dx = 0, fx - 1 do
+					for dy = 0, fy - 1 do
+						local k = (x + dx) .. "," .. (y + dy)
+						window[k] = true
+						if occ[k] then hit[occ[k]] = true end
+					end
+				end
+				local movers = {}
+				for i in pairs(hit) do movers[#movers + 1] = i end
+				if #movers > 0 and (not best or #movers < #best.moves) then
+					table.sort(movers, function(a, b)
+						local ax, ay = CityLayout.footprint(items[a].id, 0)
+						local bx2, by2 = CityLayout.footprint(items[b].id, 0)
+						return ax * ay > bx2 * by2
+					end)
+					local skip = {}
+					for _, i in ipairs(movers) do skip[i] = true end
+					local occ2 = occupancy(items, skip)
+					-- holes only (not cells the movers leave), so the moves can run one after another
+					for k in pairs(occ) do if skip[occ[k]] then occ2[k] = "old" end end
+					local moves = {}
+					for _, i in ipairs(movers) do
+						local s = bestSpot(occ2, items[i].id, bx, by, extra, window)
+						if not s then okW = false break end
+						mark(occ2, items[i].id, s.x, s.y, s.rot, i)
+						moves[#moves + 1] = {item = items[i], to = s}
+					end
+					if okW then best = {x = x, y = y, rot = rot, moves = moves} end
+				end
+			end
+		end
+	end
+	return best
+end
+local function autoPlaceStep()
+	if not (e.autoPlace and okL and CityLayout and R("CityEdit")) then return end
+	local items = readBoard()
+	if not items then return end
+	local bx, by, extra = boardRange()
+	local done, sold = idSet("BuildingsDone"), idSet("MinisSold")
+	local onBoard = {}
+	for _, it in ipairs(items) do onBoard[it.id] = true end
+	local avail = {}
+	for _, en in ipairs(CityLayout.entries()) do
+		if done[en.id] and not sold[en.id] and not onBoard[en.id] then avail[#avail + 1] = en end
+	end
+	local cells = bx * (by + extra)
+	local usedCells = 0
+	for _ in pairs(occupancy(items)) do usedCells = usedCells + 1 end
+	st.board = ("%d ชิ้น · ใช้ %d/%d ช่อง · รอวาง %d"):format(#items, usedCells, cells, #avail)
+	if #avail == 0 or #items >= ((Config.City and Config.City.maxItems) or 80) then return end
+	-- smallest first = most minis on the board; later (pricier) buildings first among equals
+	table.sort(avail, function(a, b)
+		if a.fx * a.fy ~= b.fx * b.fy then return a.fx * a.fy < b.fx * b.fy end
+		return a.index > b.index
+	end)
+	local occ = occupancy(items)
+	for _, en in ipairs(avail) do
+		local s = bestSpot(occ, en.id, bx, by, extra)
+		if s then
+			if placeMini(en.id, s) then return true end
+			return false
+		end
+	end
+	if not e.autoPlaceRepack then
+		st.placeLast = "ที่ว่างไม่พอ (เปิด 'ย้ายตึกเล็กเปิดที่' ช่วยได้)"
+		return false
+	end
+	for _, en in ipairs(avail) do
+		local plan = planRepack(items, en.id, bx, by, extra)
+		if plan and #plan.moves <= 4 then
+			st.placeLast = ("ย้าย %d ชิ้นเปิดที่ให้ %s"):format(#plan.moves, en.name or en.id)
+			for _, m in ipairs(plan.moves) do
+				if not moveMini(m.item, m.to) then st.placeLast = "ย้าย " .. m.item.id .. " ไม่ผ่าน" return false end
+				task.wait(0.2)
+			end
+			return placeMini(en.id, plan)
+		end
+	end
+	st.placeLast = "กระดานเต็ม จัดใหม่ก็ไม่พอ (ขยายตลาดเพิ่มแถวได้)"
+	return false
+end
+task.spawn(function()
+	while alive() do
+		local ok, res = pcall(autoPlaceStep)
+		if not ok then st.err = "AutoPlace: " .. tostring(res) end
+		task.wait(res == true and 0.5 or 8)
+	end
+end)
+
 -- ------------------------------------------------------------------ brick farm
 local function inPad(z, pos)
 	local ok, r = pcall(Config.inPickupZone, z, pos, 0)
@@ -984,6 +1214,10 @@ XL:Header({Text = "นายหน้าขอซื้อตึก (ขาย�
 toggle(XL, "Auto ขายตึกให้นายหน้า (วาร์ปไปคุย)", "estate", "HABEstate")
 slider(XL, "ขายเมื่อได้ราคาอย่างน้อย x", "estateMin", "HABEstateMin", 0.5, 2.5, " x", 1)
 toggle(XL, "ต่ำกว่า x ที่ตั้ง = กด KEEP ไล่ไป (คนใหม่มาเร็วขึ้น)", "estateDecline", "HABEstateDecline")
+XL:Header({Text = "ตลาด (My Market)"})
+toggle(XL, "Auto Place ตึกเล็กลงตลาด", "autoPlace", "HABAutoPlace")
+toggle(XL, "ที่ไม่พอ = ย้ายตึกเล็กรวมช่องว่าง (สูงสุด 4 ชิ้น/ครั้ง)", "autoPlaceRepack", "HABAutoPlaceRepack")
+XL:Label({Text = "วางทุกตึกที่ปลดล็อกแล้วยังไม่อยู่บนกระดาน (ไม่ต้องเปิดหน้าตลาด)\nเลือกตัวเล็กก่อน = ได้จำนวนชิ้นมากสุด (+1% ต่อชิ้น)\nเลือกจุดที่เหลือช่อง 2x2 ว่างไว้มากสุด ชิดขอบ/ชิดตึกอื่น\nการย้ายไม่รีเซ็ตมูลค่าตึก (ลองแล้ว)"})
 XL:Label({Text = "เกมสุ่มตัวคูณ x0.5 - x2.5 ครั้งเดียวต่อนายหน้า 1 คน\nราคาที่ได้ = มูลค่าตึก × x (มูลค่าขึ้นเรื่อยๆ ตามเวลา)\nไม่เปิด KEEP = ต่ำกว่า x ปล่อยให้คุณตัดสินใจเอง"})
 local XR = Extra:Section({Side = "Right"})
 XR:Header({Text = "จ้างช่าง (ใช้เงิน)"})
@@ -1013,7 +1247,7 @@ task.spawn(function()
 			local hrp, hum = charParts()
 			local pz, dz = pickupZone(), depositZone()
 			local need = (pz and dz and hum) and math.max(0, flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN) or 0
-			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nนายหน้า: ขาย %d (+$%s) · ไม่ขาย %d · ล่าสุด %s\nAnti-AFK ล่าสุด %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nนายหน้า: ขาย %d (+$%s) · ไม่ขาย %d · ล่าสุด %s\nตลาด: %s · วาง %d · ย้าย %d · %s\nAnti-AFK ล่าสุด %s%s"):format(
 				st.act, st.cyc, short(num("Cash")), carrying(), capacity(),
 				tostring(bIdx or "?"), p and short(p:GetAttribute("Delivered")) or "?",
 				p and p:GetAttribute("AwaitingNext") == true and " (เสร็จแล้ว รอเริ่มตึกใหม่)" or "",
@@ -1021,7 +1255,8 @@ task.spawn(function()
 				st.next, st.best, st.daily, st.truck, st.contracts, st.offers, st.rerolls, st.hires, st.lastHire,
 				st.coins, short(st.coinCash), st.gifts, short(st.giftCash),
 				#(tostring(A("GiftsFound", "")):split(",")) - (A("GiftsFound", "") == "" and 1 or 0), tostring(A("GiftsTotal", "?")),
-				st.estateSold, short(st.estateCash), st.estateKept, st.estateLast, st.afk,
+				st.estateSold, short(st.estateCash), st.estateKept, st.estateLast,
+				st.board, st.placed, st.moved, st.placeLast, st.afk,
 				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 		end)
 		task.wait(1)
