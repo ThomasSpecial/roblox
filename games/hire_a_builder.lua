@@ -64,7 +64,7 @@ local DEFAULTS = {farm = false, move = "teleport", tweenSpeed = 28, safety = 0,
 	train = false, trainKind = "Strength", cycleMin = 5,
 	nextBuilding = false, bestTeam = false, daily = false, truck = false, contracts = false,
 	hire = false, hireMin = "Mythic", hireKeep = 0, reroll = false, coins = false, gifts = false, antiAfk = true,
-	estate = false, estateMin = 1.5, estateDecline = false, gameRoll = true, autoPlace = false, autoPlaceRepack = false}
+	estate = false, estateMin = 1.5, estateDecline = false, gameRoll = true, autoPlace = false, autoPlaceRepack = false, wake = false}
 local e = {}
 pcall(function()
 	if isfile and isfile(SF) then
@@ -85,7 +85,7 @@ local st = {act = "-", err = "-", trips = 0, bricks = 0, lastTrip = "-", cyc = "
 	next = 0, daily = 0, truck = 0, contracts = 0, hires = 0, lastHire = "-", best = 0, afk = "-",
 	rerolls = 0, offers = "-", coins = 0, coinCash = 0, gifts = 0, giftCash = 0,
 	estateSold = 0, estateCash = 0, estateKept = 0, estateLast = "-",
-	placed = 0, moved = 0, placeLast = "-", board = "-"}
+	placed = 0, moved = 0, placeLast = "-", board = "-", woken = 0}
 getgenv().__HABDBG = {e = e, st = st}
 
 local function A(k, d) local v = plr:GetAttribute(k) if v == nil then return d end return v end
@@ -624,6 +624,51 @@ local function doEstate(a)
 	end
 end
 
+-- ------------------------------------------------------------------ wake sleepy builders
+-- Plot attr SleepingSlots lists napping workers; the game puts a "WakePrompt" on each one's head in
+-- workspace.LocalWorkers (own plot only) whose Triggered fires Remotes.WakeBuilder(slot). The server wants us
+-- within Config.Sleep.wakeDistance (16) of that worker and at most one wake per minInterval (0.3 s): a remote
+-- fired from afar or faster is silently ignored (verified). Fresh naps start all the time (up to a third of the
+-- team), each wake gives the builder wakeBoostMultiplier x speed for a few seconds.
+local SLEEP = Config.Sleep or {}
+local WAKE_GAP = (tonumber(SLEEP.minInterval) or 0.3) + 0.06
+local wakeTries = setmetatable({}, {__mode = "k"})
+local lastWake = 0
+local function sleepyPrompts()
+	if not e.wake then return {} end
+	local plot = myPlot()
+	if not plot or tostring(plot:GetAttribute("SleepingSlots") or "") == "" then return {} end
+	local out = {}
+	local lw = workspace:FindFirstChild("LocalWorkers")
+	if not lw then return out end
+	for _, d in ipairs(lw:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and d.Name == "WakePrompt" and d.Parent and d.Parent:IsA("BasePart") and (wakeTries[d] or 0) < 3 then
+			out[#out + 1] = d
+		end
+	end
+	return out
+end
+local function doWake(list)
+	for _, pr in ipairs(list) do
+		if not alive() then break end
+		if pr.Parent then
+			wakeTries[pr] = (wakeTries[pr] or 0) + 1
+			st.act = ("ปลุกช่าง %d ตัว"):format(#list)
+			goTo(pr.Parent.Position + Vector3.new(0, -1, 2))
+			task.wait(0.15)
+			local gap = WAKE_GAP - (os.clock() - lastWake)
+			if gap > 0 then task.wait(gap) end
+			if pr.Parent then
+				if fireproximityprompt then pcall(fireproximityprompt, pr) end
+				lastWake = os.clock()
+			end
+		end
+	end
+	-- the game destroys a worker's WakePrompt when its nap ends
+	task.wait(0.6)
+	for _, pr in ipairs(list) do if not pr.Parent then st.woken = st.woken + 1 end end
+end
+
 -- ------------------------------------------------------------------ market auto place
 -- Market board = CityLayout.boardSize() (8x5) plus Config.marketExtraRows(MarketExpansions) rows at negative y.
 -- Placed minis are plot.CityItems children (attrs Id/X/Y/Rot). Remotes.CityEdit:FireServer("place", id, x, y, rot)
@@ -1044,9 +1089,10 @@ task.spawn(function()
 				doTrain = e.train
 				st.cyc = "-"
 			end
-			local gift, agent = nextGift(), myAgent()
-			trainingNow = doTrain and not coinsPending() and gift == nil and agent == nil
+			local gift, agent, sleepy = nextGift(), myAgent(), sleepyPrompts()
+			trainingNow = doTrain and not coinsPending() and gift == nil and agent == nil and #sleepy == 0
 			if coinsPending() then doCoins()
+			elseif #sleepy > 0 then doWake(sleepy)
 			elseif gift then doGift(gift)
 			elseif agent then doEstate(agent)
 			elseif doTrain and buyReady() then
@@ -1209,6 +1255,7 @@ toggle(XL, "Auto Collect เหรียญตอนตึกเสร็จ (�
 toggle(XL, "Auto กล่องของขวัญตามแมพ (วาร์ปเก็บทีละกล่อง)", "gifts", "HABGifts")
 XL:Header({Text = "ตึก / ทีม"})
 toggle(XL, "Auto Start Next Building (สร้างเสร็จเริ่มตึกใหม่)", "nextBuilding", "HABNext")
+toggle(XL, "Auto ปลุกช่างที่หลับ (วาร์ปไปปลุกทันที)", "wake", "HABWake")
 toggle(XL, "Auto Best Team (ได้ช่างใหม่ → จัดทีมดีสุด)", "bestTeam", "HABBest")
 XL:Header({Text = "นายหน้าขอซื้อตึก (ขายตึกจริง)"})
 toggle(XL, "Auto ขายตึกให้นายหน้า (วาร์ปไปคุย)", "estate", "HABEstate")
@@ -1247,7 +1294,7 @@ task.spawn(function()
 			local hrp, hum = charParts()
 			local pz, dz = pickupZone(), depositZone()
 			local need = (pz and dz and hum) and math.max(0, flat(pz.Position, dz.Position) / (hum.WalkSpeed * SPEED_SLACK) - TRAVEL_MARGIN) or 0
-			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nนายหน้า: ขาย %d (+$%s) · ไม่ขาย %d · ล่าสุด %s\nตลาด: %s · วาง %d · ย้าย %d · %s\nAnti-AFK ล่าสุด %s%s"):format(
+			stLbl:UpdateName(("กำลังทำ: %s\nรอบ: %s\n\nเงิน $%s · อิฐที่ถือ %d/%d\nตึก #%s · ส่งแล้ว %s%s\nเวลาขั้นต่ำต่อเที่ยว %.1f วิ · รอบจริง %s · เผื่ออัตโนมัติ %.2f วิ\n\nส่งอิฐ %d เที่ยว · %d ก้อน · ล่าสุด %s\nเทรนได้ +%s · Strength %s · Speed %s\nเริ่มตึกใหม่ %d · จัดทีม %d\nDaily %d · Playtime %d · Contracts %d\nแท่นจ้าง: %s\nสุ่ม %d · จ้าง %d · ล่าสุด %s\nเหรียญตึกเสร็จ %d (+$%s) · ของขวัญ %d (+$%s) · พบแล้ว %d/%s\nนายหน้า: ขาย %d (+$%s) · ไม่ขาย %d · ล่าสุด %s\nตลาด: %s · วาง %d · ย้าย %d · %s\nปลุกช่าง %d ตัว · หลับอยู่ %s\nAnti-AFK ล่าสุด %s%s"):format(
 				st.act, st.cyc, short(num("Cash")), carrying(), capacity(),
 				tostring(bIdx or "?"), p and short(p:GetAttribute("Delivered")) or "?",
 				p and p:GetAttribute("AwaitingNext") == true and " (เสร็จแล้ว รอเริ่มตึกใหม่)" or "",
@@ -1256,7 +1303,8 @@ task.spawn(function()
 				st.coins, short(st.coinCash), st.gifts, short(st.giftCash),
 				#(tostring(A("GiftsFound", "")):split(",")) - (A("GiftsFound", "") == "" and 1 or 0), tostring(A("GiftsTotal", "?")),
 				st.estateSold, short(st.estateCash), st.estateKept, st.estateLast,
-				st.board, st.placed, st.moved, st.placeLast, st.afk,
+				st.board, st.placed, st.moved, st.placeLast,
+				st.woken, (p and tostring(p:GetAttribute("SleepingSlots") or "") ~= "" and tostring(#tostring(p:GetAttribute("SleepingSlots")):split(",")) or "0"), st.afk,
 				st.err ~= "-" and ("\nผิดพลาด: " .. st.err) or ""))
 		end)
 		task.wait(1)
