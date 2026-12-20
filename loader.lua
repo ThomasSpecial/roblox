@@ -71,20 +71,7 @@ end
 
 -- wait for the game: PlaceId, LocalPlayer and the character all come late in autoexec
 if not game:IsLoaded() then game.Loaded:Wait() end
-local Players = game:GetService("Players")
-while not Players.LocalPlayer do task.wait(0.2) end
-local plr = Players.LocalPlayer
--- games that never give anyone a character: waiting for one was 30 s of nothing on screen
-local NO_CHARACTER = {
-    [127888232241302] = true,   -- Anime Pixel Legends
-    [81530008908818]  = true,   -- [UPD] Pixel Rangers (2D game, no character)
-}
-say("กำลังโหลดสคริปต์ รอสักครู่", 6)
-if not plr.Character and not NO_CHARACTER[game.PlaceId] then
-    local t0 = os.clock()
-    while not plr.Character and os.clock() - t0 < 30 do task.wait(0.25) end
-end
-task.wait(2)   -- let the game's own client scripts finish their setup
+while game.PlaceId == 0 do task.wait(0.2) end
 
 local PLACE_SCRIPTS = {
     [107653945083776] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/roll_anime.lua", -- Roll Anime to Fight!
@@ -154,13 +141,29 @@ local PLACE_SCRIPTS = {
     [103216309503071] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/hire_a_builder.lua",   -- [NEW] Hire a Builder! Construction Tycoon
 }
 
+-- a game with no script: do nothing at all -- no waiting, no notification, nothing touched.
+-- (the teleport queue above stays: a hop from here into a registered place still loads.)
 local url = PLACE_SCRIPTS[game.PlaceId]
 if not url then
     genv.__TS_LOADER_GAME = nil
-    warn(("[Loader] No script registered for this game (PlaceId %d, %s)"):format(game.PlaceId, game.Name))
-    say(("ยังไม่มีสคริปต์สำหรับเกมนี้ (PlaceId %d)"):format(game.PlaceId), 10)
+    print(("[Loader] no script for PlaceId %d -- idle"):format(game.PlaceId))
     return
 end
+
+local Players = game:GetService("Players")
+while not Players.LocalPlayer do task.wait(0.2) end
+local plr = Players.LocalPlayer
+-- games that never give anyone a character: waiting for one was 30 s of nothing on screen
+local NO_CHARACTER = {
+    [127888232241302] = true,   -- Anime Pixel Legends
+    [81530008908818]  = true,   -- [UPD] Pixel Rangers (2D game, no character)
+}
+say("กำลังโหลดสคริปต์ รอสักครู่", 6)
+if not plr.Character and not NO_CHARACTER[game.PlaceId] then
+    local t0 = os.clock()
+    while not plr.Character and os.clock() - t0 < 30 do task.wait(0.25) end
+end
+task.wait(2)   -- let the game's own client scripts finish their setup
 
 -- retry: right after joining, HttpGet can fail once or twice
 -- "?t=": Roblox keeps serving the first copy of a URL for as long as the game stays open, so without it a
