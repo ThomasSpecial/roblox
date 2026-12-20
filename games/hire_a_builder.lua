@@ -311,6 +311,23 @@ local function GAME_ROLL()
 	return e.reroll and e.gameRoll ~= false and plr:GetAttribute("AutoRollPass") == true and R("AutoRoll") ~= nil
 end
 local arOwned, arLastFire = false, 0
+-- the server ignores PodiumBuy while a podium is mid-spin (verified: with the game roll ON an affordable frozen
+-- Inferno sat unbought for minutes, buys only slipped through in the short gap between spins). So with a target
+-- we can pay for, the roll is switched off and the buy waits until the last spin has landed.
+local arPrevOn, arOffAt = false, 0
+local function affordableTarget(plot)
+	if not e.hire then return nil end
+	local minRank = RANK[e.hireMin] or 6
+	local keep = (tonumber(e.hireKeep) or 0) * 1000
+	for _, o in ipairs(offerList(plot)) do
+		if o.rank >= minRank and o.price > 0 and num("Cash") - o.price >= keep then return o end
+	end
+	return nil
+end
+local function rollSettled()
+	if plr:GetAttribute("AutoRollOn") == true then return false end
+	return lastResult > arOffAt + 0.05 or os.clock() - arOffAt >= 3.3
+end
 local function arFire(...)
 	if os.clock() - arLastFire < 0.6 then return false end
 	arLastFire = os.clock()
@@ -320,6 +337,8 @@ local function arFire(...)
 end
 local function gameRollStep()
 	local on = plr:GetAttribute("AutoRollOn") == true
+	if arPrevOn and not on then arOffAt = os.clock() end
+	arPrevOn = on
 	if not GAME_ROLL() then
 		if arOwned and on then arFire("toggle", false) end
 		if not on then arOwned = false end
@@ -339,6 +358,12 @@ local function gameRollStep()
 	table.sort(goods, function(x, y) if x.rank ~= y.rank then return x.rank > y.rank end return x.price < y.price end)
 	st.offers = (#names > 0 and table.concat(names, ", ") or "-") .. " · Auto Roll เกม " .. (on and "ON" or "OFF")
 	if goods[1] then st.offers = st.offers .. (" · ได้ %s $%s"):format(goods[1].rar, short(goods[1].price)) end
+	local buy = affordableTarget(plot)
+	if buy then
+		st.offers = st.offers .. (" · หยุด Auto Roll ไปซื้อ %s"):format(buy.rar)
+		if on then arFire("toggle", false) end
+		return
+	end
 	local f = freezeStep(plot, list, goods, true)
 	if f == "acted" then return end
 	if f == "hold" then
@@ -364,15 +389,8 @@ end)
 
 -- an offer at/above the target that we can pay for right now (lets training step off to buy it)
 local function buyReady()
-	if not e.hire then return false end
 	local plot = myPlot()
-	if not plot then return false end
-	local minRank = RANK[e.hireMin] or 6
-	local keep = (tonumber(e.hireKeep) or 0) * 1000
-	for _, o in ipairs(offerList(plot)) do
-		if o.rank >= minRank and o.price > 0 and num("Cash") - o.price >= keep then return true end
-	end
-	return false
+	return plot ~= nil and affordableTarget(plot) ~= nil
 end
 
 -- returns true when it used the character this call
@@ -397,10 +415,20 @@ local function podiumStep()
 		for _, o in ipairs(goods) do
 			if o.price > 0 and num("Cash") - o.price >= keep then
 				if not atPodium(plot, o.slot) then return false end
+				if GAME_ROLL() then
+					local t0 = os.clock()
+					while alive() and not rollSettled() and os.clock() - t0 < 5 do
+						st.act = "รอ Auto Roll หยุดหมุน แล้วซื้อ " .. o.rar
+						task.wait(0.1)
+					end
+				end
 				local cash0 = num("Cash")
-				pcall(function() R("PodiumBuy"):FireServer(o.slot, false) end)
-				local t0 = os.clock()
-				while alive() and os.clock() - t0 < 2 and num("Cash") >= cash0 do task.wait(0.1) end
+				for _ = 1, 3 do
+					pcall(function() R("PodiumBuy"):FireServer(o.slot, false) end)
+					local t0 = os.clock()
+					while alive() and os.clock() - t0 < 1.5 and num("Cash") >= cash0 do task.wait(0.1) end
+					if num("Cash") < cash0 then break end
+				end
 				if num("Cash") < cash0 then
 					st.hires = st.hires + 1
 					st.lastHire = ("%s $%s · %s"):format(o.rar, short(o.price), os.date("%H:%M:%S"))
