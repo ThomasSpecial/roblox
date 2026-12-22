@@ -495,6 +495,7 @@ end
 local function sumStop(why)
 	e.sumOn = false
 	sst.status = why
+	sst.reason = why
 	pcall(function() restoreCaps(); if sst.toggle then sst.toggle:UpdateState(false) end end)
 end
 local function hitsTarget(u)
@@ -512,7 +513,6 @@ task.spawn(function()
 	local done, lastSend = 0, 0
 	while alive() do
 		if not e.sumOn then done = 0; task.wait(0.3) continue end
-		if #e.sumUnits == 0 and e.sumRarity == "" then sumStop("เลือกตัวที่อยากได้ หรือแรร์ขั้นต่ำก่อน"); continue end
 		if e.sumFeatWait and bannerT().Rotation then
 			local f = featuredNow()
 			if not (f and table.find(e.sumFeat, f)) then
@@ -874,7 +874,15 @@ local SL = Tabs.Summon:Section({Side = "Left"})
 SL:Header({Text = "Auto Summon"})
 sst.toggle = SL:Toggle({Name = "Auto Summon (เปิด = เริ่มสุ่ม ใช้ Shard/Essence)", Default = false, Callback = function(v)
 	e.sumOn = v
-	if v then sst.status = "เริ่มแล้ว"; sumLog("เริ่ม Auto Summon") else sst.status = "ปิดอยู่" end
+	if v then
+		sst.reason = nil
+		sst.status = "เริ่มแล้ว"
+		sumLog(("เริ่ม Auto Summon · %s · %s"):format(e.sumBatch == 0 and "อัตโนมัติ" or ("x" .. e.sumBatch),
+			(#e.sumUnits > 0 or e.sumRarity ~= "") and "หยุดเมื่อได้เป้า" or "ไม่มีเป้า: สุ่มจนเงินหมด/ครบจำนวน"))
+	else
+		sst.status = sst.reason and ("หยุดแล้ว: " .. sst.reason) or "ปิดอยู่"
+		sst.reason = nil
+	end
 end}, "SAPSumOn")
 local bannerIds, bannerLbl = {}, {}
 for _, b in ipairs(SummonConfig.Banners) do
@@ -928,7 +936,7 @@ SL:Toggle({Name = "Eclipse: สุ่มเฉพาะตอน Featured เป
 SL:Dropdown({Name = "└ Featured ที่รอ", Multi = true, Required = false, Search = true, Options = featOpts,
 	Default = (function() local o = {} for _, f in ipairs(e.sumFeat) do if table.find(featOpts, f) then o[#o + 1] = f end end return o end)(),
 	Callback = function(v) e.sumFeat = picked(v); sv() end}, "SAPSumFeat")
-SL:Label({Text = "สุ่มตรงกับเซิร์ฟเวอร์ ไม่เปิดหน้า Summon ไม่เล่นแอนิเมชัน (เกมจำกัด 1 ครั้ง/0.6 วิ)\nเลือกตัวหรือแรร์อย่างน้อย 1 อย่าง ได้ตามนั้นเมื่อไหร่หยุดเอง\nเงินไม่พอ/ครบจำนวน = หยุดเอง · Auto Sell ของเกมยังทำงานตามที่ตั้งในเกม"})
+SL:Label({Text = "สุ่มตรงกับเซิร์ฟเวอร์ ไม่เปิดหน้า Summon ไม่เล่นแอนิเมชัน (เกมจำกัด 1 ครั้ง/0.6 วิ)\nเลือกตัว/แรร์ไว้ = ได้เมื่อไหร่หยุดเอง · ไม่เลือก = สุ่มจนเงินถึงที่กันไว้หรือครบจำนวน\nเงินไม่พอ/ครบจำนวน = หยุดเอง · Auto Sell ของเกมยังทำงานตามที่ตั้งในเกม"})
 
 local SR = Tabs.Summon:Section({Side = "Right"})
 SR:Header({Text = "สถานะ"})
