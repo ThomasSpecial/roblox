@@ -46,7 +46,11 @@ local ORDER = GradeConfig.Order
 local RANK = {}
 for i, g in ipairs(ORDER) do RANK[g] = i end
 local COST = tonumber(GradeConfig.RollCost) or 100
-local GAP = math.max(tonumber(GradeConfig.RateLimit) or 0.15, 0.15) + 0.02
+-- Fastest safe pace: one roll in flight at a time (a second roll sent before the first answers would overwrite a
+-- target the first one just landed), and the next one leaves the moment both the reply is back and the server's
+-- RateLimit has passed since the last send. The gap starts at the limit, grows on "RateLimited", shrinks back.
+local GAP_MIN = math.max(tonumber(GradeConfig.RateLimit) or 0.15, 0.05) + 0.005
+local gap, lastSend, cleanRun = GAP_MIN, 0, 0
 
 -- ------------------------------------------------------------------ settings
 local SF = ("StealAnimePack/state_%d.json"):format(plr.UserId)
@@ -220,8 +224,22 @@ local function stopAuto(why)
 	pcall(function() restoreCaps(); if toggleUI then toggleUI:UpdateState(false) end end)
 end
 
+local rateWin = {}   -- send times of the last rolls, for the rolls/sec readout
 local function rollOnce(r)
+	local waitFor = lastSend + gap - os.clock()
+	if waitFor > 0 then task.wait(waitFor) end
+	lastSend = os.clock()
 	local ok, res = pcall(function() return rollRemote:Invoke(r.Id) end)
+	table.insert(rateWin, lastSend)
+	while #rateWin > 0 and lastSend - rateWin[1] > 5 do table.remove(rateWin, 1) end
+	if ok and type(res) == "table" and res.Success then
+		cleanRun += 1
+		if cleanRun >= 10 then cleanRun = 0; gap = math.max(GAP_MIN, gap - 0.005) end
+	elseif ok and type(res) == "table" and res.Reason == "RateLimited" then
+		cleanRun = 0
+		gap = math.min(gap + 0.02, 0.5)
+		st.rateLimited = (st.rateLimited or 0) + 1
+	end
 	if ok and type(res) == "table" and res.Success then
 		st.rolls += 1
 		st.spent += COST
@@ -279,9 +297,8 @@ task.spawn(function()
 					st.curRolls, short(st.curRolls * COST)))
 				st.cur = nil
 			end
-			task.wait(GAP)
 		elseif why == "RateLimited" then
-			task.wait(0.25)
+			-- rollOnce already widened the gap; the next call waits it out
 		elseif why == "NoGems" then
 			st.status = "เพชรหมด"
 			task.wait(3)
@@ -443,7 +460,7 @@ presetDropdown("3. กันเพชรไว้อย่างน้อย", {
 	function(v) return v == 0 and "ไม่กัน" or comma(v) .. " เพชร" end, e.keepGems, "SAPKeep", function(v) e.keepGems = v end)
 presetDropdown("4. ใช้เพชรต่อตัวไม่เกิน", {0, 10000, 50000, 100000, 200000, 300000, 650000, 1000000},
 	function(v) return v == 0 and "ไม่จำกัด" or comma(v) .. " เพชร" end, e.maxPerChar, "SAPMaxPer", function(v) e.maxPerChar = v end)
-L:Label({Text = "สุ่มทีละตัวตามลำดับ ตัวไหนได้เกรดที่เลือกแล้วข้ามไปตัวถัดไป\nสุ่มใหม่ = เกรดเดิมถูกแทนที่ (เกมเป็นแบบนี้) เลยหยุดทันทีที่ได้\nสุ่มตรงกับเซิร์ฟเวอร์ ไม่ต้องเปิดหน้า Grades ไม่เล่นแอนิเมชัน\nเพดานต่อตัวนับเฉพาะรอบที่สคริปต์รันอยู่"})
+L:Label({Text = "สุ่มทีละตัวตามลำดับ ตัวไหนได้เกรดที่เลือกแล้วข้ามไปตัวถัดไป\nสุ่มใหม่ = เกรดเดิมถูกแทนที่ (เกมเป็นแบบนี้) เลยหยุดทันทีที่ได้\nสุ่มตรงกับเซิร์ฟเวอร์ ไม่ต้องเปิดหน้า Grades ไม่เล่นแอนิเมชัน\nความเร็วสูงสุดที่เกมยอม (ทุก 0.15 วิ) ยิงทีละครั้ง ไม่ให้ทับเกรดที่เพิ่งได้\nเพดานต่อตัวนับเฉพาะรอบที่สคริปต์รันอยู่"})
 
 local R = Tabs.Grade:Section({Side = "Right"})
 R:Header({Text = "สถานะ"})
@@ -561,6 +578,9 @@ task.spawn(function()
 				st.status,
 				"ตัวปัจจุบัน: " .. curName,
 				("สุ่มไป %s ครั้ง · ใช้ %s เพชร · ได้ตามเป้า %d ตัว · Pity แตก %d"):format(comma(st.rolls), comma(st.spent), st.done, st.pityHits),
+				("ความเร็ว %.1f ครั้ง/วิ · เว้น %.3f วิ (เกมจำกัด %.2f) · โดนช้าลง %d · ping %d ms"):format(
+					(e.on and #rateWin > 1) and (#rateWin - 1) / math.max(rateWin[#rateWin] - rateWin[1], 0.001) or 0,
+					gap, GAP_MIN - 0.005, st.rateLimited or 0, math.floor((plr:GetNetworkPing() or 0) * 1000)),
 				"Error: " .. st.err,
 			}, "\n"))
 		end)
