@@ -68,7 +68,7 @@ local function sv()
 end
 
 local st = {status = "ปิดอยู่", rolls = 0, spent = 0, done = 0, pityHits = 0, log = {}, err = "-",
-	cur = nil, curRolls = 0, perChar = {}}
+	cur = nil, curRolls = 0, perChar = {}, known = {}}
 getgenv().__SAPDBG = {e = e, st = st}
 
 -- ------------------------------------------------------------------ helpers
@@ -154,8 +154,15 @@ local function targetSet()
 	end
 	return set, low
 end
+-- The server's answer to the last roll is the truth. PlayerData trails it by up to several hundred rolls while
+-- rolling fast (measured 2026-12-22: still replaying old grades a minute after the last roll), so a character
+-- that just landed its target can show an old grade for a while. Never decide from PlayerData alone.
+local function gradeOf(r)
+	return st.known[r.Id] or r.Grade
+end
 local function satisfied(r, set)
-	return r.Grade ~= nil and set[r.Grade] == true
+	local g = gradeOf(r)
+	return g ~= nil and set[g] == true
 end
 
 -- characters the auto roll works on: the ticked ones, plus every placed one when that toggle is on
@@ -231,16 +238,40 @@ end
 local rawInvoke = getmetatable(rollRemote) and getmetatable(rollRemote).Invoke or rollRemote.Invoke
 GradeConfig.Messages.SAPScriptRolling = "สคริปต์ Auto Grade สุ่มอยู่ · ปิดในสคริปต์ก่อนถึงจะกดสุ่มในเกมได้"
 GradeConfig.Messages.SAPLocked = "ตัวนี้ล็อกไว้ (ได้เกรดเป้าแล้ว) · ปลดล็อกในสคริปต์ก่อน"
+GradeConfig.Messages.SAPInList = "ตัวนี้อยู่ในรายการ Auto Grade ของสคริปต์ · เอาออกจากรายการก่อนถึงจะสุ่มในเกมได้"
+-- the Grades screen's AUTO keeps calling rollOnce until its flag (first upvalue of autoRoll) goes false
+local gameAutoFn
+local function stopGameAuto()
+	pcall(function()
+		if not gameAutoFn then
+			for _, f in ipairs(getgc(false)) do
+				if type(f) == "function" and islclosure(f) and debug.info(f, "n") == "autoRoll"
+					and tostring(debug.info(f, "s")):find("UI.Modules.Grades", 1, true) then gameAutoFn = f; break end
+			end
+		end
+		if gameAutoFn and debug.getupvalue(gameAutoFn, 1) == true then debug.setupvalue(gameAutoFn, 1, false) end
+	end)
+end
+local function inList(id)
+	for _, x in ipairs(e.chars) do if x == id then return true end end
+	return false
+end
 local guard
 guard = function(self, id, ...)
 	if alive() then
-		if e.on then st.blocked = (st.blocked or 0) + 1; return {Success = false, Reason = "SAPScriptRolling"} end
-		if e.lockDone and type(id) == "string" and e.locked[id] then
+		local why
+		if e.on then why = "SAPScriptRolling"
+		elseif type(id) == "string" and e.lockDone and e.locked[id] then why = "SAPLocked"
+		elseif type(id) == "string" and inList(id) then why = "SAPInList" end
+		if why then
 			st.blocked = (st.blocked or 0) + 1
-			return {Success = false, Reason = "SAPLocked"}
+			task.defer(stopGameAuto)
+			return {Success = false, Reason = why}
 		end
 	end
-	return rawInvoke(self, id, ...)
+	local res = rawInvoke(self, id, ...)
+	if type(res) == "table" and res.Success and type(id) == "string" then st.known[id] = res.Grade end
+	return res
 end
 rawset(rollRemote, "Invoke", guard)
 task.spawn(function()
@@ -272,6 +303,7 @@ local function rollOnce(r)
 		st.perChar[r.Id] = (st.perChar[r.Id] or 0) + COST
 		-- same local mirror the game's own Grades screen does; PlayerData catches up from the server
 		r.Grade = res.Grade
+		st.known[r.Id] = res.Grade
 		if type(res.Pity) == "number" then r.GradePity = res.Pity > 0 and res.Pity or nil end
 		if res.PityHit then
 			st.pityHits += 1
@@ -298,7 +330,8 @@ task.spawn(function()
 		for _, id in ipairs(ids) do
 			local r = findRecord(id)
 			local capHit = e.maxPerChar > 0 and (st.perChar[id] or 0) >= e.maxPerChar
-			if r and not satisfied(r, set) and not capHit then target = r; break end
+			local isLocked = e.lockDone and e.locked[id]
+			if r and not isLocked and not satisfied(r, set) and not capHit then target = r; break end
 		end
 		if not target then
 			stopAuto(("เสร็จแล้ว: ทุกตัวได้เกรดที่เลือก%s"):format(e.maxPerChar > 0 and " (หรือใช้เพชรครบเพดานต่อตัว)" or ""))
@@ -307,21 +340,21 @@ task.spawn(function()
 		end
 
 		if st.cur ~= target.Id then st.cur = target.Id; st.curRolls = 0 end
-		if e.locked[target.Id] then e.locked[target.Id] = nil; sv() end   -- the user raised the target for it
 		if gems() - COST < e.keepGems then
 			st.status = ("รอเพชร: เหลือ %s · กันไว้ %s"):format(short(gems()), short(e.keepGems))
 			task.wait(2)
 			continue
 		end
 
-		st.status = ("กำลังสุ่ม %s (ตอนนี้ %s)"):format(nameOf(target), gradeLabel(target.Grade))
+		st.status = ("กำลังสุ่ม %s (ตอนนี้ %s)"):format(nameOf(target), gradeLabel(gradeOf(target)))
 		local ok, why = rollOnce(target)
 		if ok then
 			if satisfied(target, set) then
 				st.done += 1
-				if e.lockDone then e.locked[target.Id] = target.Grade; sv() end
-				pushLog(("%s ได้ %s แล้ว · ใช้ %d ครั้ง (%s เพชร)"):format(nameOf(target), gradeLabel(target.Grade),
+				if e.lockDone then e.locked[target.Id] = gradeOf(target); sv() end
+				pushLog(("%s ได้ %s แล้ว · ใช้ %d ครั้ง (%s เพชร)"):format(nameOf(target), gradeLabel(gradeOf(target)),
 					st.curRolls, short(st.curRolls * COST)))
+				pushLog("หน้าเกมอาจโชว์เกรดเก่าอีกพักนึง (ข้อมูลเกมตามไม่ทัน) อย่ากดสุ่มซ้ำ")
 				st.cur = nil
 			end
 		elseif why == "RateLimited" then
@@ -490,7 +523,7 @@ presetDropdown("3. กันเพชรไว้อย่างน้อย", {
 	function(v) return v == 0 and "ไม่กัน" or comma(v) .. " เพชร" end, e.keepGems, "SAPKeep", function(v) e.keepGems = v end)
 presetDropdown("4. ใช้เพชรต่อตัวไม่เกิน", {0, 10000, 50000, 100000, 200000, 300000, 650000, 1000000},
 	function(v) return v == 0 and "ไม่จำกัด" or comma(v) .. " เพชร" end, e.maxPerChar, "SAPMaxPer", function(v) e.maxPerChar = v end)
-L:Label({Text = "สุ่มทีละตัวตามลำดับ ตัวไหนได้เกรดที่เลือกแล้วข้ามไปตัวถัดไป\nสุ่มใหม่ = เกรดเดิมถูกแทนที่ (เกมเป็นแบบนี้) เลยหยุดทันทีที่ได้\nสุ่มตรงกับเซิร์ฟเวอร์ ไม่ต้องเปิดหน้า Grades ไม่เล่นแอนิเมชัน\nความเร็วสูงสุดที่เกมยอม (ทุก 0.15 วิ) ยิงทีละครั้ง ไม่ให้ทับเกรดที่เพิ่งได้\nระหว่างสคริปต์สุ่ม ปุ่มสุ่ม/Auto ในหน้า Grades ของเกมจะกดไม่ได้\nตัวที่ล็อกไว้ สุ่มจากหน้าเกมไม่ได้ จนกว่าจะปลดล็อก\nเพดานต่อตัวนับเฉพาะรอบที่สคริปต์รันอยู่"})
+L:Label({Text = "สุ่มทีละตัวตามลำดับ ตัวไหนได้เกรดที่เลือกแล้วข้ามไปตัวถัดไป\nสุ่มใหม่ = เกรดเดิมถูกแทนที่ (เกมเป็นแบบนี้) เลยหยุดทันทีที่ได้\nสุ่มตรงกับเซิร์ฟเวอร์ ไม่ต้องเปิดหน้า Grades ไม่เล่นแอนิเมชัน\nความเร็วสูงสุดที่เกมยอม (ทุก 0.15 วิ) ยิงทีละครั้ง ไม่ให้ทับเกรดที่เพิ่งได้\nตัวที่อยู่ในรายการ/ล็อกไว้ ปุ่มสุ่มและ Auto ในหน้า Grades ของเกมจะกดไม่ได้ (Auto เกมถูกสั่งหยุด)\nระหว่างสคริปต์สุ่ม หน้าเกมสุ่มตัวไหนไม่ได้เลย\nหน้าเกมโชว์เกรดช้ากว่าจริง ดูเกรดจริงในหน้าต่างนี้\nเพดานต่อตัวนับเฉพาะรอบที่สคริปต์รันอยู่"})
 
 local R = Tabs.Grade:Section({Side = "Right"})
 R:Header({Text = "สถานะ"})
@@ -589,7 +622,7 @@ local function ladderText()
 			local idx = math.clamp(lvl + 1, 1, math.max(#ladder, 1))
 			local step = ladder[idx]
 			if step then
-				lines[#lines + 1] = ("• %s [%s]: Pity %d/%d → %s"):format(nameOf(r), gradeLabel(r.Grade),
+				lines[#lines + 1] = ("• %s [%s]: Pity %d/%d → %s"):format(nameOf(r), gradeLabel(gradeOf(r)),
 					math.floor(tonumber(r.GradePity) or 0), step.Spins, gradeLabel(step.Grade))
 				shown += 1
 			end
@@ -603,7 +636,7 @@ task.spawn(function()
 	while alive() do
 		pcall(function()
 			local curName = "-"
-			if st.cur then local r = findRecord(st.cur); if r then curName = ("%s [%s] · รอบนี้ %d ครั้ง"):format(nameOf(r), gradeLabel(r.Grade), st.curRolls) end end
+			if st.cur then local r = findRecord(st.cur); if r then curName = ("%s [%s] · รอบนี้ %d ครั้ง"):format(nameOf(r), gradeLabel(gradeOf(r)), st.curRolls) end end
 			setText(stLbl, table.concat({
 				st.status,
 				"ตัวปัจจุบัน: " .. curName,
