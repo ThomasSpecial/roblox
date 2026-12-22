@@ -158,7 +158,7 @@ end
 -- rolling fast (measured 2026-12-22: still replaying old grades a minute after the last roll), so a character
 -- that just landed its target can show an old grade for a while. Never decide from PlayerData alone.
 local function gradeOf(r)
-	return st.known[r.Id] or r.Grade
+	return st.known[r.Id] or e.locked[r.Id] or r.Grade
 end
 local function satisfied(r, set)
 	local g = gradeOf(r)
@@ -329,6 +329,13 @@ local function rollOnce(r)
 	return false, tostring(reason)
 end
 
+getgenv().__SAPDBG.pick = function()   -- dry run of the target choice, no roll
+	local set = targetSet()
+	for _, id in ipairs(workList()) do
+		local r = findRecord(id)
+		if r and not satisfied(r, set) then return nameOf(r), gradeOf(r) end
+	end
+end
 task.spawn(function()
 	while alive() do
 		if not e.on then task.wait(0.3) continue end
@@ -350,8 +357,7 @@ task.spawn(function()
 		for _, id in ipairs(ids) do
 			local r = findRecord(id)
 			local capHit = e.maxPerChar > 0 and (st.perChar[id] or 0) >= e.maxPerChar
-			local isLocked = e.lockDone and e.locked[id]
-			if r and not isLocked and not satisfied(r, set) and not capHit then target = r; break end
+			if r and not satisfied(r, set) and not capHit then target = r; break end
 		end
 		if not target then
 			stopAuto(("เสร็จแล้ว: ทุกตัวได้เกรดที่เลือก%s"):format(e.maxPerChar > 0 and " (หรือใช้เพชรครบเพดานต่อตัว)" or ""))
@@ -359,7 +365,13 @@ task.spawn(function()
 			continue
 		end
 
-		if st.cur ~= target.Id then st.cur = target.Id; st.curRolls = 0 end
+		if st.cur ~= target.Id then
+			st.cur = target.Id; st.curRolls = 0
+			-- a locked character only comes back here when the user moved the target above what it holds
+			if e.locked[target.Id] and not st.known[target.Id] then
+				pushLog(("%s มี %s (ล็อกไว้) แต่ไม่อยู่ในเป้าใหม่ → สุ่มต่อ"):format(nameOf(target), gradeLabel(e.locked[target.Id])))
+			end
+		end
 		if gems() - COST < e.keepGems then
 			st.status = ("รอเพชร: เหลือ %s · กันไว้ %s"):format(short(gems()), short(e.keepGems))
 			task.wait(2)
