@@ -55,7 +55,7 @@ local gap, lastSend, cleanRun = GAP_MIN, 0, 0
 -- ------------------------------------------------------------------ settings
 local SF = ("StealAnimePack/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBetter = true,
-	keepGems = 0, maxPerChar = 0, antiAfk = true}
+	keepGems = 0, maxPerChar = 0, antiAfk = true, lockDone = true, locked = {}}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -224,12 +224,37 @@ local function stopAuto(why)
 	pcall(function() restoreCaps(); if toggleUI then toggleUI:UpdateState(false) end end)
 end
 
+-- One roller at a time. Remotes.Get caches the wrapper object, so the game's Grades screen calls the very same
+-- table: shadowing its Invoke blocks the game's own rolls (manual and its AUTO) while ours runs, and on characters
+-- we have locked after landing a target. Our own rolls call the original method and never go through the guard.
+-- 2026-12-22: the game's AUTO kept rolling after the script had landed Infinity and rolled it away.
+local rawInvoke = getmetatable(rollRemote) and getmetatable(rollRemote).Invoke or rollRemote.Invoke
+GradeConfig.Messages.SAPScriptRolling = "สคริปต์ Auto Grade สุ่มอยู่ · ปิดในสคริปต์ก่อนถึงจะกดสุ่มในเกมได้"
+GradeConfig.Messages.SAPLocked = "ตัวนี้ล็อกไว้ (ได้เกรดเป้าแล้ว) · ปลดล็อกในสคริปต์ก่อน"
+local guard
+guard = function(self, id, ...)
+	if alive() then
+		if e.on then st.blocked = (st.blocked or 0) + 1; return {Success = false, Reason = "SAPScriptRolling"} end
+		if e.lockDone and type(id) == "string" and e.locked[id] then
+			st.blocked = (st.blocked or 0) + 1
+			return {Success = false, Reason = "SAPLocked"}
+		end
+	end
+	return rawInvoke(self, id, ...)
+end
+rawset(rollRemote, "Invoke", guard)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	-- only take our own guard out: a newer copy of the script may already have put its guard in
+	if rawget(rollRemote, "Invoke") == guard then pcall(function() rawset(rollRemote, "Invoke", nil) end) end
+end)
+
 local rateWin = {}   -- send times of the last rolls, for the rolls/sec readout
 local function rollOnce(r)
 	local waitFor = lastSend + gap - os.clock()
 	if waitFor > 0 then task.wait(waitFor) end
 	lastSend = os.clock()
-	local ok, res = pcall(function() return rollRemote:Invoke(r.Id) end)
+	local ok, res = pcall(rawInvoke, rollRemote, r.Id)
 	table.insert(rateWin, lastSend)
 	while #rateWin > 0 and lastSend - rateWin[1] > 5 do table.remove(rateWin, 1) end
 	if ok and type(res) == "table" and res.Success then
@@ -282,6 +307,7 @@ task.spawn(function()
 		end
 
 		if st.cur ~= target.Id then st.cur = target.Id; st.curRolls = 0 end
+		if e.locked[target.Id] then e.locked[target.Id] = nil; sv() end   -- the user raised the target for it
 		if gems() - COST < e.keepGems then
 			st.status = ("รอเพชร: เหลือ %s · กันไว้ %s"):format(short(gems()), short(e.keepGems))
 			task.wait(2)
@@ -293,6 +319,7 @@ task.spawn(function()
 		if ok then
 			if satisfied(target, set) then
 				st.done += 1
+				if e.lockDone then e.locked[target.Id] = target.Grade; sv() end
 				pushLog(("%s ได้ %s แล้ว · ใช้ %d ครั้ง (%s เพชร)"):format(nameOf(target), gradeLabel(target.Grade),
 					st.curRolls, short(st.curRolls * COST)))
 				st.cur = nil
@@ -416,6 +443,7 @@ toggleUI = L:Toggle({Name = "Auto Grade (เปิด = เริ่มสุ่
 		st.cur = nil
 	end
 end}, "SAPOn")
+getgenv().__SAPDBG.toggle = toggleUI
 
 local charDD
 charDD = L:Dropdown({Name = "1. ตัวละครที่จะสุ่ม (เลือกได้หลายตัว)", Multi = true, Required = false, Search = true,
@@ -444,6 +472,8 @@ L:Dropdown({Name = "2. เกรดที่ต้องการ (เลือ�
 		sv()
 	end}, "SAPTargets")
 L:Toggle({Name = "└ ได้เกรดสูงกว่าที่เลือกก็หยุด", Default = e.orBetter, Callback = function(v) e.orBetter = v; sv() end}, "SAPOrBetter")
+L:Toggle({Name = "ล็อกตัวที่ได้เป้าแล้ว (กันปุ่ม/Auto ในเกมสุ่มทับ)", Default = e.lockDone, Callback = function(v) e.lockDone = v; sv() end}, "SAPLockDone")
+L:Button({Name = "ปลดล็อกทุกตัว", Callback = function() e.locked = {}; sv(); pushLog("ปลดล็อกทุกตัวแล้ว") end})
 
 local function presetDropdown(name, values, fmt, current, flag, set)
 	local opts, def = {}, nil
@@ -460,7 +490,7 @@ presetDropdown("3. กันเพชรไว้อย่างน้อย", {
 	function(v) return v == 0 and "ไม่กัน" or comma(v) .. " เพชร" end, e.keepGems, "SAPKeep", function(v) e.keepGems = v end)
 presetDropdown("4. ใช้เพชรต่อตัวไม่เกิน", {0, 10000, 50000, 100000, 200000, 300000, 650000, 1000000},
 	function(v) return v == 0 and "ไม่จำกัด" or comma(v) .. " เพชร" end, e.maxPerChar, "SAPMaxPer", function(v) e.maxPerChar = v end)
-L:Label({Text = "สุ่มทีละตัวตามลำดับ ตัวไหนได้เกรดที่เลือกแล้วข้ามไปตัวถัดไป\nสุ่มใหม่ = เกรดเดิมถูกแทนที่ (เกมเป็นแบบนี้) เลยหยุดทันทีที่ได้\nสุ่มตรงกับเซิร์ฟเวอร์ ไม่ต้องเปิดหน้า Grades ไม่เล่นแอนิเมชัน\nความเร็วสูงสุดที่เกมยอม (ทุก 0.15 วิ) ยิงทีละครั้ง ไม่ให้ทับเกรดที่เพิ่งได้\nเพดานต่อตัวนับเฉพาะรอบที่สคริปต์รันอยู่"})
+L:Label({Text = "สุ่มทีละตัวตามลำดับ ตัวไหนได้เกรดที่เลือกแล้วข้ามไปตัวถัดไป\nสุ่มใหม่ = เกรดเดิมถูกแทนที่ (เกมเป็นแบบนี้) เลยหยุดทันทีที่ได้\nสุ่มตรงกับเซิร์ฟเวอร์ ไม่ต้องเปิดหน้า Grades ไม่เล่นแอนิเมชัน\nความเร็วสูงสุดที่เกมยอม (ทุก 0.15 วิ) ยิงทีละครั้ง ไม่ให้ทับเกรดที่เพิ่งได้\nระหว่างสคริปต์สุ่ม ปุ่มสุ่ม/Auto ในหน้า Grades ของเกมจะกดไม่ได้\nตัวที่ล็อกไว้ สุ่มจากหน้าเกมไม่ได้ จนกว่าจะปลดล็อก\nเพดานต่อตัวนับเฉพาะรอบที่สคริปต์รันอยู่"})
 
 local R = Tabs.Grade:Section({Side = "Right"})
 R:Header({Text = "สถานะ"})
@@ -581,6 +611,11 @@ task.spawn(function()
 				("ความเร็ว %.1f ครั้ง/วิ · เว้น %.3f วิ (เกมจำกัด %.2f) · โดนช้าลง %d · ping %d ms"):format(
 					(e.on and #rateWin > 1) and (#rateWin - 1) / math.max(rateWin[#rateWin] - rateWin[1], 0.001) or 0,
 					gap, GAP_MIN - 0.005, st.rateLimited or 0, math.floor((plr:GetNetworkPing() or 0) * 1000)),
+				(function()
+					local n = 0
+					for _ in pairs(e.locked) do n += 1 end
+					return ("ล็อกไว้ %d ตัว · กันการสุ่มจากหน้าเกมไป %d ครั้ง"):format(n, st.blocked or 0)
+				end)(),
 				"Error: " .. st.err,
 			}, "\n"))
 		end)
