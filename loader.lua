@@ -139,7 +139,8 @@ local PLACE_SCRIPTS = {
     [86473586185495] = "https://akkiwi.com/h", -- Chop a Tree and Grow an Egg (VoidHub by AKkiwi, third-party)
     [82057374485703]  = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/pull_a_potato.lua",   -- [UPD] Pull a Potato
     [103216309503071] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/hire_a_builder.lua",   -- [NEW] Hire a Builder! Construction Tycoon
-    [133151378618377] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/steal_anime_pack.lua", -- [⏳] Steal an Anime Pack (Auto Grade)
+    [133151378618377] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/steal_anime_pack.lua", -- [⏳] Steal an Anime Pack (Grade / Summon / Rebirth)
+    [95246865696948] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/steal_anime_pack.lua", -- [⏳] Steal an Anime Pack dungeon (AUTO / REPLAY / AFK keepers)
 }
 
 -- a game with no script: do nothing at all -- no waiting, no notification, nothing touched.

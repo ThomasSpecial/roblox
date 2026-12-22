@@ -1,4 +1,5 @@
--- [⏳] Steal an Anime Pack (placeId 133151378618377) -- Auto Grade with a multi-select target list + a gem calculator
+-- [⏳] Steal an Anime Pack (placeId 133151378618377, dungeon 95246865696948) -- Auto Grade with a multi-select target
+-- list + a gem calculator, Auto Summon, dungeon toggle keepers (AUTO / AUTO REPLAY / AFK / AUTO ULT), Auto Rebirth.
 -- (average cost, 50% / 90% odds, pity guarantee). MacLib window, RightShift toggles it, settings persist
 -- (StealAnimePack/state_<userId>.json).
 --
@@ -55,11 +56,15 @@ local gap, lastSend, cleanRun = GAP_MIN, 0, 0
 -- ------------------------------------------------------------------ settings
 local SF = ("StealAnimePack/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBetter = true,
-	keepGems = 0, maxPerChar = 0, antiAfk = true, lockDone = true, locked = {}}
+	keepGems = 0, maxPerChar = 0, antiAfk = true, lockDone = true, locked = {},
+	sumOn = false, sumBanner = "Starfall", sumTier = "Normal", sumBatch = 0, sumPaid = false, sumUnits = {},
+	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
+	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
 e.on = false   -- spends gems: never resume on load
+e.sumOn = false   -- spends shards: never resume on load
 local function sv()
 	pcall(function()
 		if makefolder and not isfolder("StealAnimePack") then makefolder("StealAnimePack") end
@@ -75,6 +80,13 @@ getgenv().__SAPDBG = {e = e, st = st}
 local function short(n)
 	n = tonumber(n) or 0
 	local a = math.abs(n)
+	if a >= 1e15 then
+		local units = {"Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc"}
+		local i = math.min(#units, math.floor(math.log10(a) / 3) - 4)
+		local unit = units[i]
+		if not unit then return ("%.2e"):format(n) end
+		return ("%.2f%s"):format(n / 10 ^ (3 * (i + 4)), unit)
+	end
 	if a >= 1e12 then return ("%.2fT"):format(n / 1e12) end
 	if a >= 1e9 then return ("%.2fB"):format(n / 1e9) end
 	if a >= 1e6 then return ("%.2fM"):format(n / 1e6) end
@@ -422,6 +434,236 @@ task.spawn(function()
 	if idleConn then pcall(function() idleConn:Disconnect() end) end
 end)
 
+
+-- ================================================================== auto summon
+-- Shared.Configs.SummonConfig: Banners {Starfall (StarShard, tiers Normal 5 / Gold 15 / Diamond 40 per summon),
+-- Eclipse (Essence, x1 1 / x10 5 / x50 20, featured unit rotates every Rotation.Seconds)}; Paid = UniversalShard /
+-- GoldenSeal, x10 only. Remotes Summon.Roll:Invoke({Count, Tier, Banner, Paid}) -> {Success, Units = {{Unit, Rarity,
+-- Divine}}, State, SoldCount, SoldCash} or {Success=false, Message}. RateLimit 0.6 s. Summon.State:Invoke() is read-only.
+local SummonConfig = require(Shared.Configs.SummonConfig)
+local sumRoll = Remotes.Get(SummonConfig.Remote.Namespace, SummonConfig.Remote.Roll)
+local sumStateRemote = Remotes.Get(SummonConfig.Remote.Namespace, SummonConfig.Remote.State)
+local SUM_GAP = (tonumber(SummonConfig.RateLimit) or 0.6) + 0.05
+local sst = {status = "ปิดอยู่", rolls = 0, spent = {}, log = {}, got = {}, state = {}, err = "-"}
+getgenv().__SAPDBG.sst = sst
+
+local function sumLog(line)
+	table.insert(sst.log, 1, os.date("%H:%M:%S ") .. line)
+	while #sst.log > 12 do table.remove(sst.log) end
+end
+local function bannerT() return SummonConfig.GetBanner(e.sumBanner) or SummonConfig.Banners[1] end
+local function refreshSumState()
+	local ok, res = pcall(function() return sumStateRemote:Invoke() end)
+	if ok and type(res) == "table" then sst.state = res end
+end
+local function haveCur(cur)
+	local a = plr:GetAttribute(cur .. "Count")
+	if a ~= nil then return math.max(0, math.floor(tonumber(a) or 0)) end
+	local s = sst.state
+	local v = cur == SummonConfig.Currency and s.Shards or cur == SummonConfig.Paid.Currency and s.Universal
+		or cur == "Essence" and s.Essence or cur == "GoldenSeal" and s.Seals or 0
+	return math.max(0, math.floor(tonumber(v) or 0))
+end
+local function curName(cur)
+	return (SummonConfig.ShardNames and SummonConfig.ShardNames[cur]) or (cur == "GoldenSeal" and "Golden Seal") or cur
+end
+local function tierOf() return bannerT().NoTiers and SummonConfig.Tiers[1].Id or e.sumTier end
+local function featuredNow()
+	local ok, f = pcall(SummonConfig.GetFeatured, bannerT())
+	if not ok or f == nil then return nil end
+	return type(f) == "table" and f[1] or f
+end
+local function featuredLeft()
+	local r = bannerT().Rotation
+	if not r or not r.Seconds then return nil end
+	return r.Seconds - ((os.time() - (r.Start or 0)) % r.Seconds)
+end
+-- the largest pull that is affordable and fits what is left of the summon cap
+local function pickCount(remaining)
+	local counts = e.sumPaid and SummonConfig.Paid.Counts or SummonConfig.Counts
+	local best
+	for _, n in ipairs(counts) do
+		if (e.sumBatch == 0 or n == e.sumBatch) and (not remaining or n <= remaining) then
+			local cur, amt = SummonConfig.GetCost(bannerT(), tierOf(), n, e.sumPaid or nil)
+			if cur and haveCur(cur) - (tonumber(amt) or math.huge) >= (e.sumPaid and 0 or e.sumKeep) then
+				if not best or n > best.n then best = {n = n, cur = cur, amt = amt} end
+			end
+		end
+	end
+	return best
+end
+local function sumStop(why)
+	e.sumOn = false
+	sst.status = why
+	pcall(function() restoreCaps(); if sst.toggle then sst.toggle:UpdateState(false) end end)
+end
+local function hitsTarget(u)
+	if type(u) ~= "table" then return false end
+	if table.find(e.sumUnits, u.Unit) then return true end
+	if e.sumRarity ~= "" then
+		local ok, have = pcall(SummonConfig.RankOf, u.Rarity)
+		local ok2, want = pcall(SummonConfig.RankOf, e.sumRarity)
+		if ok and ok2 and tonumber(have) and tonumber(want) and have >= want then return true end
+	end
+	return false
+end
+
+task.spawn(function()
+	local done, lastSend = 0, 0
+	while alive() do
+		if not e.sumOn then done = 0; task.wait(0.3) continue end
+		if #e.sumUnits == 0 and e.sumRarity == "" then sumStop("เลือกตัวที่อยากได้ หรือแรร์ขั้นต่ำก่อน"); continue end
+		if e.sumFeatWait and bannerT().Rotation then
+			local f = featuredNow()
+			if not (f and table.find(e.sumFeat, f)) then
+				sst.status = ("รอ Featured ที่เลือก · ตอนนี้ %s · เปลี่ยนในอีก %s วิ"):format(tostring(f), tostring(featuredLeft()))
+				task.wait(1)
+				continue
+			end
+		end
+		local remaining = e.sumMax > 0 and (e.sumMax - done) or nil
+		if remaining and remaining <= 0 then sumStop(("ครบ %d ครั้งที่ตั้งไว้แล้ว"):format(e.sumMax)); sumLog("ครบจำนวนที่ตั้งไว้"); continue end
+		if not next(sst.state) then refreshSumState() end
+		local pick = pickCount(remaining)
+		if not pick then
+			local cur = SummonConfig.GetCost(bannerT(), tierOf(), 1, e.sumPaid or nil)
+			sumStop(("%s ไม่พอ (มี %s · กันไว้ %s)"):format(curName(cur), comma(haveCur(cur)), comma(e.sumPaid and 0 or e.sumKeep)))
+			sumLog("หยุด: เงินสุ่มไม่พอ")
+			continue
+		end
+		local waitFor = lastSend + SUM_GAP - os.clock()
+		if waitFor > 0 then task.wait(waitFor) end
+		if not e.sumOn then continue end
+		sst.status = ("กำลังสุ่ม %s x%d (%s %s)"):format(bannerT().Title or e.sumBanner, pick.n, comma(pick.amt), curName(pick.cur))
+		lastSend = os.clock()
+		local ok, res = pcall(function()
+			return sumRoll:Invoke({Count = pick.n, Tier = tierOf(), Banner = bannerT().Id, Paid = e.sumPaid or nil})
+		end)
+		if ok and type(res) == "table" and res.Success then
+			if type(res.State) == "table" then sst.state = res.State end
+			done += pick.n
+			sst.rolls += pick.n
+			sst.spent[pick.cur] = (sst.spent[pick.cur] or 0) + (tonumber(pick.amt) or 0)
+			local hit
+			for _, u in ipairs(type(res.Units) == "table" and res.Units or {}) do
+				local rar = tostring(u.Rarity)
+				sst.got[rar] = (sst.got[rar] or 0) + 1
+				local okR, rank = pcall(SummonConfig.RankOf, u.Rarity)
+				if (okR and tonumber(rank) and rank >= 3) or u.Divine then
+					sumLog(("ได้ %s (%s)%s"):format(CharacterConfig.GetDisplayName(u.Unit) or tostring(u.Unit), rar, u.Divine and " ✦" or ""))
+				end
+				if not hit and hitsTarget(u) then hit = u end
+			end
+			if hit then
+				sumStop(("ได้ %s (%s) แล้ว · หยุด"):format(CharacterConfig.GetDisplayName(hit.Unit) or tostring(hit.Unit), tostring(hit.Rarity)))
+				sumLog(("เป้าแตก: %s (%s) หลังสุ่ม %d ครั้ง"):format(CharacterConfig.GetDisplayName(hit.Unit) or tostring(hit.Unit), tostring(hit.Rarity), done))
+			end
+		else
+			local msg = ok and type(res) == "table" and tostring(res.Message or "Failed") or tostring(res)
+			if msg == SummonConfig.Messages.RateLimited then
+				task.wait(0.5)
+			elseif msg == SummonConfig.Messages.Trading then
+				sst.status = "เทรดอยู่ สุ่มไม่ได้"
+				task.wait(3)
+			else
+				sst.err = msg
+				refreshSumState()
+				if msg:find("Not enough") then sumStop("หยุด: " .. msg) else task.wait(1) end
+			end
+		end
+	end
+end)
+task.spawn(function()   -- the game updates shard counts on attributes; Essence / Seals / pity come from Summon.State
+	while alive() do
+		refreshSumState()
+		for _ = 1, 20 do if not alive() then break end task.wait(1) end
+	end
+end)
+
+-- ================================================================== dungeon keepers + auto rebirth
+-- The dungeon (place 95246865696948) keeps its toggles as player attributes DungeonAfk / DungeonAutoReplay /
+-- DungeonAutoUlt, set through Remotes "Towers" SetAfk / SetAutoReplay / SetAutoUlt (bool). The fight AUTO lives on the
+-- HUD (DungeonHud.Bottom.Controls.Auto, "AUTO: ON/OFF"); pressing it through its Activated connection runs the game's
+-- own toggle, so the HUD and server stay in step (checked live 2026-12-22: OFF -> ON both ways).
+local dst = {fixed = {}, last = {}, rebirthStatus = "-", rebirths = 0, log = {}}
+getgenv().__SAPDBG.dst = dst
+local function dLog(line)
+	table.insert(dst.log, 1, os.date("%H:%M:%S ") .. line)
+	while #dst.log > 8 do table.remove(dst.log) end
+end
+local function keepAttr(flag, attr, remoteName, label)
+	if not e[flag] then return end
+	if plr:GetAttribute(attr) == true then return end
+	if os.clock() - (dst.last[attr] or 0) < 4 then return end
+	dst.last[attr] = os.clock()
+	pcall(function() Remotes.Get("Towers", remoteName):Fire(true) end)
+	dst.fixed[label] = (dst.fixed[label] or 0) + 1
+	dLog(label .. " ปิดอยู่ → เปิดกลับ")
+end
+local function hudAuto()
+	local hud = plr:FindFirstChildOfClass("PlayerGui") and plr.PlayerGui:FindFirstChild("DungeonHud")
+	local btn = hud and hud.Enabled and hud:FindFirstChild("Bottom") and hud.Bottom:FindFirstChild("Controls")
+		and hud.Bottom.Controls:FindFirstChild("Auto")
+	local txt = btn and btn.Visible and btn:FindFirstChild("Text")
+	return btn, txt and txt.Text
+end
+task.spawn(function()
+	while alive() do
+		pcall(function()
+			keepAttr("keepAfk", "DungeonAfk", "SetAfk", "AFK")
+			keepAttr("keepReplay", "DungeonAutoReplay", "SetAutoReplay", "AUTO REPLAY")
+			keepAttr("keepUlt", "DungeonAutoUlt", "SetAutoUlt", "AUTO ULT")
+			if e.keepAuto then
+				local btn, txt = hudAuto()
+				if btn and txt and txt:upper():find("OFF") and os.clock() - (dst.last.auto or 0) > 4 then
+					dst.last.auto = os.clock()
+					local fired = false
+					pcall(function() for _, c in ipairs(getconnections(btn.Activated)) do c:Fire(); fired = true end end)
+					if not fired then pcall(function() Remotes.Get("Towers", "SetAuto"):Fire(true) end) end
+					dst.fixed.AUTO = (dst.fixed.AUTO or 0) + 1
+					dLog("AUTO ปิดอยู่ → เปิดกลับ")
+				end
+			end
+		end)
+		task.wait(1)
+	end
+end)
+
+local RebirthConfig, RebirthUtil
+pcall(function() RebirthConfig = require(Shared.Configs.RebirthConfig) end)
+pcall(function() RebirthUtil = require(Shared.Utilities.RebirthUtil) end)
+local function rebirthProgress()
+	if not (RebirthConfig and RebirthUtil) then return nil end
+	local count = tonumber(PlayerData.Get(RebirthConfig.DataKey or "Rebirths")) or tonumber(plr:GetAttribute("Rebirths")) or 0
+	local speed = tonumber(PlayerData.Get("Speed")) or 0
+	local okN, need = pcall(RebirthUtil.GetRequirement, count)
+	return speed, okN and tonumber(need) or math.huge, count
+end
+task.spawn(function()
+	local lastTry = 0
+	while alive() do
+		local speed, need, count = rebirthProgress()
+		if speed then
+			dst.rebirthStatus = ("Rebirth %d · Speed %s / %s (%.1f%%)"):format(count, short(speed), short(need), math.min(100, speed / need * 100))
+			if e.autoRebirth and speed >= need and os.clock() - lastTry > (tonumber(RebirthConfig.RateLimit) or 2) + 1 then
+				lastTry = os.clock()
+				local ok, res = pcall(function()
+					return Remotes.Get(RebirthConfig.Remote.Namespace, RebirthConfig.Remote.Request):Invoke()
+				end)
+				if ok and type(res) == "table" and res.Success then
+					dst.rebirths += 1
+					dLog(("Rebirth สำเร็จ → %d"):format(count + 1))
+				else
+					dLog("Rebirth ไม่ผ่าน: " .. tostring(ok and type(res) == "table" and (res.Message or res.Reason) or res))
+				end
+			end
+		else
+			dst.rebirthStatus = "เกมนี้ไม่มีระบบ Rebirth ให้อ่าน"
+		end
+		task.wait(1)
+	end
+end)
+
 -- ---------------------------------------------------------------------- UI
 restoreCaps()
 local okL, Lib = pcall(function()
@@ -429,11 +671,13 @@ local okL, Lib = pcall(function()
 end)
 if not okL or not Lib then warn("[SAP] MacLib failed: " .. tostring(Lib)) return end
 if not alive() then return end
-local Win = Lib:Window({Title = "Steal an Anime Pack", Subtitle = "Auto Grade", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
+local Win = Lib:Window({Title = "Steal an Anime Pack", Subtitle = "Grade · Summon · ดัน", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
 getgenv().__SAPW = Win
 local TG = Win:TabGroup()
 local Tabs = {
 	Grade = TG:Tab({Name = "Auto Grade", Image = "rbxassetid://10723346959"}),
+	Summon = TG:Tab({Name = "Auto Summon", Image = "rbxassetid://10709769841"}),
+	Dungeon = TG:Tab({Name = "ดัน / Rebirth", Image = "rbxassetid://10723407389"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 local function setText(lbl, txt) restoreCaps(); pcall(function() lbl:UpdateName(txt) end) end
@@ -447,16 +691,16 @@ local function picked(v)
 end
 
 -- grade options: "Z+ · x18" style labels, mapped back to the grade id
-local gradeOpts, gradeOf = {}, {}
+local gradeOpts, gradeIdOf = {}, {}
 for _, g in ipairs(ORDER) do
 	local d = GradeConfig.Grades[g]
 	local lbl = ("%s · x%s Income"):format(gradeLabel(g), tostring(d and d.Income or "?"))
 	gradeOpts[#gradeOpts + 1] = lbl
-	gradeOf[lbl] = g
+	gradeIdOf[lbl] = g
 end
 local function gradeLabelsFor(list)
 	local out = {}
-	for _, lbl in ipairs(gradeOpts) do if table.find(list, gradeOf[lbl]) then out[#out + 1] = lbl end end
+	for _, lbl in ipairs(gradeOpts) do if table.find(list, gradeIdOf[lbl]) then out[#out + 1] = lbl end end
 	return out
 end
 
@@ -532,7 +776,7 @@ L:Toggle({Name = "└ รวมทุกตัวที่วางในฐา�
 L:Dropdown({Name = "2. เกรดที่ต้องการ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = gradeOpts,
 	Default = gradeLabelsFor(e.targets), Callback = function(v)
 		local list = {}
-		for _, lbl in ipairs(picked(v)) do if gradeOf[lbl] then list[#list + 1] = gradeOf[lbl] end end
+		for _, lbl in ipairs(picked(v)) do if gradeIdOf[lbl] then list[#list + 1] = gradeIdOf[lbl] end end
 		e.targets = list
 		sv()
 	end}, "SAPTargets")
@@ -570,6 +814,173 @@ R:Button({Name = "ล้างสถิติ", Callback = function()
 	st.rolls, st.spent, st.done, st.pityHits, st.log, st.perChar, st.err = 0, 0, 0, 0, {}, {}, "-"
 end})
 
+
+-- ---------------------------------------------------------------- Auto Summon tab
+local function sectionPreset(sec, name, values, fmt, current, flag, set)
+	local opts, def = {}, nil
+	for i, v in ipairs(values) do
+		opts[i] = fmt(v)
+		if v == current then def = i end
+	end
+	return sec:Dropdown({Name = name, Multi = false, Required = true, Options = opts, Default = def or 1, Callback = function(v)
+		local i = table.find(opts, type(v) == "string" and v or picked(v)[1])
+		if i then set(values[i]); sv() end
+	end}, flag)
+end
+-- unit options for the picked banner, rarest first: "Naruto And Sasuke · Above All · 0.00015%"
+local unitOpts, unitOf = {}, {}
+local function buildUnitOptions()
+	unitOpts, unitOf = {}, {}
+	local rows = {}
+	for name, odds in pairs(bannerT().Units or {}) do rows[#rows + 1] = {name = name, odds = tonumber(odds) or 0} end
+	table.sort(rows, function(a, b) return a.odds < b.odds end)
+	for _, r in ipairs(rows) do
+		local okR, rar = pcall(SummonConfig.RarityOf, r.name)
+		local lbl = ("%s · %s · %s%%"):format(CharacterConfig.GetDisplayName(r.name) or r.name, okR and tostring(rar) or "?", tostring(r.odds))
+		unitOpts[#unitOpts + 1] = lbl
+		unitOf[lbl] = r.name
+	end
+end
+buildUnitOptions()
+local function unitLabelsFor(names)
+	local out = {}
+	for _, lbl in ipairs(unitOpts) do if table.find(names, unitOf[lbl]) then out[#out + 1] = lbl end end
+	return out
+end
+local featOpts = {}
+for _, b in ipairs(SummonConfig.Banners) do
+	for _, f in ipairs(b.Featured or {}) do if b.Rotation and not table.find(featOpts, f) then featOpts[#featOpts + 1] = f end end
+end
+
+local SL = Tabs.Summon:Section({Side = "Left"})
+SL:Header({Text = "Auto Summon"})
+sst.toggle = SL:Toggle({Name = "Auto Summon (เปิด = เริ่มสุ่ม ใช้ Shard/Essence)", Default = false, Callback = function(v)
+	e.sumOn = v
+	if v then sst.status = "เริ่มแล้ว"; sumLog("เริ่ม Auto Summon") else sst.status = "ปิดอยู่" end
+end}, "SAPSumOn")
+local bannerIds, bannerLbl = {}, {}
+for _, b in ipairs(SummonConfig.Banners) do
+	bannerIds[#bannerIds + 1] = b.Id
+	bannerLbl[b.Id] = ("%s (%s)"):format(b.Title or b.Id, curName(b.Currency or SummonConfig.Currency))
+end
+local unitDD
+sectionPreset(SL, "1. ตู้ (Banner)", bannerIds, function(id) return bannerLbl[id] end, e.sumBanner, "SAPSumBanner", function(v)
+	e.sumBanner = v
+	buildUnitOptions()
+	restoreCaps()
+	pcall(function()
+		unitDD:ClearOptions()
+		unitDD:InsertOptions(unitOpts)
+		unitDD:UpdateSelection(unitLabelsFor(e.sumUnits))
+	end)
+end)
+local tierIds = {}
+for _, t in ipairs(SummonConfig.Tiers) do tierIds[#tierIds + 1] = t.Id end
+sectionPreset(SL, "2. ระดับ (Starfall เท่านั้น)", tierIds, function(id)
+	local t = SummonConfig.GetTier(id) or {}
+	return ("%s · %s Shard/ครั้ง · Pity x%s"):format(t.Text or id, tostring(t.Cost), tostring(t.Pity))
+end, e.sumTier, "SAPSumTier", function(v) e.sumTier = v end)
+sectionPreset(SL, "3. สุ่มครั้งละ", {0, 1, 10, 50}, function(n) return n == 0 and "อัตโนมัติ (มากสุดที่พอจ่าย)" or ("x" .. n) end,
+	e.sumBatch, "SAPSumBatch", function(v) e.sumBatch = v end)
+unitDD = SL:Dropdown({Name = "4. หยุดเมื่อได้ตัวนี้ (เลือกได้หลายตัว)", Multi = true, Required = false, Search = true,
+	Options = unitOpts, Default = unitLabelsFor(e.sumUnits), Callback = function(v)
+		local names = {}
+		for _, lbl in ipairs(picked(v)) do if unitOf[lbl] then names[#names + 1] = unitOf[lbl] end end
+		-- keep picks from the other banner: the list only shows this one
+		for _, n in ipairs(e.sumUnits) do
+			local shown = false
+			for _, lbl in ipairs(unitOpts) do if unitOf[lbl] == n then shown = true end end
+			if not shown and not table.find(names, n) then names[#names + 1] = n end
+		end
+		e.sumUnits = names
+		sv()
+	end}, "SAPSumUnits")
+local rarList = {""}
+for _, r in ipairs(SummonConfig.Rarities) do rarList[#rarList + 1] = r end
+sectionPreset(SL, "5. หรือหยุดเมื่อได้แรร์ตั้งแต่", rarList, function(r) return r == "" and "ไม่ใช้" or (r .. " ขึ้นไป") end,
+	e.sumRarity, "SAPSumRarity", function(v) e.sumRarity = v end)
+sectionPreset(SL, "6. กันเงินสุ่มไว้อย่างน้อย", {0, 50, 100, 250, 500, 1000, 2500, 5000},
+	function(v) return v == 0 and "ไม่กัน" or comma(v) end, e.sumKeep, "SAPSumKeep", function(v) e.sumKeep = v end)
+sectionPreset(SL, "7. สุ่มไม่เกิน (ต่อรอบที่เปิด)", {0, 10, 50, 100, 200, 500, 1000, 5000},
+	function(v) return v == 0 and "ไม่จำกัด" or (comma(v) .. " ครั้ง") end, e.sumMax, "SAPSumMax", function(v) e.sumMax = v end)
+SL:Toggle({Name = "ใช้ Paid (Universal Shard / Golden Seal · x10 เท่านั้น)", Default = e.sumPaid,
+	Callback = function(v) e.sumPaid = v; sv() end}, "SAPSumPaid")
+SL:Toggle({Name = "Eclipse: สุ่มเฉพาะตอน Featured เป็นตัวที่เลือก", Default = e.sumFeatWait,
+	Callback = function(v) e.sumFeatWait = v; sv() end}, "SAPSumFeatWait")
+SL:Dropdown({Name = "└ Featured ที่รอ", Multi = true, Required = false, Search = true, Options = featOpts,
+	Default = (function() local o = {} for _, f in ipairs(e.sumFeat) do if table.find(featOpts, f) then o[#o + 1] = f end end return o end)(),
+	Callback = function(v) e.sumFeat = picked(v); sv() end}, "SAPSumFeat")
+SL:Label({Text = "สุ่มตรงกับเซิร์ฟเวอร์ ไม่เปิดหน้า Summon ไม่เล่นแอนิเมชัน (เกมจำกัด 1 ครั้ง/0.6 วิ)\nเลือกตัวหรือแรร์อย่างน้อย 1 อย่าง ได้ตามนั้นเมื่อไหร่หยุดเอง\nเงินไม่พอ/ครบจำนวน = หยุดเอง · Auto Sell ของเกมยังทำงานตามที่ตั้งในเกม"})
+
+local SR = Tabs.Summon:Section({Side = "Right"})
+SR:Header({Text = "สถานะ"})
+local sumStLbl = SR:Label({Text = "-"})
+SR:Header({Text = "ล่าสุด"})
+local sumLogLbl = SR:Label({Text = "-"})
+SR:Button({Name = "ล้างสถิติ", Callback = function() sst.rolls, sst.spent, sst.got, sst.log, sst.err = 0, {}, {}, {}, "-" end})
+
+local function sumText()
+	local b = bannerT()
+	local cur = SummonConfig.GetCost(b, tierOf(), 1, e.sumPaid or nil)
+	local lines = {
+		sst.status,
+		("ตู้ %s · ระดับ %s · %s: %s"):format(b.Title or b.Id, b.NoTiers and "-" or tierOf(), curName(cur), comma(haveCur(cur))),
+	}
+	local pity = b.Pity or SummonConfig.Pity
+	local pts = sst.state.Pities and tonumber(sst.state.Pities[b.Id])
+	if pity and pts then
+		lines[#lines + 1] = ("Pity %s / %s → การันตี %s"):format(comma(pts), comma(pity.Points), tostring(pity.Rarity))
+	end
+	local f = featuredNow()
+	if f and b.Rotation then
+		local left = featuredLeft() or 0
+		lines[#lines + 1] = ("Featured ตอนนี้: %s · เปลี่ยนในอีก %d:%02d"):format(f, math.floor(left / 60), left % 60)
+	end
+	local spent = {}
+	for c, n in pairs(sst.spent) do spent[#spent + 1] = comma(n) .. " " .. curName(c) end
+	lines[#lines + 1] = ("สุ่มไป %s ครั้ง · ใช้ %s"):format(comma(sst.rolls), #spent > 0 and table.concat(spent, ", ") or "0")
+	local got = {}
+	for _, r in ipairs(SummonConfig.Rarities) do if sst.got[r] then got[#got + 1] = r .. " " .. sst.got[r] end end
+	if #got > 0 then lines[#lines + 1] = "ได้: " .. table.concat(got, " · ") end
+	lines[#lines + 1] = "Error: " .. sst.err
+	return table.concat(lines, "\n")
+end
+
+getgenv().__SAPDBG.sumText = sumText
+-- ------------------------------------------------------------ dungeon / rebirth tab
+local DL = Tabs.Dungeon:Section({Side = "Left"})
+DL:Header({Text = "ดัน: เปิดค้างไว้ (ปิดเองเมื่อไหร่ เปิดกลับให้)"})
+DL:Toggle({Name = "AUTO (สู้เอง)", Default = e.keepAuto, Callback = function(v) e.keepAuto = v; sv() end}, "SAPKeepAuto")
+DL:Toggle({Name = "AUTO REPLAY", Default = e.keepReplay, Callback = function(v) e.keepReplay = v; sv() end}, "SAPKeepReplay")
+DL:Toggle({Name = "AFK", Default = e.keepAfk, Callback = function(v) e.keepAfk = v; sv() end}, "SAPKeepAfk")
+DL:Toggle({Name = "AUTO ULT", Default = e.keepUlt, Callback = function(v) e.keepUlt = v; sv() end}, "SAPKeepUlt")
+DL:Label({Text = "เช็กทุก 1 วิ เจออันไหน OFF กดเปิดให้แบบเดียวกับกดปุ่มเอง\nใช้ในดัน (ปุ่ม AUTO อยู่ในหน้าดันเท่านั้น)"})
+DL:Header({Text = "Auto Rebirth"})
+DL:Toggle({Name = "Auto Rebirth (Speed ถึงเมื่อไหร่ Rebirth ทันที)", Default = e.autoRebirth,
+	Callback = function(v) e.autoRebirth = v; sv() end}, "SAPAutoRebirth")
+DL:Label({Text = "Rebirth ใช้ Speed ตามที่เกมกำหนด (ไม่ใช้ Gems/เงิน)\nเกมจะรีเซ็ตตามกติกา Rebirth ของเกม"})
+
+local DR = Tabs.Dungeon:Section({Side = "Right"})
+DR:Header({Text = "สถานะ"})
+local dunLbl = DR:Label({Text = "-"})
+DR:Header({Text = "ล่าสุด"})
+local dunLogLbl = DR:Label({Text = "-"})
+
+local function dunText()
+	local _, autoTxt = hudAuto()
+	local function onoff(attr) local v = plr:GetAttribute(attr) return v == true and "ON" or v == false and "OFF" or "-" end
+	local fixed = {}
+	for k, n in pairs(dst.fixed) do fixed[#fixed + 1] = k .. " " .. n end
+	return table.concat({
+		("AUTO: %s · AUTO REPLAY: %s · AFK: %s · AUTO ULT: %s"):format(autoTxt and (autoTxt:upper():find("ON") and "ON" or "OFF") or "-",
+			onoff("DungeonAutoReplay"), onoff("DungeonAfk"), onoff("DungeonAutoUlt")),
+		"เปิดกลับให้แล้ว: " .. (#fixed > 0 and table.concat(fixed, " · ") or "ยังไม่มี"),
+		dst.rebirthStatus,
+		("Auto Rebirth: %s · Rebirth ไป %d ครั้งรอบนี้"):format(e.autoRebirth and "เปิด" or "ปิด", dst.rebirths),
+	}, "\n")
+end
+
+getgenv().__SAPDBG.dunText = dunText
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "SAPToggleUI")
@@ -687,6 +1098,10 @@ task.spawn(function()
 		pcall(function() setText(calcLbl, calcText()) end)
 		pcall(function() setText(ladderLbl, ladderText()) end)
 		pcall(function() setText(logLbl, #st.log > 0 and table.concat(st.log, "\n") or "-") end)
+		pcall(function() setText(sumStLbl, sumText()) end)
+		pcall(function() setText(sumLogLbl, #sst.log > 0 and table.concat(sst.log, "\n") or "-") end)
+		pcall(function() setText(dunLbl, dunText()) end)
+		pcall(function() setText(dunLogLbl, #dst.log > 0 and table.concat(dst.log, "\n") or "-") end)
 		task.wait(0.5)
 	end
 end)
