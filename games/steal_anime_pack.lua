@@ -59,7 +59,7 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	keepGems = 0, maxPerChar = 0, antiAfk = true, lockDone = true, locked = {},
 	sumOn = false, sumBanner = "Starfall", sumTier = "Normal", sumBatch = 0, sumPaid = false, sumUnits = {},
 	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
-	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false}
+	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -629,6 +629,24 @@ task.spawn(function()
 	end
 end)
 
+-- Still screen: the dungeon shakes the camera on hits/explosions through ClientFX.Shake, which only moves the camera
+-- while the game setting "CameraShake" is not false (Shared.Data.SettingsConfig, default true). Flip the game's own
+-- setting through Settings.Update (same call the settings menu makes) and keep the client cache in step.
+local SettingsUtils
+pcall(function() SettingsUtils = require(Shared.Utilities.SettingsUtils) end)
+task.spawn(function()
+	local lastFix = 0
+	while alive() do
+		if e.noShake and SettingsUtils and SettingsUtils.Get("CameraShake") ~= false and os.clock() - lastFix > 5 then
+			lastFix = os.clock()
+			pcall(function() Remotes.Get("Settings", "Update"):Invoke({Id = "CameraShake", Value = false}) end)
+			pcall(function() SettingsUtils.SetCache("CameraShake", false) end)
+			dLog("Camera Shake ของเกม → ปิด")
+		end
+		task.wait(1)
+	end
+end)
+
 local RebirthConfig, RebirthUtil
 pcall(function() RebirthConfig = require(Shared.Configs.RebirthConfig) end)
 pcall(function() RebirthUtil = require(Shared.Utilities.RebirthUtil) end)
@@ -955,6 +973,16 @@ DL:Toggle({Name = "AUTO REPLAY", Default = e.keepReplay, Callback = function(v) 
 DL:Toggle({Name = "AFK", Default = e.keepAfk, Callback = function(v) e.keepAfk = v; sv() end}, "SAPKeepAfk")
 DL:Toggle({Name = "AUTO ULT", Default = e.keepUlt, Callback = function(v) e.keepUlt = v; sv() end}, "SAPKeepUlt")
 DL:Label({Text = "เช็กทุก 1 วิ เจออันไหน OFF กดเปิดให้แบบเดียวกับกดปุ่มเอง\nใช้ในดัน (ปุ่ม AUTO อยู่ในหน้าดันเท่านั้น)"})
+DL:Header({Text = "จอนิ่ง"})
+DL:Toggle({Name = "ปิดจอสั่น (Camera Shake ของเกม)", Default = e.noShake, Callback = function(v)
+	e.noShake = v
+	sv()
+	if not v and SettingsUtils then   -- give the game its shake back
+		pcall(function() Remotes.Get("Settings", "Update"):Invoke({Id = "CameraShake", Value = true}) end)
+		pcall(function() SettingsUtils.SetCache("CameraShake", true) end)
+	end
+end}, "SAPNoShake")
+DL:Label({Text = "ใช้ตัวเลือกในเกมเอง (Settings → Camera Shake) · คัตซีน Ult ปิดอยู่แล้วในเกม (No Cutscenes)"})
 DL:Header({Text = "Auto Rebirth"})
 DL:Toggle({Name = "Auto Rebirth (Speed ถึงเมื่อไหร่ Rebirth ทันที)", Default = e.autoRebirth,
 	Callback = function(v) e.autoRebirth = v; sv() end}, "SAPAutoRebirth")
@@ -975,6 +1003,9 @@ local function dunText()
 		("AUTO: %s · AUTO REPLAY: %s · AFK: %s · AUTO ULT: %s"):format(autoTxt and (autoTxt:upper():find("ON") and "ON" or "OFF") or "-",
 			onoff("DungeonAutoReplay"), onoff("DungeonAfk"), onoff("DungeonAutoUlt")),
 		"เปิดกลับให้แล้ว: " .. (#fixed > 0 and table.concat(fixed, " · ") or "ยังไม่มี"),
+		("Camera Shake ของเกม: %s · No Cutscenes: %s"):format(
+			SettingsUtils and (SettingsUtils.Get("CameraShake") == false and "ปิด" or "เปิด") or "-",
+			SettingsUtils and (SettingsUtils.Get("DungeonNoCutscenes") == true and "เปิด" or "ปิด") or "-"),
 		dst.rebirthStatus,
 		("Auto Rebirth: %s · Rebirth ไป %d ครั้งรอบนี้"):format(e.autoRebirth and "เปิด" or "ปิด", dst.rebirths),
 	}, "\n")
