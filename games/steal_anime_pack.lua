@@ -280,6 +280,17 @@ task.spawn(function()
 	if rawget(rollRemote, "Invoke") == guard then pcall(function() rawset(rollRemote, "Invoke", nil) end) end
 end)
 
+-- After a load the script has no roll replies of its own yet, and PlayerData may still be replaying a backlog of
+-- older rolls. Before the first roll of a session, wait until Inventory updates have been quiet for 3 s.
+local lastInvSync, synced = os.clock(), false
+local syncConn = Remotes.Get("Replication", "SyncPlayer"):Connect(function(a)
+	if type(a) == "table" and a.key == "Inventory" then lastInvSync = os.clock() end
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	pcall(function() syncConn:Disconnect() end)
+end)
+
 local rateWin = {}   -- send times of the last rolls, for the rolls/sec readout
 local function rollOnce(r)
 	local waitFor = lastSend + gap - os.clock()
@@ -321,6 +332,15 @@ end
 task.spawn(function()
 	while alive() do
 		if not e.on then task.wait(0.3) continue end
+		if not synced then
+			local quiet = os.clock() - lastInvSync
+			if quiet < 3 then
+				st.status = ("รอข้อมูลเกมตามทันก่อนเริ่ม (เงียบมา %.1f/3 วิ) กันสุ่มทับเกรดที่ได้ไปแล้ว"):format(quiet)
+				task.wait(0.3)
+				continue
+			end
+			synced = true
+		end
 		local set, low = targetSet()
 		if not low then stopAuto("ยังไม่ได้เลือกเกรดที่ต้องการ"); continue end
 		local ids = workList()
