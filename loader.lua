@@ -143,9 +143,16 @@ local PLACE_SCRIPTS = {
     [95246865696948] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/steal_anime_pack.lua", -- [⏳] Steal an Anime Pack dungeon (AUTO / REPLAY / AFK keepers)
 }
 
+-- whole games (every place of the universe, incl. dungeon / event places added later), matched by game.GameId
+local GAME_SCRIPTS = {
+    [10701622575] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/steal_anime_pack.lua", -- [⏳] Steal an Anime Pack (lobby + every dungeon)
+}
+
 -- a game with no script: do nothing at all -- no waiting, no notification, nothing touched.
 -- (the teleport queue above stays: a hop from here into a registered place still loads.)
-local url = PLACE_SCRIPTS[game.PlaceId]
+local gt0 = os.clock()
+while game.GameId == 0 and os.clock() - gt0 < 5 do task.wait(0.2) end
+local url = PLACE_SCRIPTS[game.PlaceId] or GAME_SCRIPTS[game.GameId]
 if not url then
     genv.__TS_LOADER_GAME = nil
     print(("[Loader] no script for PlaceId %d -- idle"):format(game.PlaceId))
