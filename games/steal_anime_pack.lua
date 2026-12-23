@@ -59,7 +59,9 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	keepGems = 0, maxPerChar = 0, antiAfk = true, lockDone = true, locked = {},
 	sumOn = false, sumBanner = "Starfall", sumTier = "Normal", sumBatch = 0, sumPaid = false, sumUnits = {},
 	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
-	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false}
+	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false,
+	alertOn = false, alertLuck = 1000000, alertRars = {}, alertNames = {}, alertSound = true, alertEsp = true,
+	batOn = false, batWhere = "any", batSkipFriends = true}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
@@ -682,6 +684,378 @@ task.spawn(function()
 	end
 end)
 
+
+-- ================================================================== good-card alerts
+-- Packs lying on the map carry the CollectionService tag PacksConfig.SpawnedPackTag; the model is named after the pack
+-- and PacksConfig.GetDisplayLuck(PacksConfig.Get(name)) is exactly the "x2187" the game's PackLuck billboard shows
+-- (checked against every pack on the map 2026-12-23). Rarity = CharacterConfig.Get(name).Rarity, order RarityRank.
+local PacksConfig_ = PacksConfig
+local CS = game:GetService("CollectionService")
+local RunService = game:GetService("RunService")
+local ServerData
+pcall(function() ServerData = require(Shared.Modules.DataReceiver.ServerData) end)
+local ast = {log = {}, known = {}, shown = 0, live = {}, trip = nil}
+getgenv().__SAPDBG.ast = ast
+
+local function packInfo(m)
+	local name = m.Name
+	local cfg = PacksConfig_.Get(name)
+	if not cfg then return nil end
+	local okL, luck = pcall(PacksConfig_.GetDisplayLuck, cfg)
+	local c = CharacterConfig.Get(name)
+	local rar = (c and c.Rarity) or m:GetAttribute("Rarity") or "?"
+	local stage = "-"
+	local a = m.Parent
+	while a and a ~= workspace do
+		if a.Name:match("^Stage%d+$") then stage = a.Name break end
+		a = a.Parent
+	end
+	return {name = name, luck = okL and tonumber(luck) or 0, rarity = tostring(rar), stage = stage}
+end
+local function alertMatch(info)
+	if e.alertLuck > 0 and info.luck >= e.alertLuck then return true end
+	if table.find(e.alertRars, info.rarity) then return true end
+	if table.find(e.alertNames, info.name) then return true end
+	return false
+end
+local function aLog(line)
+	table.insert(ast.log, 1, os.date("%H:%M:%S ") .. line)
+	while #ast.log > 12 do table.remove(ast.log) end
+end
+local function myRoot()
+	local ch = plr.Character
+	return ch and ch:FindFirstChild("HumanoidRootPart"), ch and ch:FindFirstChildOfClass("Humanoid")
+end
+local function packPos(m)
+	local ok, p = pcall(function() return m:GetPivot().Position end)
+	return ok and p or nil
+end
+
+-- ------------------------------------------------- walk there, steal, walk home
+-- The game only applies the Speed stat while Humanoid.MoveDirection is non-zero (SpeedController.setWalking), and
+-- Humanoid:MoveTo leaves MoveDirection at 0 -> 16 studs/s. So the trip steers with
+-- Humanoid:Move(dir) every frame, exactly like holding W. Base -> stages is one corridor along +X through the gap at
+-- x 1217, z -443..-292; plots sit at x 1100 on the same z band.
+local GATE = Vector3.new(1235, 0, -364)
+local BASE_LANE = Vector3.new(1160, 0, -364)
+local function myPlot()
+	for _, p in ipairs(workspace:WaitForChild("Plots"):GetChildren()) do
+		if p:GetAttribute("PlotOwnerUserId") == plr.UserId and p:FindFirstChild("Primary") then return p end
+	end
+end
+local function carrying()
+	local s = ServerData and ServerData.Get("Stealing")
+	return type(s) == "table" and s[tostring(plr.UserId)] ~= nil
+end
+-- steering: Humanoid:Move on Stepped runs after the game's input handler and before physics, so it wins every frame
+-- (this place has no PlayerScripts.PlayerModule to disable)
+local steerDir = nil
+local steerConn = RunService.Stepped:Connect(function()
+	if not steerDir then return end
+	local _, hum = myRoot()
+	if hum then hum:Move(steerDir, false) end
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	steerDir = nil
+	pcall(function() steerConn:Disconnect() end)
+end)
+local function walkTo(target, stopDist, trip)
+	local root, hum = myRoot()
+	if not root or not hum then return false, "ไม่มีตัวละคร" end
+	local lastPos, lastMove, jumps, moved = root.Position, os.clock(), 0, false
+	local t0 = os.clock()
+	local function stop(ok, why)
+		steerDir = nil
+		local _, h = myRoot()
+		if h then pcall(function() h:Move(Vector3.zero, false) end) end
+		return ok, why
+	end
+	while true do
+		if trip.cancel then return stop(false, "ยกเลิก") end
+		root, hum = myRoot()
+		if not root or not hum or hum.Health <= 0 then return stop(false, "ตัวละครตาย") end
+		local tp = type(target) == "function" and target() or target
+		if not tp then return stop(false, "การ์ดหายไปแล้ว") end
+		local flat = Vector3.new(tp.X - root.Position.X, 0, tp.Z - root.Position.Z)
+		if flat.Magnitude <= stopDist then break end
+		steerDir = flat.Unit
+		if (root.Position - lastPos).Magnitude > 2 then
+			lastPos, lastMove, moved = root.Position, os.clock(), true
+		elseif not moved and os.clock() - t0 > 2 then
+			return stop(false, "ตัวละครขยับไม่ได้ (ปิดหน้าต่างในเกมก่อน)")
+		elseif os.clock() - lastMove > 0.8 then   -- blocked by a ledge: hop like a player would
+			hum.Jump = true
+			jumps += 1
+			lastMove = os.clock()
+			if jumps > 12 then return stop(false, "ติดสิ่งกีดขวาง") end
+		end
+		if os.clock() - t0 > 120 then return stop(false, "ใช้เวลานานเกิน") end
+		task.wait()
+	end
+	return stop(true)
+end
+local function holdPrompt(prompt, trip)
+	restoreCaps()
+	local ok = pcall(function() prompt:InputHoldBegin() end)
+	if not ok then return false end
+	local t0 = os.clock()
+	while os.clock() - t0 < prompt.HoldDuration + 0.25 do
+		if trip.cancel then pcall(function() prompt:InputHoldEnd() end) return false end
+		task.wait(0.05)
+	end
+	pcall(function() prompt:InputHoldEnd() end)
+	return true
+end
+local function collect(m, info)
+	if ast.trip then return end
+	local trip = {name = info.name, step = "กำลังวิ่งไป", cancel = false}
+	ast.trip = trip
+	local function finish(msg)
+		local _, h = myRoot()
+		if h then pcall(function() h:Move(Vector3.zero, false) end) end
+		aLog(("%s: %s"):format(info.name, msg))
+		ast.trip = nil
+	end
+	task.spawn(function()
+		local root = myRoot()
+		if not root then return finish("ไม่มีตัวละคร") end
+		if root.Position.X < GATE.X - 5 then
+			walkTo(BASE_LANE, 4, trip)
+			local ok, why = walkTo(GATE, 4, trip)
+			if not ok then return finish(why) end
+		end
+		local ok, why = walkTo(function() return m.Parent and packPos(m) end, 5, trip)
+		if not ok then return finish(why) end
+		local prompt = m:FindFirstChild("StealPrompt", true)
+		if not prompt or not prompt.Enabled then return finish("เก็บไม่ได้ (มีคนเอาไปแล้ว)") end
+		trip.step = "กำลังเก็บ"
+		local r2 = myRoot()
+		local pp = packPos(m)
+		if r2 and pp and math.abs(pp.Y - r2.Position.Y) > 12 then return finish("การ์ดอยู่สูง/ต่ำเกินไป ไปไม่ถึง") end
+		local got = false
+		for _ = 1, 3 do
+			if not holdPrompt(prompt, trip) then break end
+			local t1 = os.clock()
+			repeat task.wait(0.1) until carrying() or not m.Parent or os.clock() - t1 > 1.5
+			if carrying() then got = true break end
+			if trip.cancel or not m.Parent then break end
+			walkTo(function() return m.Parent and packPos(m) end, 3, trip)
+		end
+		if not got then return finish(trip.cancel and "ยกเลิก" or "เก็บไม่สำเร็จ") end
+		trip.step = "ถือการ์ด กำลังกลับฐาน"
+		local plot = myPlot()
+		if not plot then return finish("หาฐานตัวเองไม่เจอ") end
+		ok, why = walkTo(GATE, 4, trip)
+		if ok then ok, why = walkTo(BASE_LANE, 4, trip) end
+		if ok then ok, why = walkTo(Vector3.new(plot.Primary.Position.X + 15, 0, plot.Primary.Position.Z), 4, trip) end
+		if not ok then return finish("กลับฐานไม่ถึง: " .. tostring(why)) end
+		local t2 = os.clock()
+		repeat task.wait(0.2) until not carrying() or os.clock() - t2 > 4
+		if carrying() then
+			walkTo(Vector3.new(plot.Primary.Position.X, 0, plot.Primary.Position.Z), 3, trip)
+			t2 = os.clock()
+			repeat task.wait(0.2) until not carrying() or os.clock() - t2 > 4
+		end
+		finish(carrying() and "ถึงฐานแล้ว แต่ยังถือการ์ดอยู่ (ฐานเต็ม?)" or ("เก็บเข้าฐานแล้ว · x" .. comma(info.luck)))
+	end)
+end
+ast.collect = collect
+ast.cancel = function() if ast.trip then ast.trip.cancel = true end end
+
+-- ------------------------------------------------- map highlights
+local alertGui = Instance.new("ScreenGui")
+alertGui.Name = "SAPAlerts"
+alertGui.ResetOnSpawn = false
+alertGui.DisplayOrder = 2147483000   -- above the menu window
+alertGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+restoreCaps()   -- requiring game modules above can leave this thread without the rights CoreGui needs
+if not pcall(function() alertGui.Parent = gethui and gethui() or game:GetService("CoreGui") end) or not alertGui.Parent then
+	alertGui.Parent = plr:WaitForChild("PlayerGui")
+end
+local espFolder = Instance.new("Folder")
+espFolder.Name = "SAPAlertEsp"
+espFolder.Parent = alertGui
+
+local RANK_COL = {
+	{18, Color3.fromRGB(255, 90, 210)}, {13, Color3.fromRGB(255, 95, 95)}, {10, Color3.fromRGB(255, 195, 70)},
+	{7, Color3.fromRGB(190, 130, 255)}, {1, Color3.fromRGB(130, 205, 255)},
+}
+local function rarColor(rar)
+	local r = tonumber(PacksConfig_.RarityRank and PacksConfig_.RarityRank[rar]) or 1
+	for _, x in ipairs(RANK_COL) do if r >= x[1] then return x[2] end end
+	return Color3.new(1, 1, 1)
+end
+local function clearEsp(m)
+	local parts = ast.live[m]
+	if parts then for _, p in ipairs(parts) do pcall(function() p:Destroy() end) end end
+	ast.live[m] = nil
+end
+local function addEsp(m, info)
+	if not e.alertEsp or ast.live[m] then return end
+	local col = rarColor(info.rarity)
+	local h = Instance.new("Highlight")
+	h.Adornee = m
+	h.FillColor = col
+	h.OutlineColor = col
+	h.FillTransparency = 0.6
+	h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	h.Parent = espFolder
+	local bb = Instance.new("BillboardGui")
+	bb.Adornee = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+	bb.AlwaysOnTop = true
+	bb.Size = UDim2.new(0, 200, 0, 36)
+	bb.StudsOffsetWorldSpace = Vector3.new(0, 6, 0)
+	bb.Parent = espFolder
+	local tx = Instance.new("TextLabel")
+	tx.BackgroundTransparency = 1
+	tx.Size = UDim2.fromScale(1, 1)
+	tx.Font = Enum.Font.GothamBlack
+	tx.TextScaled = true
+	tx.TextColor3 = col
+	tx.TextStrokeTransparency = 0.3
+	tx.Text = ("%s\nx%s"):format(info.name, comma(info.luck))
+	tx.Parent = bb
+	ast.live[m] = {h, bb}
+end
+
+-- current matches, refreshed by the panel; a pack seen for the first time while alerts are on rings once
+local function scanMatches()
+	local list = {}
+	if not e.alertOn then return list end
+	local root = myRoot()
+	for _, m in ipairs(CS:GetTagged(PacksConfig_.SpawnedPackTag)) do
+		if m:IsA("Model") and m.Parent and not m:FindFirstChildOfClass("Humanoid") then
+			local info = packInfo(m)
+			if info and alertMatch(info) then
+				local prompt = m:FindFirstChild("StealPrompt", true)
+				local p = packPos(m)
+				-- Stage16/Stage17 are the day/night faces of Hell's Paradise; the inactive face is parked at y -2932
+				if (not prompt or prompt.Enabled) and p and p.Y > -500 then
+					info.model = m
+					info.dist = (root and p) and (p - root.Position).Magnitude or 0
+					list[#list + 1] = info
+				end
+			end
+		end
+	end
+	table.sort(list, function(a, b) return a.luck > b.luck end)
+	return list
+end
+ast.scanMatches = scanMatches
+ast.rescan = function()
+	for m in pairs(ast.live) do clearEsp(m) end
+	ast.known = {}
+	ast.primed = false
+end
+
+-- ================================================================== auto bat (hit players who come close)
+-- Uses the game's own swing: equip the Bat tool, face the target, Tool:Activate(). ToolController's Activated handler
+-- then plays the swing, picks targets with its own reach check (BatConfig.ClientReachStuds 11, height 7, facing 0.2)
+-- and fires Bat.Swing. So nothing is hit that a player standing there could not hit; the server keeps its 0.6 s cooldown.
+local BatConfig
+pcall(function() BatConfig = require(Shared.Configs.BatConfig) end)
+local bst = {status = "ปิดอยู่", swings = 0, log = {}, last = 0, restoreTool = nil, lastSeen = 0}
+getgenv().__SAPDBG.bst = bst
+local function bLog(line)
+	table.insert(bst.log, 1, os.date("%H:%M:%S ") .. line)
+	while #bst.log > 10 do table.remove(bst.log) end
+end
+local function inMyBase(pos)
+	local plot = myPlot()
+	if not plot then return false end
+	local p, s = plot.Primary.Position, plot.Primary.Size
+	return math.abs(pos.X - p.X) <= s.X / 2 + 8 and math.abs(pos.Z - p.Z) <= s.Z / 2 + 8
+end
+local friendOf = {}   -- IsFriendsWith is a web call: ask once per player
+local function isFriend(other)
+	local v = friendOf[other.UserId]
+	if v == nil then
+		friendOf[other.UserId] = false
+		task.spawn(function()
+			local ok, r = pcall(function() return plr:IsFriendsWith(other.UserId) end)
+			friendOf[other.UserId] = ok and r or false
+		end)
+		return false
+	end
+	return v
+end
+local function batTarget(root)
+	local reach = (BatConfig and BatConfig.ClientReachStuds or 11) - 0.5
+	local height = BatConfig and BatConfig.ClientReachHeight or 7
+	local best, bestD
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= plr and not (e.batSkipFriends and isFriend(other)) then
+			local ch = other.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 and not ch:GetAttribute("Ragdolled") then
+				local d = hrp.Position - root.Position
+				local flat = Vector3.new(d.X, 0, d.Z).Magnitude
+				if flat <= reach and math.abs(d.Y) <= height and (e.batWhere ~= "base" or inMyBase(hrp.Position)) then
+					if not bestD or flat < bestD then best, bestD = other, flat end
+				end
+			end
+		end
+	end
+	return best, bestD
+end
+bst.target = function() local r = myRoot() if r then return batTarget(r) end end   -- dry run, no swing
+task.spawn(function()
+	while alive() do
+		local root, hum = myRoot()
+		local ch = plr.Character
+		if not e.batOn then
+			bst.status = "ปิดอยู่"
+		elseif not root or not hum or hum.Health <= 0 then
+			bst.status = "รอตัวละคร"
+		elseif ast.trip then
+			bst.status = "พักไว้ระหว่างวิ่งเก็บการ์ด"
+		else
+			local target, dist = batTarget(root)
+			local bat = ch:FindFirstChild("Bat") or plr.Backpack:FindFirstChild("Bat")
+			if not bat then
+				bst.status = "ไม่มีไม้ตี (Bat)"
+			elseif target then
+				bst.lastSeen = os.clock()
+				bst.status = ("ตี %s (%.0f studs)"):format(target.DisplayName, dist)
+				if os.clock() - bst.last >= (BatConfig and BatConfig.SwingCooldownSeconds or 0.8) + 0.05 then
+					if bat.Parent ~= ch then
+						local held = ch:FindFirstChildOfClass("Tool")
+						if held and bst.restoreTool == nil then bst.restoreTool = held end
+						if bst.restoreTool == nil then bst.restoreTool = false end
+						pcall(function() hum:EquipTool(bat) end)
+						task.wait(0.1)
+					end
+					local thrp = target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+					if thrp and bat.Parent == ch then
+						root.CFrame = CFrame.lookAt(root.Position, Vector3.new(thrp.Position.X, root.Position.Y, thrp.Position.Z))
+						restoreCaps()
+						pcall(function() bat:Activate() end)
+						bst.last = os.clock()
+						bst.swings += 1
+						if bst.lastName ~= target.Name then bLog("ตี " .. target.DisplayName) end
+						bst.lastName = target.Name
+					end
+				end
+			else
+				bst.status = "เฝ้าอยู่ ไม่มีใครเข้าใกล้"
+				bst.lastName = nil
+				-- nobody near for 2 s: give back whatever the player was holding
+				if bst.restoreTool ~= nil and os.clock() - bst.lastSeen > 2 then
+					local prev = bst.restoreTool
+					bst.restoreTool = nil
+					pcall(function()
+						if prev and prev.Parent == plr.Backpack then hum:EquipTool(prev)
+						elseif prev == false and bat.Parent == ch then hum:UnequipTools() end
+					end)
+				end
+			end
+		end
+		task.wait(0.1)
+	end
+end)
+
 -- ---------------------------------------------------------------------- UI
 restoreCaps()
 local okL, Lib = pcall(function()
@@ -696,6 +1070,8 @@ local Tabs = {
 	Grade = TG:Tab({Name = "Auto Grade", Image = "rbxassetid://10723346959"}),
 	Summon = TG:Tab({Name = "Auto Summon", Image = "rbxassetid://10709769841"}),
 	Dungeon = TG:Tab({Name = "ดัน / Rebirth", Image = "rbxassetid://10723407389"}),
+	Alerts = TG:Tab({Name = "แจ้งการ์ด", Image = "rbxassetid://10723356507"}),
+	Bat = TG:Tab({Name = "Auto ตี", Image = "rbxassetid://10734975486"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
 local function setText(lbl, txt) restoreCaps(); pcall(function() lbl:UpdateName(txt) end) end
@@ -1020,6 +1396,287 @@ local function dunText()
 end
 
 getgenv().__SAPDBG.dunText = dunText
+
+-- ------------------------------------------------------------ good-card alerts tab + on-screen panel
+local rarNames = {}
+for r in pairs(PacksConfig_.RarityRank or {}) do rarNames[#rarNames + 1] = r end
+table.sort(rarNames, function(a, b) return (PacksConfig_.RarityRank[a] or 0) < (PacksConfig_.RarityRank[b] or 0) end)
+local packNameOpts, packNameOf = {}, {}
+do
+	local rows = {}
+	for name, cfg in pairs(PacksConfig_.Packs or {}) do
+		local okL, luck = pcall(PacksConfig_.GetDisplayLuck, cfg)
+		local c = CharacterConfig.Get(name)
+		rows[#rows + 1] = {name = name, luck = okL and tonumber(luck) or 0, rar = c and c.Rarity or "?"}
+	end
+	table.sort(rows, function(a, b) return a.luck > b.luck end)
+	for _, r in ipairs(rows) do
+		local lbl = ("%s · %s · x%s"):format(r.name, r.rar, comma(r.luck))
+		packNameOpts[#packNameOpts + 1] = lbl
+		packNameOf[lbl] = r.name
+	end
+end
+
+local AL = Tabs.Alerts:Section({Side = "Left"})
+AL:Header({Text = "แจ้งการ์ดดีบนจอ"})
+AL:Toggle({Name = "เปิดแจ้งเตือน", Default = e.alertOn, Callback = function(v) e.alertOn = v; sv(); ast.rescan() end}, "SAPAlertOn")
+sectionPreset(AL, "1. Luck ตั้งแต่", {0, 1000, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000, 10000000},
+	function(v) return v == 0 and "ไม่ใช้ Luck" or ("x" .. comma(v) .. " ขึ้นไป") end, e.alertLuck, "SAPAlertLuck",
+	function(v) e.alertLuck = v; ast.rescan() end)
+AL:Dropdown({Name = "2. หรือแรร์ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = rarNames,
+	Default = (function() local o = {} for _, r in ipairs(e.alertRars) do if table.find(rarNames, r) then o[#o + 1] = r end end return o end)(),
+	Callback = function(v) e.alertRars = picked(v); sv(); ast.rescan() end}, "SAPAlertRars")
+AL:Dropdown({Name = "3. หรือการ์ดตัวนี้ (ค้นหาได้)", Multi = true, Required = false, Search = true, Options = packNameOpts,
+	Default = (function() local o = {} for _, lbl in ipairs(packNameOpts) do if table.find(e.alertNames, packNameOf[lbl]) then o[#o + 1] = lbl end end return o end)(),
+	Callback = function(v)
+		local names = {}
+		for _, lbl in ipairs(picked(v)) do if packNameOf[lbl] then names[#names + 1] = packNameOf[lbl] end end
+		e.alertNames = names
+		sv()
+		ast.rescan()
+	end}, "SAPAlertNames")
+AL:Toggle({Name = "เสียงเตือนตอนมีตัวใหม่", Default = e.alertSound, Callback = function(v) e.alertSound = v; sv() end}, "SAPAlertSound")
+AL:Toggle({Name = "ไฮไลต์การ์ดบนแมพ", Default = e.alertEsp, Callback = function(v) e.alertEsp = v; sv(); ast.rescan() end}, "SAPAlertEsp")
+AL:Label({Text = "เข้าข้อไหนก็ขึ้น (Luck หรือ แรร์ หรือ ชื่อ) · Luck = เลข x บนป้ายการ์ด\nกล่องบนจอค้างไว้ตลอดจนการ์ดหาย · ลากย้ายได้ · ปุ่ม \"เก็บ\" = วิ่งไปขโมยแล้ววิ่งกลับฐาน"})
+
+local AR = Tabs.Alerts:Section({Side = "Right"})
+AR:Header({Text = "ประวัติ"})
+local alertLbl = AR:Label({Text = "-"})
+AR:Button({Name = "ล้างประวัติ", Callback = function() ast.log = {} end})
+
+-- on-screen panel: header + up to 6 rows (name · luck / rarity · stage · distance / [เก็บ]); hidden when alerts are off
+local PANEL_W, ROW_H, MAX_ROWS = 290, 44, 6
+local THAI_FONT = "rbxassetid://12187365364"   -- the menu's font: Gotham has no Thai glyphs
+local function thaiFont(obj, weight) pcall(function() obj.FontFace = Font.new(THAI_FONT, weight or Enum.FontWeight.Bold) end) end
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.AnchorPoint = Vector2.new(1, 0)
+panel.Position = UDim2.new(1, -12, 0, 60)
+panel.Size = UDim2.new(0, PANEL_W, 0, 30)
+panel.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
+panel.BackgroundTransparency = 0.12
+panel.Active = true
+panel.Visible = false
+panel.Parent = alertGui
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+local pStroke = Instance.new("UIStroke", panel)
+pStroke.Color = Color3.fromRGB(70, 70, 90)
+pStroke.Thickness = 1
+local function mkText(parent, size, pos, font, col, align)
+	local t = Instance.new("TextLabel")
+	t.BackgroundTransparency = 1
+	t.Size = size
+	t.Position = pos
+	t.Font = font
+	t.TextSize = 14
+	t.TextColor3 = col
+	t.TextXAlignment = align or Enum.TextXAlignment.Left
+	t.TextTruncate = Enum.TextTruncate.AtEnd
+	thaiFont(t, font == Enum.Font.Gotham and Enum.FontWeight.Regular or Enum.FontWeight.Bold)
+	t.Parent = parent
+	return t
+end
+local head = mkText(panel, UDim2.new(1, -44, 0, 30), UDim2.new(0, 10, 0, 0), Enum.Font.GothamBold, Color3.fromRGB(235, 235, 245))
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 28, 0, 22)
+minBtn.Position = UDim2.new(1, -34, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 52)
+minBtn.TextColor3 = Color3.new(1, 1, 1)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.Text = "–"
+minBtn.Parent = panel
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+local collapsed = false
+minBtn.MouseButton1Click:Connect(function() collapsed = not collapsed; minBtn.Text = collapsed and "+" or "–" end)
+do   -- drag by the header
+	local UIS = game:GetService("UserInputService")
+	local dragging, dragStart, startPos
+	panel.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if input.Position.Y - panel.AbsolutePosition.Y <= 30 then
+				dragging, dragStart, startPos = true, input.Position, panel.Position
+			end
+		end
+	end)
+	UIS.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+	UIS.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then dragging = false end
+	end)
+end
+local rows = {}
+for i = 1, MAX_ROWS do
+	local r = Instance.new("Frame")
+	r.BackgroundColor3 = Color3.fromRGB(28, 28, 38)
+	r.BackgroundTransparency = 0.1
+	r.Size = UDim2.new(1, -12, 0, ROW_H - 4)
+	r.Position = UDim2.new(0, 6, 0, 30 + (i - 1) * ROW_H)
+	r.Visible = false
+	r.Parent = panel
+	Instance.new("UICorner", r).CornerRadius = UDim.new(0, 6)
+	local bar = Instance.new("Frame")
+	bar.BorderSizePixel = 0
+	bar.Size = UDim2.new(0, 3, 1, -10)
+	bar.Position = UDim2.new(0, 4, 0, 5)
+	bar.Parent = r
+	local l1 = mkText(r, UDim2.new(1, -86, 0, 20), UDim2.new(0, 12, 0, 2), Enum.Font.GothamBold, Color3.new(1, 1, 1))
+	local l2 = mkText(r, UDim2.new(1, -86, 0, 16), UDim2.new(0, 12, 0, 21), Enum.Font.Gotham, Color3.fromRGB(175, 175, 190))
+	l2.TextSize = 12
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(0, 62, 0, 28)
+	b.Position = UDim2.new(1, -68, 0.5, -14)
+	b.BackgroundColor3 = Color3.fromRGB(46, 160, 90)
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 13
+	b.Text = "เก็บ"
+	thaiFont(b)
+	b.Parent = r
+	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+	local row = {frame = r, bar = bar, l1 = l1, l2 = l2, btn = b, info = nil}
+	b.MouseButton1Click:Connect(function()
+		if ast.trip then ast.cancel() return end
+		if row.info and row.info.model and row.info.model.Parent then collect(row.info.model, row.info) end
+	end)
+	rows[i] = row
+end
+local status = mkText(panel, UDim2.new(1, -20, 0, 20), UDim2.new(0, 10, 0, 0), Enum.Font.GothamMedium, Color3.fromRGB(255, 220, 120))
+status.TextSize = 12
+
+local lastSound = 0
+local function ring()
+	if not e.alertSound or os.clock() - lastSound < 1 then return end
+	lastSound = os.clock()
+	pcall(function()
+		local snd = Instance.new("Sound")
+		snd.SoundId = "rbxasset://sounds/electronicpingshort.wav"
+		snd.Volume = 1
+		snd.Parent = alertGui
+		snd:Play()
+		game:GetService("Debris"):AddItem(snd, 3)
+	end)
+end
+local lastMatches = {}
+local function refreshPanel()
+	if not e.alertOn then
+		panel.Visible = false
+		for m in pairs(ast.live) do clearEsp(m) end
+		lastMatches = {}
+		return
+	end
+	local list = scanMatches()
+	lastMatches = list
+	local present = {}
+	local fresh = 0
+	for _, info in ipairs(list) do
+		present[info.model] = true
+		addEsp(info.model, info)
+		if not ast.known[info.model] then
+			ast.known[info.model] = true
+			if ast.primed then
+				fresh += 1
+				ast.shown += 1
+				aLog(("เจอ %s · %s · x%s · %s"):format(info.name, info.rarity, comma(info.luck), info.stage))
+			end
+		end
+	end
+	ast.primed = true   -- what was already there when alerts were switched on shows, but does not ring
+	if fresh > 0 then ring() end
+	for m in pairs(ast.live) do if not present[m] then clearEsp(m) end end
+	for m in pairs(ast.known) do if not present[m] then ast.known[m] = nil end end
+
+	panel.Visible = true
+	head.Text = ("★ การ์ดดี %d ใบ%s"):format(#list, #list > MAX_ROWS and (" (โชว์ " .. MAX_ROWS .. ")") or "")
+	local shownRows = collapsed and 0 or math.min(#list, MAX_ROWS)
+	for i, row in ipairs(rows) do
+		local info = list[i]
+		if i <= shownRows and info then
+			row.info = info
+			row.frame.Visible = true
+			local col = rarColor(info.rarity)
+			row.bar.BackgroundColor3 = col
+			row.l1.TextColor3 = col
+			row.l1.Text = ("%s  x%s"):format(info.name, comma(info.luck))
+			row.l2.Text = ("%s · %s · %s studs"):format(info.rarity, info.stage, comma(info.dist))
+			local busy = ast.trip ~= nil
+			row.btn.Text = busy and "หยุด" or "เก็บ"
+			row.btn.BackgroundColor3 = busy and Color3.fromRGB(190, 70, 70) or Color3.fromRGB(46, 160, 90)
+		else
+			row.info = nil
+			row.frame.Visible = false
+		end
+	end
+	local h = 30 + shownRows * ROW_H
+	if ast.trip then
+		status.Visible = true
+		status.Position = UDim2.new(0, 10, 0, h)
+		status.Text = ("%s: %s"):format(ast.trip.name, ast.trip.step)
+		h += 22
+	elseif #list == 0 and not collapsed then
+		status.Visible = true
+		status.Position = UDim2.new(0, 10, 0, h)
+		status.Text = "ยังไม่มีการ์ดที่เข้าเงื่อนไขบนแมพ"
+		h += 22
+	else
+		status.Visible = false
+	end
+	panel.Size = UDim2.new(0, PANEL_W, 0, h + 4)
+end
+task.spawn(function()
+	-- real time: redraw the moment a pack lands or goes, and 4x a second for distances / trip status
+	local dirty = true
+	local c1 = CS:GetInstanceAddedSignal(PacksConfig_.SpawnedPackTag):Connect(function() dirty = true end)
+	local c2 = CS:GetInstanceRemovedSignal(PacksConfig_.SpawnedPackTag):Connect(function() dirty = true end)
+	local last = 0
+	while alive() do
+		if dirty or os.clock() - last >= 0.25 then
+			dirty = false
+			last = os.clock()
+			restoreCaps()
+			pcall(refreshPanel)
+		end
+		task.wait(0.05)
+	end
+	pcall(function() c1:Disconnect(); c2:Disconnect() end)
+	if ast.trip then ast.trip.cancel = true end
+	task.wait(0.2)
+	pcall(function() alertGui:Destroy() end)
+end)
+
+local function alertText()
+	local lines = {
+		("แจ้งเตือน: %s · เงื่อนไข: %s%s%s"):format(e.alertOn and "เปิด" or "ปิด",
+			e.alertLuck > 0 and ("Luck x" .. comma(e.alertLuck) .. "+") or "-",
+			#e.alertRars > 0 and (" · แรร์ " .. #e.alertRars .. " อัน") or "",
+			#e.alertNames > 0 and (" · ชื่อ " .. #e.alertNames .. " ตัว") or ""),
+		("บนแมพตอนนี้ %d ใบ · แจ้งตัวใหม่ไป %d ครั้ง"):format(#lastMatches, ast.shown),
+		#ast.log > 0 and table.concat(ast.log, "\n") or "-",
+	}
+	return table.concat(lines, "\n")
+end
+getgenv().__SAPDBG.alertText = alertText
+
+-- ------------------------------------------------------------ auto bat tab
+local BL = Tabs.Bat:Section({Side = "Left"})
+BL:Header({Text = "Auto ตี (ไม้ตีของเกม)"})
+BL:Toggle({Name = "ตีคนที่เข้าใกล้อัตโนมัติ", Default = e.batOn, Callback = function(v) e.batOn = v; sv() end}, "SAPBatOn")
+sectionPreset(BL, "ตีที่ไหน", {"any", "base"}, function(v) return v == "base" and "เฉพาะคนที่เข้ามาในฐานเรา" or "ทุกที่" end,
+	e.batWhere, "SAPBatWhere", function(v) e.batWhere = v end)
+BL:Toggle({Name = "ไม่ตีเพื่อน (Roblox friends)", Default = e.batSkipFriends, Callback = function(v) e.batSkipFriends = v; sv() end}, "SAPBatFriends")
+BL:Label({Text = "ระยะตามเกม: 11 studs · ตีทุก 0.8 วิ (เท่ากดเอง)\nถือของอื่นอยู่ จะสลับเป็นไม้ตีตอนมีคนเข้าใกล้ แล้วสลับกลับให้เมื่อไม่มีใครใน 2 วิ\nพักเองระหว่างปุ่ม \"เก็บ\" กำลังวิ่ง"})
+local BR = Tabs.Bat:Section({Side = "Right"})
+BR:Header({Text = "สถานะ"})
+local batLbl = BR:Label({Text = "-"})
+local function batText()
+	return ("%s\nตีไปแล้ว %d ครั้ง\n%s"):format(bst.status, bst.swings, #bst.log > 0 and table.concat(bst.log, "\n") or "-")
+end
+getgenv().__SAPDBG.batText = batText
+
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
 	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "SAPToggleUI")
@@ -1141,6 +1798,8 @@ task.spawn(function()
 		pcall(function() setText(sumLogLbl, #sst.log > 0 and table.concat(sst.log, "\n") or "-") end)
 		pcall(function() setText(dunLbl, dunText()) end)
 		pcall(function() setText(dunLogLbl, #dst.log > 0 and table.concat(dst.log, "\n") or "-") end)
+		pcall(function() setText(alertLbl, alertText()) end)
+		pcall(function() setText(batLbl, batText()) end)
 		task.wait(0.5)
 	end
 end)
