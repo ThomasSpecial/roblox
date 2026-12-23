@@ -739,18 +739,46 @@ end
 local GATE = Vector3.new(1235, 0, -364)
 local BASE_LANE = Vector3.new(1160, 0, -364)
 local function myPlot()
-	for _, p in ipairs(workspace:WaitForChild("Plots"):GetChildren()) do
-		if p:GetAttribute("PlotOwnerUserId") == plr.UserId and p:FindFirstChild("Primary") then return p end
+	-- ServerData "Plots" maps plot name -> owner UserId; the PlotOwnerUserId attribute sits on a child, not the folder
+	local plots = workspace:WaitForChild("Plots")
+	local map = ServerData and ServerData.Get("Plots")
+	if type(map) == "table" then
+		for name, uid in pairs(map) do
+			if tonumber(uid) == plr.UserId then
+				local p = plots:FindFirstChild(tostring(name))
+				if p and p:FindFirstChild("Primary") then return p end
+			end
+		end
+	end
+	for _, p in ipairs(plots:GetChildren()) do
+		for _, c in ipairs({p, p:FindFirstChild("Primary"), p:FindFirstChild("PlotModel")}) do
+			if c and tonumber(c:GetAttribute("PlotOwnerUserId")) == plr.UserId and p:FindFirstChild("Primary") then return p end
+		end
 	end
 end
 local function carrying()
 	local s = ServerData and ServerData.Get("Stealing")
 	return type(s) == "table" and s[tostring(plr.UserId)] ~= nil
 end
--- steering: Humanoid:Move on Stepped runs after the game's input handler and before physics, so it wins every frame
--- (this place has no PlayerScripts.PlayerModule to disable)
+-- steering: the game's ControlModule calls its moveFunction every frame with the keyboard vector (zero when idle).
+-- A second Humanoid:Move from us flips MoveDirection 0 <-> dir each frame, which restarts SpeedController's
+-- acceleration delay so the Speed stat never kicks in (stuck at 16). So while a trip runs we hand our direction to
+-- that same moveFunction call -- one Move per frame, exactly like holding W (verified: WalkSpeed jumps to the stat).
 local steerDir = nil
-local steerConn = RunService.Stepped:Connect(function()
+local ControlModule
+pcall(function() ControlModule = require(game:GetService("StarterPlayer").PlayerModule.ControlModule) end)
+-- the true original survives reloads in getgenv, so a reload never wraps an older copy's hook
+local origMove = ControlModule and (getgenv().__SAPOrigMove or ControlModule.moveFunction)
+local steerHook
+if origMove then
+	getgenv().__SAPOrigMove = origMove
+	steerHook = function(p, v, rel)
+		if steerDir then return origMove(p, steerDir, false) end
+		return origMove(p, v, rel)
+	end
+	ControlModule.moveFunction = steerHook
+end
+local steerConn = (not origMove) and RunService.RenderStepped:Connect(function()   -- fallback: 16 studs/s
 	if not steerDir then return end
 	local _, hum = myRoot()
 	if hum then hum:Move(steerDir, false) end
@@ -758,17 +786,59 @@ end)
 task.spawn(function()
 	while alive() do task.wait(1) end
 	steerDir = nil
-	pcall(function() steerConn:Disconnect() end)
+	if steerHook and ControlModule.moveFunction == steerHook then ControlModule.moveFunction = origMove end
+	if steerConn then pcall(function() steerConn:Disconnect() end) end
 end)
-local function walkTo(target, stopDist, trip)
+-- stage guards: every stage has an Enemy patrolling an EnemyWalkArea strip that spans the whole corridor (z -433..-295);
+-- it runs at you and a hit ragdolls you for 2 s with 110 studs/s knockback (PacksConfig.EnemyAttack). A player dodges
+-- by crossing each strip on the side of the corridor away from the guard, so the trip does the same.
+local LANE_NEAR, LANE_FAR = -308, -420   -- corridor edges with a little margin (centre -364)
+local function guardStrips()
+	local list = {}
+	for _, st in ipairs(workspace.Game.Packs:GetChildren()) do
+		local area = st:FindFirstChild("EnemyWalkArea")
+		if area and area:IsA("BasePart") and area.Position.Y > -500 then
+			local guards = {}
+			for _, c in ipairs(st:GetChildren()) do if c.Name == "Enemy" and c:IsA("Model") then guards[#guards + 1] = c end end
+			list[#list + 1] = {x = area.Position.X, half = area.Size.X / 2, guards = guards}
+		end
+	end
+	return list
+end
+local function dodgePoint(root, tp, strips)
+	local x, dirX = root.Position.X, (tp.X >= root.Position.X) and 1 or -1
+	local best, bestAhead
+	for _, s in ipairs(strips) do
+		local nearEdge, farEdge = s.x - dirX * s.half, s.x + dirX * s.half
+		local ahead = (nearEdge - x) * dirX
+		local farAhead = (farEdge - x) * dirX
+		local targetPast = (tp.X - farEdge) * dirX > 0
+		-- strip still in front (or we are inside it) and the target lies beyond it
+		if farAhead > 0 and ahead < 140 and targetPast and (not bestAhead or ahead < bestAhead) then best, bestAhead = s, ahead end
+	end
+	if not best then return nil end
+	local gz = -364
+	for _, g in ipairs(best.guards) do
+		local ok, gp = pcall(function() return g:GetPivot().Position end)
+		if ok then gz = gp.Z break end
+	end
+	local lane = gz > -364 and LANE_FAR or LANE_NEAR
+	return Vector3.new(best.x + dirX * (best.half + 18), 0, lane)
+end
+local function ragdolled(hum)
+	local ch = hum.Parent
+	return hum.WalkSpeed <= 0 or hum.PlatformStand or (ch and ch:GetAttribute("Ragdolled"))
+end
+local function walkTo(target, stopDist, trip, waypoint)
 	local root, hum = myRoot()
 	if not root or not hum then return false, "ไม่มีตัวละคร" end
+	trip.fullSpeed = math.max(trip.fullSpeed or 0, hum.WalkSpeed)
+	if hum.WalkSpeed > 0 and hum.WalkSpeed < trip.fullSpeed then hum.WalkSpeed = trip.fullSpeed end   -- undo our own braking
 	local lastPos, lastMove, jumps, moved = root.Position, os.clock(), 0, false
 	local t0 = os.clock()
+	local strips = guardStrips()
 	local function stop(ok, why)
 		steerDir = nil
-		local _, h = myRoot()
-		if h then pcall(function() h:Move(Vector3.zero, false) end) end
 		return ok, why
 	end
 	while true do
@@ -778,19 +848,42 @@ local function walkTo(target, stopDist, trip)
 		local tp = type(target) == "function" and target() or target
 		if not tp then return stop(false, "การ์ดหายไปแล้ว") end
 		local flat = Vector3.new(tp.X - root.Position.X, 0, tp.Z - root.Position.Z)
-		if flat.Magnitude <= stopDist then break end
-		steerDir = flat.Unit
-		if (root.Position - lastPos).Magnitude > 2 then
-			lastPos, lastMove, moved = root.Position, os.clock(), true
-		elseif not moved and os.clock() - t0 > 2 then
-			return stop(false, "ตัวละครขยับไม่ได้ (ปิดหน้าต่างในเกมก่อน)")
-		elseif os.clock() - lastMove > 0.8 then   -- blocked by a ledge: hop like a player would
-			hum.Jump = true
-			jumps += 1
+		local dist = flat.Magnitude
+		if dist <= stopDist then break end
+		if ragdolled(hum) then   -- knocked down: nothing to steer until the game gives the legs back
+			trip.hit = (trip.hit or 0) + (trip.down and 0 or 1)
+			trip.down = true
 			lastMove = os.clock()
-			if jumps > 12 then return stop(false, "ติดสิ่งกีดขวาง") end
+			steerDir = Vector3.zero
+		else
+			trip.down = false
+			local aim = dodgePoint(root, tp, strips)
+			if aim then
+				local d = Vector3.new(aim.X - root.Position.X, 0, aim.Z - root.Position.Z)
+				steerDir = d.Magnitude > 1 and d.Unit or flat.Unit
+			elseif waypoint then
+				steerDir = flat.Unit
+				if hum.WalkSpeed > 0 then trip.fullSpeed = math.max(trip.fullSpeed, hum.WalkSpeed) end
+			else
+				if hum.WalkSpeed > 0 then trip.fullSpeed = math.max(trip.fullSpeed, hum.WalkSpeed) end
+				-- at 372 studs/s the humanoid cannot turn tight and orbits the point; near it, walk slower (only ever
+				-- lower than the game's speed -- SpeedController sets it back on the next start)
+				steerDir = flat.Unit
+				local want = math.clamp(dist * 2.5, 24, 372)
+				if hum.WalkSpeed > want then hum.WalkSpeed = want end
+			end
+			if (root.Position - lastPos).Magnitude > 2 then
+				lastPos, lastMove, moved = root.Position, os.clock(), true
+			elseif not moved and os.clock() - t0 > 2 then
+				return stop(false, "ตัวละครขยับไม่ได้ (ปิดหน้าต่างในเกมก่อน)")
+			elseif os.clock() - lastMove > 0.8 then   -- blocked by a ledge: hop like a player would
+				hum.Jump = true
+				jumps += 1
+				lastMove = os.clock()
+				if jumps > 12 then return stop(false, "ติดสิ่งกีดขวาง") end
+			end
 		end
-		if os.clock() - t0 > 120 then return stop(false, "ใช้เวลานานเกิน") end
+		if os.clock() - t0 > 150 then return stop(false, "ใช้เวลานานเกิน") end
 		task.wait()
 	end
 	return stop(true)
@@ -821,8 +914,8 @@ local function collect(m, info)
 		local root = myRoot()
 		if not root then return finish("ไม่มีตัวละคร") end
 		if root.Position.X < GATE.X - 5 then
-			walkTo(BASE_LANE, 4, trip)
-			local ok, why = walkTo(GATE, 4, trip)
+			walkTo(BASE_LANE, 12, trip, true)
+			local ok, why = walkTo(GATE, 12, trip, true)
 			if not ok then return finish(why) end
 		end
 		local ok, why = walkTo(function() return m.Parent and packPos(m) end, 5, trip)
@@ -846,8 +939,8 @@ local function collect(m, info)
 		trip.step = "ถือการ์ด กำลังกลับฐาน"
 		local plot = myPlot()
 		if not plot then return finish("หาฐานตัวเองไม่เจอ") end
-		ok, why = walkTo(GATE, 4, trip)
-		if ok then ok, why = walkTo(BASE_LANE, 4, trip) end
+		ok, why = walkTo(GATE, 12, trip, true)
+		if ok then ok, why = walkTo(BASE_LANE, 12, trip, true) end
 		if ok then ok, why = walkTo(Vector3.new(plot.Primary.Position.X + 15, 0, plot.Primary.Position.Z), 4, trip) end
 		if not ok then return finish("กลับฐานไม่ถึง: " .. tostring(why)) end
 		local t2 = os.clock()
@@ -861,6 +954,8 @@ local function collect(m, info)
 	end)
 end
 ast.collect = collect
+ast.walkTo = walkTo
+ast.steer = function() return steerDir end
 ast.cancel = function() if ast.trip then ast.trip.cancel = true end end
 
 -- ------------------------------------------------- map highlights
