@@ -845,7 +845,8 @@ local function walkTo(target, stopDist, trip, waypoint)
 		if trip.cancel then return stop(false, "ยกเลิก") end
 		root, hum = myRoot()
 		if not root or not hum or hum.Health <= 0 then return stop(false, "ตัวละครตาย") end
-		local tp = type(target) == "function" and target() or target
+		local tp
+		if type(target) == "function" then tp = target() else tp = target end
 		if not tp then return stop(false, "การ์ดหายไปแล้ว") end
 		local flat = Vector3.new(tp.X - root.Position.X, 0, tp.Z - root.Position.Z)
 		local dist = flat.Magnitude
@@ -988,6 +989,7 @@ local function clearEsp(m)
 end
 local function addEsp(m, info)
 	if not e.alertEsp or ast.live[m] then return end
+	restoreCaps()
 	local col = rarColor(info.rarity)
 	local h = Instance.new("Highlight")
 	h.Adornee = m
@@ -1492,6 +1494,8 @@ end
 
 getgenv().__SAPDBG.dunText = dunText
 
+local alertLbl, alertText, batLbl, batText
+local uiOk, uiErr = pcall(function()
 -- ------------------------------------------------------------ good-card alerts tab + on-screen panel
 local rarNames = {}
 for r in pairs(PacksConfig_.RarityRank or {}) do rarNames[#rarNames + 1] = r end
@@ -1512,6 +1516,7 @@ do
 	end
 end
 
+restoreCaps()
 local AL = Tabs.Alerts:Section({Side = "Left"})
 AL:Header({Text = "แจ้งการ์ดดีบนจอ"})
 AL:Toggle({Name = "เปิดแจ้งเตือน", Default = e.alertOn, Callback = function(v) e.alertOn = v; sv(); ast.rescan() end}, "SAPAlertOn")
@@ -1536,10 +1541,11 @@ AL:Label({Text = "เข้าข้อไหนก็ขึ้น (Luck หร�
 
 local AR = Tabs.Alerts:Section({Side = "Right"})
 AR:Header({Text = "ประวัติ"})
-local alertLbl = AR:Label({Text = "-"})
+alertLbl = AR:Label({Text = "-"})
 AR:Button({Name = "ล้างประวัติ", Callback = function() ast.log = {} end})
 
 -- on-screen panel: header + up to 6 rows (name · luck / rarity · stage · distance / [เก็บ]); hidden when alerts are off
+restoreCaps()
 local PANEL_W, ROW_H, MAX_ROWS = 290, 44, 6
 local THAI_FONT = "rbxassetid://12187365364"   -- the menu's font: Gotham has no Thai glyphs
 local function thaiFont(obj, weight) pcall(function() obj.FontFace = Font.new(THAI_FONT, weight or Enum.FontWeight.Bold) end) end
@@ -1685,6 +1691,7 @@ local function refreshPanel()
 	for m in pairs(ast.live) do if not present[m] then clearEsp(m) end end
 	for m in pairs(ast.known) do if not present[m] then ast.known[m] = nil end end
 
+	restoreCaps()
 	panel.Visible = true
 	head.Text = ("★ การ์ดดี %d ใบ%s"):format(#list, #list > MAX_ROWS and (" (โชว์ " .. MAX_ROWS .. ")") or "")
 	local shownRows = collapsed and 0 or math.min(#list, MAX_ROWS)
@@ -1743,7 +1750,7 @@ task.spawn(function()
 	pcall(function() alertGui:Destroy() end)
 end)
 
-local function alertText()
+alertText = function()
 	local lines = {
 		("แจ้งเตือน: %s · เงื่อนไข: %s%s%s"):format(e.alertOn and "เปิด" or "ปิด",
 			e.alertLuck > 0 and ("Luck x" .. comma(e.alertLuck) .. "+") or "-",
@@ -1757,6 +1764,7 @@ end
 getgenv().__SAPDBG.alertText = alertText
 
 -- ------------------------------------------------------------ auto bat tab
+restoreCaps()
 local BL = Tabs.Bat:Section({Side = "Left"})
 BL:Header({Text = "Auto ตี (ไม้ตีของเกม)"})
 BL:Toggle({Name = "ตีคนที่เข้าใกล้อัตโนมัติ", Default = e.batOn, Callback = function(v) e.batOn = v; sv() end}, "SAPBatOn")
@@ -1766,11 +1774,15 @@ BL:Toggle({Name = "ไม่ตีเพื่อน (Roblox friends)", Default 
 BL:Label({Text = "ระยะตามเกม: 11 studs · ตีทุก 0.8 วิ (เท่ากดเอง)\nถือของอื่นอยู่ จะสลับเป็นไม้ตีตอนมีคนเข้าใกล้ แล้วสลับกลับให้เมื่อไม่มีใครใน 2 วิ\nพักเองระหว่างปุ่ม \"เก็บ\" กำลังวิ่ง"})
 local BR = Tabs.Bat:Section({Side = "Right"})
 BR:Header({Text = "สถานะ"})
-local batLbl = BR:Label({Text = "-"})
-local function batText()
+batLbl = BR:Label({Text = "-"})
+batText = function()
 	return ("%s\nตีไปแล้ว %d ครั้ง\n%s"):format(bst.status, bst.swings, #bst.log > 0 and table.concat(bst.log, "\n") or "-")
 end
 getgenv().__SAPDBG.batText = batText
+end)
+if not uiOk then warn("[SAP] card-alert / Auto Bat UI failed: " .. tostring(uiErr)) end
+restoreCaps()
+
 
 local S = Tabs.Settings:Section({Side = "Left"})
 S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
