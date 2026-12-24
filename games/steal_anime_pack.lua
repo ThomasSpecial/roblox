@@ -692,24 +692,48 @@ end)
 -- sent when that whole batch also fits inside the part of cash the user allows; otherwise single levels.
 local LuckMachineConfig
 pcall(function() LuckMachineConfig = require(Shared.Configs.LuckMachineConfig) end)
-local lst = {status = "ปิดอยู่", ups = 0, levels = 0, spent = 0, err = "-"}
+local lst = {status = "ปิดอยู่", ups = 0, levels = 0, spent = 0, err = "-", recent = {}}
 getgenv().__SAPDBG.lst = lst
 local function luckRemoteReady()
 	local f = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
 	return LuckMachineConfig and f and f:FindFirstChild(LuckMachineConfig.Remote.Namespace) ~= nil
 end
+-- Reserve = a fixed cash floor, taken when Auto is switched on (or the % is changed): floor = cash * keep%.
+-- (A % of *current* cash re-checked before every press is no floor at all: each press may spend 1% of what is left,
+-- which drained 3.5e35 -> 9e31 in seconds on 2026-12-24.) PlayerData Cash refreshes about once a second while
+-- presses go out ~8/s, so every press sent in the last 2.5 s is subtracted from it again before checking the floor.
+local function luckCash()
+	local cash = tonumber(PlayerData.Get("Cash")) or 0
+	local now, pending = os.clock(), 0
+	for i = #lst.recent, 1, -1 do
+		local r = lst.recent[i]
+		if now - r[1] > 2.5 then table.remove(lst.recent, i) else pending += r[2] end
+	end
+	return cash - pending, cash
+end
+function lst.setFloor()
+	local cash = tonumber(PlayerData.Get("Cash")) or 0
+	lst.floor = cash * math.clamp(tonumber(e.luckKeepPct) or 0, 0, 99) / 100
+end
 local function luckPlan()
 	local lv = LuckMachineConfig.NormalizeLevel(plr:GetAttribute(LuckMachineConfig.Attribute))
-	local cash = tonumber(PlayerData.Get("Cash")) or 0
-	local budget = cash * (1 - math.clamp(tonumber(e.luckKeepPct) or 0, 0, 99) / 100)
+	if lst.lastLevel and lv < lst.lastLevel - 20000 then lst.lastLevel = nil end   -- level was reset
+	if lst.lastLevel and lst.lastLevel > lv then lv = lst.lastLevel end
+	if not lst.floor then lst.setFloor() end
+	local est = luckCash()
+	local spare = est - lst.floor
 	local price = LuckMachineConfig.GetPrice(lv)
 	local cap = tonumber(e.luckMaxLevel) or 0
 	if cap > 0 and lv >= cap then return nil, lv, price, ("ถึงเลเวลที่ตั้งไว้แล้ว (%s)"):format(comma(cap)) end
-	if price > budget then
-		return nil, lv, price, ("เงินไม่พอ: เลเวลถัดไป %s · ใช้ได้ %s (กันไว้ %d%%)"):format(short(price), short(budget), e.luckKeepPct)
+	if price > spare then
+		return nil, lv, price, ("รอเงิน: เลเวลถัดไป %s · เกินเงินที่กันไว้ %s"):format(short(price), short(math.max(0, spare)))
 	end
-	local nAll, costAll = LuckMachineConfig.GetMaxPurchase(lv, cash)
-	if costAll <= budget and (cap <= 0 or lv + nAll <= cap) then return "Max", lv, price, nil, nAll, costAll end
+	-- Max only when a FULL batch (MaxPerPurchase levels) fits above the floor: the server spends with the real cash,
+	-- so a partial batch could buy more than planned, a full batch never can
+	local nFit, costFit = LuckMachineConfig.GetMaxPurchase(lv, spare)
+	if nFit >= LuckMachineConfig.MaxPerPurchase and (cap <= 0 or lv + nFit <= cap) then
+		return "Max", lv, price, nil, nFit, costFit
+	end
 	return "One", lv, price, nil, 1, price
 end
 task.spawn(function()
@@ -731,10 +755,9 @@ task.spawn(function()
 			if now >= nextFire and now >= holdUntil and inflight < 4 then
 				local ok, err = pcall(function()
 					local mode, lv, price, why, n, cost = luckPlan()
-					if lst.lastLevel and lv < lst.lastLevel - 20000 then lst.lastLevel = nil end   -- level was reset
-					if lst.lastLevel and lst.lastLevel > lv then lv = lst.lastLevel end
 					if not mode then lst.status = why holdUntil = now + 1 return end
 					nextFire = now + lst.gap
+					table.insert(lst.recent, {now, cost})
 					inflight += 1
 					task.spawn(function()
 						local okI, res = pcall(function()
@@ -775,6 +798,7 @@ local function luckText()
 		("Opening Luck: เลเวล %s · Luck %s · ราคาเลเวลถัดไป %s"):format(comma(lv),
 			LuckMachineConfig.FormatLuck(LuckMachineConfig.GetDisplayLuck(lv)), short(LuckMachineConfig.GetPrice(lv))),
 		("Auto Upgrade Luck: %s · %s"):format(e.luckOn and "เปิด" or "ปิด", lst.status),
+		("เงิน %s · เส้นกันเงิน %s (%d%%)"):format(short(tonumber(PlayerData.Get("Cash")) or 0), lst.floor and short(lst.floor) or "-", e.luckKeepPct),
 		("รอบนี้: อัป %s เลเวล · ใช้เงิน %s"):format(comma(lst.levels), short(lst.spent)),
 	}, "\n")
 end
@@ -1566,14 +1590,14 @@ DL:Toggle({Name = "Auto Rebirth (Speed ถึงเมื่อไหร่ Rebi
 DL:Label({Text = "Rebirth ใช้ Speed ตามที่เกมกำหนด (ไม่ใช้ Gems/เงิน)\nเกมจะรีเซ็ตตามกติกา Rebirth ของเกม"})
 DL:Header({Text = "Auto Upgrade Opening Luck"})
 lst.toggle = DL:Toggle({Name = "Auto Upgrade Opening Luck (ใช้เงิน)", Default = false,
-	Callback = function(v) e.luckOn = v; sv() end}, "SAPLuckOn")
+	Callback = function(v) e.luckOn = v; if v then lst.setFloor() end; sv() end}, "SAPLuckOn")
 sectionPreset(DL, "กันเงินไว้ (ไม่เอามาอัป)", {0, 25, 50, 75, 90, 99},
 	function(v) return v == 0 and "ไม่กัน (ใช้หมด)" or v .. "% ของเงินที่มี" end, e.luckKeepPct, "SAPLuckKeep",
-	function(v) e.luckKeepPct = v end)
+	function(v) e.luckKeepPct = v; lst.setFloor() end)
 sectionPreset(DL, "หยุดที่เลเวล", {0, 1500000, 2000000, 3000000, 5000000, 10000000},
 	function(v) return v == 0 and "ไม่จำกัด" or comma(v) end, e.luckMaxLevel, "SAPLuckMax",
 	function(v) e.luckMaxLevel = v end)
-DL:Label({Text = "กดปุ่มบนบอร์ด Opening Luck ที่ฐานให้ (เหมือนกดเอง ไม่ต้องเดินไป)\nเงินพอซื้อ 1000 เลเวลในงบ → กด Max · ไม่พอ → อัปทีละเลเวล\nเปิดใหม่ทุกครั้งที่รันสคริปต์ (ไม่เปิดเองตอนโหลด)"})
+DL:Label({Text = "กดปุ่มบนบอร์ด Opening Luck ที่ฐานให้ (เหมือนกดเอง ไม่ต้องเดินไป)\nกันเงิน = เส้นเงินขั้นต่ำ จำค่าตอนกดเปิด (เงินตอนนั้น x %) ไม่ใช้ต่ำกว่าเส้นนี้\nเหนือเส้นพอซื้อ 1000 เลเวล → Max · ไม่พอ → ทีละเลเวล · ไม่กัน = Max ด้วยเงินทั้งหมด\nเปิดใหม่ทุกครั้งที่รันสคริปต์ (ไม่เปิดเองตอนโหลด)"})
 
 local DR = Tabs.Dungeon:Section({Side = "Right"})
 DR:Header({Text = "สถานะ"})
