@@ -61,12 +61,14 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
 	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false,
 	alertOn = false, alertLuck = 1000000, alertRars = {}, alertNames = {}, alertSound = true, alertEsp = true,
-	batOn = false, batWhere = "any", batSkipFriends = true}
+	batOn = false, batWhere = "any", batSkipFriends = true,
+	luckOn = false, luckKeepPct = 50, luckMaxLevel = 0}
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
 e.on = false   -- spends gems: never resume on load
 e.sumOn = false   -- spends shards: never resume on load
+e.luckOn = false  -- spends cash: never resume on load
 local function sv()
 	pcall(function()
 		if makefolder and not isfolder("StealAnimePack") then makefolder("StealAnimePack") end
@@ -684,6 +686,77 @@ task.spawn(function()
 	end
 end)
 
+-- Opening Luck board (LuckMachineConfig, "Hatch Luck" in code): level = player attribute HatchLuckLevel, price per level
+-- LuckMachineConfig.GetPrice(level), bought with Cash through Remotes LuckMachine.Upgrade:Invoke("One"|"Max") - the
+-- same calls as the board's two buttons. "Max" buys up to MaxPerPurchase (1000) levels with ALL cash, so it is only
+-- sent when that whole batch also fits inside the part of cash the user allows; otherwise single levels.
+local LuckMachineConfig
+pcall(function() LuckMachineConfig = require(Shared.Configs.LuckMachineConfig) end)
+local lst = {status = "ปิดอยู่", ups = 0, levels = 0, spent = 0, err = "-"}
+getgenv().__SAPDBG.lst = lst
+local function luckRemoteReady()
+	local f = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+	return LuckMachineConfig and f and f:FindFirstChild(LuckMachineConfig.Remote.Namespace) ~= nil
+end
+local function luckPlan()
+	local lv = LuckMachineConfig.NormalizeLevel(plr:GetAttribute(LuckMachineConfig.Attribute))
+	local cash = tonumber(PlayerData.Get("Cash")) or 0
+	local budget = cash * (1 - math.clamp(tonumber(e.luckKeepPct) or 0, 0, 99) / 100)
+	local price = LuckMachineConfig.GetPrice(lv)
+	local cap = tonumber(e.luckMaxLevel) or 0
+	if cap > 0 and lv >= cap then return nil, lv, price, ("ถึงเลเวลที่ตั้งไว้แล้ว (%s)"):format(comma(cap)) end
+	if price > budget then
+		return nil, lv, price, ("เงินไม่พอ: เลเวลถัดไป %s · ใช้ได้ %s (กันไว้ %d%%)"):format(short(price), short(budget), e.luckKeepPct)
+	end
+	local nAll, costAll = LuckMachineConfig.GetMaxPurchase(lv, cash)
+	if costAll <= budget and (cap <= 0 or lv + nAll <= cap) then return "Max", lv, price, nil, nAll, costAll end
+	return "One", lv, price, nil, 1, price
+end
+task.spawn(function()
+	while alive() do
+		local wait = 1
+		if not e.luckOn then
+			lst.status = "ปิดอยู่"
+		elseif not luckRemoteReady() then
+			lst.status = "ไม่มีบอร์ด Opening Luck ในแมพนี้ (อยู่ที่ฐานในล็อบบี้)"
+		else
+			local ok, err = pcall(function()
+				local mode, lv, price, why, n, cost = luckPlan()
+				if not mode then lst.status = why return end
+				local res = Remotes.Get(LuckMachineConfig.Remote.Namespace, LuckMachineConfig.Remote.Upgrade):Invoke(mode)
+				local after = LuckMachineConfig.NormalizeLevel(plr:GetAttribute(LuckMachineConfig.Attribute))
+				if type(res) == "table" and res.Success then
+					local got = after > lv and after - lv or n
+					lst.ups += 1
+					lst.levels += got
+					lst.spent += cost
+					lst.status = ("อัปแล้ว %s → %s (Luck %s)"):format(comma(lv), comma(lv + got),
+						LuckMachineConfig.FormatLuck(LuckMachineConfig.GetDisplayLuck(lv + got)))
+					wait = (tonumber(LuckMachineConfig.RateLimitSeconds) or 0.12) + 0.08
+				else
+					lst.err = tostring(type(res) == "table" and (res.Message or res.Reason or res.Error) or res)
+					lst.status = "เกมไม่ให้อัป: " .. lst.err
+					dLog("Opening Luck ไม่ผ่าน: " .. lst.err)
+					wait = 3
+				end
+			end)
+			if not ok then lst.err = tostring(err); lst.status = "Error: " .. lst.err; wait = 3 end
+		end
+		task.wait(wait)
+	end
+end)
+local function luckText()
+	if not LuckMachineConfig then return "เกมไม่มีระบบ Opening Luck" end
+	local lv = LuckMachineConfig.NormalizeLevel(plr:GetAttribute(LuckMachineConfig.Attribute))
+	return table.concat({
+		("Opening Luck: เลเวล %s · Luck %s · ราคาเลเวลถัดไป %s"):format(comma(lv),
+			LuckMachineConfig.FormatLuck(LuckMachineConfig.GetDisplayLuck(lv)), short(LuckMachineConfig.GetPrice(lv))),
+		("Auto Upgrade Luck: %s · %s"):format(e.luckOn and "เปิด" or "ปิด", lst.status),
+		("รอบนี้: อัป %s เลเวล · ใช้เงิน %s"):format(comma(lst.levels), short(lst.spent)),
+	}, "\n")
+end
+getgenv().__SAPDBG.luckText = luckText
+
 
 -- ================================================================== good-card alerts
 -- Packs lying on the map carry the CollectionService tag PacksConfig.SpawnedPackTag; the model is named after the pack
@@ -1166,7 +1239,7 @@ local TG = Win:TabGroup()
 local Tabs = {
 	Grade = TG:Tab({Name = "Auto Grade", Image = "rbxassetid://10723346959"}),
 	Summon = TG:Tab({Name = "Auto Summon", Image = "rbxassetid://10709769841"}),
-	Dungeon = TG:Tab({Name = "ดัน / Rebirth", Image = "rbxassetid://10723407389"}),
+	Dungeon = TG:Tab({Name = "ดัน / Rebirth / Luck", Image = "rbxassetid://10723407389"}),
 	Alerts = TG:Tab({Name = "แจ้งการ์ด", Image = "rbxassetid://10723356507"}),
 	Bat = TG:Tab({Name = "Auto ตี", Image = "rbxassetid://10734975486"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
@@ -1468,6 +1541,16 @@ DL:Header({Text = "Auto Rebirth"})
 DL:Toggle({Name = "Auto Rebirth (Speed ถึงเมื่อไหร่ Rebirth ทันที)", Default = e.autoRebirth,
 	Callback = function(v) e.autoRebirth = v; sv() end}, "SAPAutoRebirth")
 DL:Label({Text = "Rebirth ใช้ Speed ตามที่เกมกำหนด (ไม่ใช้ Gems/เงิน)\nเกมจะรีเซ็ตตามกติกา Rebirth ของเกม"})
+DL:Header({Text = "Auto Upgrade Opening Luck"})
+DL:Toggle({Name = "Auto Upgrade Opening Luck (ใช้เงิน)", Default = false,
+	Callback = function(v) e.luckOn = v; sv() end}, "SAPLuckOn")
+sectionPreset(DL, "กันเงินไว้ (ไม่เอามาอัป)", {0, 25, 50, 75, 90, 99},
+	function(v) return v == 0 and "ไม่กัน (ใช้หมด)" or v .. "% ของเงินที่มี" end, e.luckKeepPct, "SAPLuckKeep",
+	function(v) e.luckKeepPct = v end)
+sectionPreset(DL, "หยุดที่เลเวล", {0, 1500000, 2000000, 3000000, 5000000, 10000000},
+	function(v) return v == 0 and "ไม่จำกัด" or comma(v) end, e.luckMaxLevel, "SAPLuckMax",
+	function(v) e.luckMaxLevel = v end)
+DL:Label({Text = "กดปุ่มบนบอร์ด Opening Luck ที่ฐานให้ (เหมือนกดเอง ไม่ต้องเดินไป)\nเงินพอซื้อ 1000 เลเวลในงบ → กด Max · ไม่พอ → อัปทีละเลเวล\nเปิดใหม่ทุกครั้งที่รันสคริปต์ (ไม่เปิดเองตอนโหลด)"})
 
 local DR = Tabs.Dungeon:Section({Side = "Right"})
 DR:Header({Text = "สถานะ"})
@@ -1489,6 +1572,7 @@ local function dunText()
 			SettingsUtils and (SettingsUtils.Get("DungeonNoCutscenes") == true and "เปิด" or "ปิด") or "-"),
 		dst.rebirthStatus,
 		("Auto Rebirth: %s · Rebirth ไป %d ครั้งรอบนี้"):format(e.autoRebirth and "เปิด" or "ปิด", dst.rebirths),
+		luckText(),
 	}, "\n")
 end
 
