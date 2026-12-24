@@ -713,36 +713,59 @@ local function luckPlan()
 	return "One", lv, price, nil, 1, price
 end
 task.spawn(function()
+	-- Fastest the server allows: it answers in ~60 ms and only refuses ("BUSY") requests closer than RateLimitSeconds
+	-- (0.12 s) to the previous one (measured 2026-12-24), so requests go out on that clock without waiting for the
+	-- reply. Each reply carries the new Level, which keeps the budget check ahead of the lagging attribute.
+	local minGap = (tonumber(LuckMachineConfig and LuckMachineConfig.RateLimitSeconds) or 0.12) + 0.001
+	lst.gap = minGap + 0.01   -- self-tunes: BUSY widens it, clean replies narrow it back toward the limit
+	local nextFire, holdUntil, inflight = 0, 0, 0
 	while alive() do
-		local wait = 1
 		if not e.luckOn then
 			lst.status = "ปิดอยู่"
+			task.wait(0.5)
 		elseif not luckRemoteReady() then
 			lst.status = "ไม่มีบอร์ด Opening Luck ในแมพนี้ (อยู่ที่ฐานในล็อบบี้)"
+			task.wait(1)
 		else
-			local ok, err = pcall(function()
-				local mode, lv, price, why, n, cost = luckPlan()
-				if not mode then lst.status = why return end
-				local res = Remotes.Get(LuckMachineConfig.Remote.Namespace, LuckMachineConfig.Remote.Upgrade):Invoke(mode)
-				local after = LuckMachineConfig.NormalizeLevel(plr:GetAttribute(LuckMachineConfig.Attribute))
-				if type(res) == "table" and res.Success then
-					local got = after > lv and after - lv or n
-					lst.ups += 1
-					lst.levels += got
-					lst.spent += cost
-					lst.status = ("อัปแล้ว %s → %s (Luck %s)"):format(comma(lv), comma(lv + got),
-						LuckMachineConfig.FormatLuck(LuckMachineConfig.GetDisplayLuck(lv + got)))
-					wait = (tonumber(LuckMachineConfig.RateLimitSeconds) or 0.12) + 0.08
-				else
-					lst.err = tostring(type(res) == "table" and (res.Message or res.Reason or res.Error) or res)
-					lst.status = "เกมไม่ให้อัป: " .. lst.err
-					dLog("Opening Luck ไม่ผ่าน: " .. lst.err)
-					wait = 3
-				end
-			end)
-			if not ok then lst.err = tostring(err); lst.status = "Error: " .. lst.err; wait = 3 end
+			local now = os.clock()
+			if now >= nextFire and now >= holdUntil and inflight < 4 then
+				local ok, err = pcall(function()
+					local mode, lv, price, why, n, cost = luckPlan()
+					if lst.lastLevel and lv < lst.lastLevel - 20000 then lst.lastLevel = nil end   -- level was reset
+					if lst.lastLevel and lst.lastLevel > lv then lv = lst.lastLevel end
+					if not mode then lst.status = why holdUntil = now + 1 return end
+					nextFire = now + lst.gap
+					inflight += 1
+					task.spawn(function()
+						local okI, res = pcall(function()
+							return Remotes.Get(LuckMachineConfig.Remote.Namespace, LuckMachineConfig.Remote.Upgrade):Invoke(mode)
+						end)
+						inflight -= 1
+						if okI and type(res) == "table" and res.Success then
+							local newLv = tonumber(res.Level) or (lv + n)
+							local got = math.max(0, newLv - (lst.lastLevel or lv))
+							lst.lastLevel = math.max(lst.lastLevel or 0, newLv)
+							lst.ups += 1
+							lst.gap = math.max(minGap, lst.gap - 0.0005)
+							lst.levels += got
+							lst.spent += cost
+							lst.status = ("อัปแล้ว → %s (Luck %s) · ยิง %s ครั้ง/วิ"):format(comma(lst.lastLevel),
+								LuckMachineConfig.FormatLuck(LuckMachineConfig.GetDisplayLuck(lst.lastLevel)), ("%.1f"):format(1 / lst.gap))
+						elseif okI and type(res) == "table" and tostring(res.Message or res.Reason or res.Error) == "BUSY" then
+							lst.busy = (lst.busy or 0) + 1
+							lst.gap = math.min(0.25, lst.gap + 0.004)
+						else
+							lst.err = tostring(okI and type(res) == "table" and (res.Message or res.Reason or res.Error) or res)
+							lst.status = "เกมไม่ให้อัป: " .. lst.err
+							dLog("Opening Luck ไม่ผ่าน: " .. lst.err)
+							holdUntil = os.clock() + 3
+						end
+					end)
+				end)
+				if not ok then lst.err = tostring(err); lst.status = "Error: " .. lst.err; holdUntil = now + 3 end
+			end
+			task.wait()
 		end
-		task.wait(wait)
 	end
 end)
 local function luckText()
@@ -1542,7 +1565,7 @@ DL:Toggle({Name = "Auto Rebirth (Speed ถึงเมื่อไหร่ Rebi
 	Callback = function(v) e.autoRebirth = v; sv() end}, "SAPAutoRebirth")
 DL:Label({Text = "Rebirth ใช้ Speed ตามที่เกมกำหนด (ไม่ใช้ Gems/เงิน)\nเกมจะรีเซ็ตตามกติกา Rebirth ของเกม"})
 DL:Header({Text = "Auto Upgrade Opening Luck"})
-DL:Toggle({Name = "Auto Upgrade Opening Luck (ใช้เงิน)", Default = false,
+lst.toggle = DL:Toggle({Name = "Auto Upgrade Opening Luck (ใช้เงิน)", Default = false,
 	Callback = function(v) e.luckOn = v; sv() end}, "SAPLuckOn")
 sectionPreset(DL, "กันเงินไว้ (ไม่เอามาอัป)", {0, 25, 50, 75, 90, 99},
 	function(v) return v == 0 and "ไม่กัน (ใช้หมด)" or v .. "% ของเงินที่มี" end, e.luckKeepPct, "SAPLuckKeep",
