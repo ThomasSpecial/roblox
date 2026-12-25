@@ -1,6 +1,6 @@
 -- [🥊] Build a Muay Thai Gym (placeId 140386775252120, universe 10779741448)
 -- Auto Roll (no 200-pull / idle stop), Auto Sign by rarity / tree tier with a fixed cash floor, Auto Plant,
--- Auto Break, Auto Vault, Auto Fight. MacLib window, RightShift toggles it, settings persist (MuayThaiGym/state_<userId>.json).
+-- Auto Break, Auto Vault, Auto Fight, Auto Loop Blue Gate. MacLib window, RightShift toggles it, settings persist (MuayThaiGym/state_<userId>.json).
 --
 -- How the game works (read from the client 2026-12-25, place version 1542):
 --   ClientStore = PlayerScripts.Client.State.ClientStore: GetProfile() (Currencies.Baht, Inventory.BananaTrees,
@@ -63,6 +63,7 @@ local DEFAULTS = {
 	plantOn = false, plantTiers = {}, breakOn = false, breakTiers = {},
 	vaultOn = false, vaultEvery = 30, antiAfk = false,
 	fightOn = false, fightMode = "push", fightDelay = 3, fightRespectStop = true,
+	gateOn = false, gateLevel = "board", gateOnLoss = "retry", gateDelay = 2,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -115,9 +116,11 @@ local rst = {status = "ปิดอยู่", rolls = 0, confirms = 0, held = 0
 local sst = {status = "ปิดอยู่", signs = 0, spent = 0, tries = {}, recent = {}, floor = nil, log = newLog(), err = "-"}
 local tst = {status = "ปิดอยู่", plants = 0, breaks = 0, tried = {}, log = newLog()}
 local vst = {status = "ปิดอยู่", collects = 0, got = 0, last = 0}
+local gst = {status = "ปิดอยู่", active = false, startedAt = 0, endedAt = 0, lastFire = 0, wins = 0, losses = 0,
+	medals = 0, down = 0, halt = false, denied = "-", level = nil, log = newLog()}
 local fst = {status = "ปิดอยู่", starts = 0, stops = 0, idleSince = nil, last = 0, wasActive = false, fns = nil,
 	why = "-", log = newLog()}
-getgenv().__MTGDBG = {e = e, rst = rst, sst = sst, tst = tst, vst = vst, fst = fst}
+getgenv().__MTGDBG = {e = e, rst = rst, sst = sst, tst = tst, vst = vst, fst = fst, gst = gst}
 
 -- ---------------------------------------------------------------- listeners
 local conns = {}
@@ -481,6 +484,122 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------- Auto Loop Blue Gate
+-- Remotes.StartTier9GateBattle:FireServer(level 1..35) = the board's FIGHT button. Server refuses with
+-- Tier9GateBattleEvent {Kind = "StartDenied", Reason = "TooFar"} unless you stand within GateMedalConfig.Reach (24)
+-- of Workspace.BlueGateStations.BlueGateBoard (verified 2026-12-26). Battle ends with Kind = "End",
+-- Outcome = Victory / Defeat / Cancelled, RewardMedals (crystals).
+local GateCfg, GateMedalCfg = nil, nil
+pcall(function() GateCfg = require(Config.Tier9GateCombatConfig) end)
+pcall(function() GateMedalCfg = require(Config.GateMedalConfig) end)
+local GATE_MAX = GateCfg and tonumber(GateCfg.MaxGateLevel) or 35
+local GATE_REACH = (GateMedalCfg and tonumber(GateMedalCfg.Reach) or 24) - 3
+local GATE_RETRIGGER = (GateCfg and tonumber(GateCfg.RetriggerCooldownSeconds) or 3.5) + 0.3
+local GATE_TIMEOUT = (GateCfg and tonumber(GateCfg.SessionTimeoutSeconds) or 120) + 15
+local function gateName(level)
+	local ok, info = pcall(function() return GateCfg.GetGateLevel(level) end)
+	if ok and type(info) == "table" and info.Rank then return ("%s Lv.%s"):format(tostring(info.Rank), tostring(info.RankLevel)) end
+	return "ด่าน " .. tostring(level)
+end
+local function gateBoard()
+	local st = workspace:FindFirstChild("BlueGateStations")
+	local b = st and st:FindFirstChild("BlueGateBoard")
+	return b and b:IsA("BasePart") and b or nil
+end
+local function gateDist()
+	local b, h = gateBoard(), hrp()
+	if not (b and h) then return math.huge end
+	return (Vector2.new(b.Position.X, b.Position.Z) - Vector2.new(h.Position.X, h.Position.Z)).Magnitude
+end
+local boardRaidFn = nil
+local function boardSelected()
+	if not boardRaidFn then
+		for _, fn in ipairs(getgc(false)) do
+			if type(fn) == "function" and islclosure(fn) then
+				local ok, name, src = pcall(debug.info, fn, "ns")
+				if ok and name == "raid" and type(src) == "string" and src:find("GateWorldSigns", 1, true) then boardRaidFn = fn break end
+			end
+		end
+	end
+	if not boardRaidFn then return nil end
+	local ok, v = pcall(debug.getupvalue, boardRaidFn, 10)
+	v = ok and tonumber(v) or nil
+	return (v and v >= 1 and v <= GATE_MAX) and v or nil
+end
+local function highestCleared()
+	local p = profile()
+	return p and p.GateProgress and tonumber(p.GateProgress.HighestClearedLevel) or nil
+end
+local function gateTarget()
+	local base
+	if e.gateLevel == "board" then base = boardSelected() or highestCleared()
+	elseif e.gateLevel == "best" then base = highestCleared()
+	else base = tonumber(e.gateLevel) end
+	if not base or base < 1 then return nil end
+	return math.clamp(math.floor(base) - gst.down, 1, GATE_MAX)
+end
+local function myPlot() local ok, v = pcall(CS.GetAssignedPlotIndex); return ok and v or nil end
+on("Tier9GateBattleEvent", function(ev)
+	if type(ev) ~= "table" then return end
+	local mine = ev.PlotIndex == nil or ev.PlotIndex == myPlot() or ev.OwnerUserId == plr.UserId
+	if ev.Kind == "StartDenied" then
+		gst.denied = tostring(ev.Reason)
+		if e.gateOn then push(gst.log, "เริ่มไม่ได้: " .. gst.denied) end
+	elseif ev.Kind == "Start" and mine then
+		gst.active, gst.startedAt = true, os.clock()
+	elseif ev.Kind == "End" and mine then
+		gst.active, gst.endedAt = false, os.clock()
+		local lvl = gst.level and gateName(gst.level) or "?"
+		if ev.Outcome == "Victory" then
+			gst.wins += 1
+			gst.medals += tonumber(ev.RewardMedals) or 0
+			push(gst.log, ("ชนะ %s +%s คริสตัล"):format(lvl, tostring(ev.RewardMedals or 0)))
+		elseif ev.Outcome == "Defeat" then
+			gst.losses += 1
+			push(gst.log, "แพ้ " .. lvl)
+			if e.gateOn and e.gateOnLoss == "down" then
+				gst.down += 1
+			elseif e.gateOn and e.gateOnLoss == "stop" then
+				gst.halt = true
+			end
+		else
+			push(gst.log, ("จบ %s (%s)"):format(lvl, tostring(ev.Outcome)))
+		end
+	end
+end)
+task.spawn(function()
+	while alive() do
+		if gst.active and os.clock() - gst.startedAt > GATE_TIMEOUT then gst.active = false end
+		if e.gateOn then
+			local target = gateTarget()
+			local d = gateDist()
+			if gst.halt then
+				gst.status = "หยุดเพราะแพ้ (ปิดแล้วเปิดใหม่เพื่อสู้ต่อ)"
+			elseif gst.active then
+				gst.status = ("กำลังสู้ %s"):format(gst.level and gateName(gst.level) or "")
+			elseif not target then
+				gst.status = "ยังไม่รู้ด่าน (เลือกด่านบนป้ายหรือในเมนู)"
+			elseif d > GATE_REACH then
+				gst.status = ("ต้องยืนใกล้ป้าย Blue Gate (ห่าง %s / ได้ไม่เกิน %d studs)"):format(d < math.huge and tostring(math.floor(d)) or "?", GATE_REACH)
+			else
+				local now = os.clock()
+				local wait = math.max(GATE_RETRIGGER - (now - gst.lastFire), gst.endedAt + (tonumber(e.gateDelay) or 2) - now)
+				if wait > 0 then
+					gst.status = ("เริ่มรอบถัดไปใน %d วิ · %s"):format(math.ceil(wait), gateName(target))
+				else
+					gst.lastFire = os.clock()
+					gst.level = target
+					fire("StartTier9GateBattle", target)
+					gst.status = "กดสู้ " .. gateName(target)
+				end
+			end
+		else
+			gst.status = "ปิดอยู่"
+		end
+		task.wait(0.25)
+	end
+end)
+
 -- ---------------------------------------------------------------- Anti-AFK
 pcall(function()
 	local VU = game:GetService("VirtualUser")
@@ -507,6 +626,7 @@ local Tabs = {
 	Roll = TG:Tab({Name = "สุ่ม & ซื้อ", Image = "rbxassetid://10723346959"}),
 	Tree = TG:Tab({Name = "ต้นกล้วย", Image = "rbxassetid://10723407389"}),
 	Fight = TG:Tab({Name = "สู้ (Fight)", Image = "rbxassetid://10734975692"}),
+	Gate = TG:Tab({Name = "Blue Gate", Image = "rbxassetid://10723434711"}),
 	Farm = TG:Tab({Name = "เงิน", Image = "rbxassetid://10709769841"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
@@ -657,6 +777,45 @@ local fightLbl = GR:Label({Text = "-"})
 GR:Header({Text = "ล่าสุด"})
 local fightLogLbl = GR:Label({Text = "-"})
 
+-- ---------------------------------------------------------- tab: blue gate
+local BL = Tabs.Gate:Section({Side = "Left"})
+BL:Header({Text = "Auto Loop Blue Gate"})
+BL:Toggle({Name = "Auto Loop (จบรอบแล้วกด FIGHT ให้ใหม่)", Default = e.gateOn, Callback = function(v)
+	e.gateOn = v; gst.halt = false; gst.down = 0; sv()
+end}, "MTGGate")
+local lvlVals, lvlOpts = {"board", "best"}, {"ด่านที่เลือกบนป้าย", "ด่านสูงสุดที่ผ่านแล้ว"}
+for L = 1, GATE_MAX do
+	lvlVals[#lvlVals + 1] = L
+	local rec = GateCfg and GateCfg.RecommendedPowerPerBoxer and tonumber(GateCfg.RecommendedPowerPerBoxer[L])
+	lvlOpts[#lvlOpts + 1] = ("%s (ด่าน %d)%s"):format(gateName(L), L, rec and (" · แนะนำ " .. short(rec) .. "/ตัว") or "")
+end
+BL:Dropdown({Name = "ด่าน", Multi = false, Required = true, Search = true, Options = lvlOpts,
+	Default = math.max(1, table.find(lvlVals, e.gateLevel) or table.find(lvlVals, tonumber(e.gateLevel)) or 1), Callback = function(v)
+		local i = table.find(lvlOpts, type(v) == "string" and v or picked(v)[1])
+		if i then e.gateLevel = lvlVals[i]; gst.down = 0; sv() end
+	end}, "MTGGateLevel")
+sectionPreset(BL, "ถ้าแพ้", {"retry", "down", "stop"}, function(v)
+	return ({retry = "สู้ด่านเดิมต่อ", down = "ลดลง 1 ด่านแล้วสู้ต่อ", stop = "หยุด Auto Loop"})[v]
+end, e.gateOnLoss, "MTGGateLoss", function(v) e.gateOnLoss = v end)
+sectionPreset(BL, "รอหลังจบรอบ", {0, 2, 5, 10}, function(v) return v .. " วิ" end, e.gateDelay, "MTGGateDelay", function(v) e.gateDelay = v end)
+BL:Button({Name = "เดินไปป้าย Blue Gate", Callback = function()
+	local b, h, c = gateBoard(), hrp(), plr.Character
+	local hum = c and c:FindFirstChildOfClass("Humanoid")
+	if not (b and h and hum) then return end
+	local flat = Vector3.new(h.Position.X - b.Position.X, 0, h.Position.Z - b.Position.Z)
+	local dir = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(0, 0, 1)
+	hum:MoveTo(Vector3.new(b.Position.X, h.Position.Y, b.Position.Z) + dir * 10)
+end})
+BL:Label({Text = "ต้องยืนใกล้ป้าย Blue Gate ตลอด (เซิร์ฟเวอร์เช็คระยะ " .. (GATE_REACH + 3) .. " studs)\n"
+	.. "ป้ายอยู่ไกลคันโยก ใช้คู่กับ Auto Roll ไม่ได้\n"
+	.. "ต้องมีนักมวยบนแท่นก่อน เหมือนกดเอง\n"
+	.. "ด่านที่เลือกบนป้าย = ช่องสีเหลืองที่คุณกดบนป้าย"})
+local BR = Tabs.Gate:Section({Side = "Right"})
+BR:Header({Text = "สถานะ"})
+local gateLbl = BR:Label({Text = "-"})
+BR:Header({Text = "ล่าสุด"})
+local gateLogLbl = BR:Label({Text = "-"})
+
 -- ------------------------------------------------------------- tab: money
 local FL = Tabs.Farm:Section({Side = "Left"})
 FL:Header({Text = "ตู้เงินค่าย (Vault)"})
@@ -728,6 +887,19 @@ local function farmText()
 	}, "\n")
 end
 
+local function gateText()
+	local p = profile()
+	local gp = p and p.GateProgress or {}
+	local t = gateTarget()
+	local d = gateDist()
+	return table.concat({
+		"Auto Loop: " .. gst.status,
+		("ด่านที่จะสู้: %s%s"):format(t and (gateName(t) .. " (ด่าน " .. t .. ")") or "-", gst.down > 0 and (" · ลดลงมา " .. gst.down) or ""),
+		("ผ่านสูงสุด: %s · คริสตัล %s"):format(highestCleared() and gateName(highestCleared()) or "-", tostring(gp.Medals or "-")),
+		("ชนะ %d · แพ้ %d · ได้คริสตัล %d"):format(gst.wins, gst.losses, gst.medals),
+		("ห่างป้าย %s studs · ปฏิเสธล่าสุด: %s"):format(d < math.huge and tostring(math.floor(d)) or "?", gst.denied),
+	}, "\n")
+end
 local function fightText()
 	local p = profile()
 	local wp = p and p.WaveProgress or {}
@@ -757,6 +929,8 @@ task.spawn(function()
 		pcall(function() setText(farmLbl, farmText()) end)
 		pcall(function() setText(fightLbl, fightText()) end)
 		pcall(function() setText(fightLogLbl, #fst.log > 0 and table.concat(fst.log, "\n") or "-") end)
+		pcall(function() setText(gateLbl, gateText()) end)
+		pcall(function() setText(gateLogLbl, #gst.log > 0 and table.concat(gst.log, "\n") or "-") end)
 		task.wait(0.5)
 	end
 end)
