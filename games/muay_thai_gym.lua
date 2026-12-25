@@ -1,6 +1,6 @@
 -- [🥊] Build a Muay Thai Gym (placeId 140386775252120, universe 10779741448)
 -- Auto Roll (no 200-pull / idle stop), Auto Sign by rarity / tree tier with a fixed cash floor, Auto Plant,
--- Auto Break, Auto Vault. MacLib window, RightShift toggles it, settings persist (MuayThaiGym/state_<userId>.json).
+-- Auto Break, Auto Vault, Auto Fight. MacLib window, RightShift toggles it, settings persist (MuayThaiGym/state_<userId>.json).
 --
 -- How the game works (read from the client 2026-12-25, place version 1542):
 --   ClientStore = PlayerScripts.Client.State.ClientStore: GetProfile() (Currencies.Baht, Inventory.BananaTrees,
@@ -32,6 +32,10 @@ local Client = plr:WaitForChild("PlayerScripts"):WaitForChild("Client")
 local CS = require(Client:FindFirstChild("ClientStore", true))
 local BIC = require(Client:FindFirstChild("BaseInteractionController", true))
 local Patch = require(Client:FindFirstChild("BananaTreePatchController", true))
+local FightPC = nil
+pcall(function() FightPC = require(Client:FindFirstChild("FightPlaybackController", true)) end)
+local NetClient = nil
+pcall(function() NetClient = require(Client:FindFirstChild("NetworkClient", true)) end)
 local Config = RS:WaitForChild("Shared"):WaitForChild("Config")
 local LeverCfg = require(Config.LeverOddsConfig)
 local TreeCfg = require(Config.BananaTreeConfig)
@@ -58,6 +62,7 @@ local DEFAULTS = {
 	signOn = false, signRars = {}, signTiers = {}, signBoth = false, signKeepPct = 50, signMaxEach = 0,
 	plantOn = false, plantTiers = {}, breakOn = false, breakTiers = {},
 	vaultOn = false, vaultEvery = 30, antiAfk = false,
+	fightOn = false, fightMode = "push", fightDelay = 3, fightRespectStop = true,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -110,7 +115,9 @@ local rst = {status = "ปิดอยู่", rolls = 0, confirms = 0, held = 0
 local sst = {status = "ปิดอยู่", signs = 0, spent = 0, tries = {}, recent = {}, floor = nil, log = newLog(), err = "-"}
 local tst = {status = "ปิดอยู่", plants = 0, breaks = 0, tried = {}, log = newLog()}
 local vst = {status = "ปิดอยู่", collects = 0, got = 0, last = 0}
-getgenv().__MTGDBG = {e = e, rst = rst, sst = sst, tst = tst, vst = vst}
+local fst = {status = "ปิดอยู่", starts = 0, stops = 0, idleSince = nil, last = 0, wasActive = false, fns = nil,
+	why = "-", log = newLog()}
+getgenv().__MTGDBG = {e = e, rst = rst, sst = sst, tst = tst, vst = vst, fst = fst}
 
 -- ---------------------------------------------------------------- listeners
 local conns = {}
@@ -383,6 +390,97 @@ task.spawn(function()
 	end
 end)
 
+-- -------------------------------------------------------------- Auto Fight
+-- Presses the game's own FIGHT (requestNextWaveFight) or farm (requestFarm) handler from UIController whenever the
+-- game's auto wave has dropped, so HUD state, corner call and server auto-continue behave exactly like a real click.
+local MODE_TH = {push = "ปุ่ม FIGHT (ดันเวฟถัดไป)", farm = "ฟาร์มเวฟเงินดี"}
+local function fightFns()
+	if fst.fns and fst.fns.push and fst.fns.farm then return fst.fns end
+	local found = {}
+	for _, fn in ipairs(getgc(false)) do
+		if type(fn) == "function" and islclosure(fn) then
+			local ok, name, src = pcall(debug.info, fn, "ns")
+			if ok and type(src) == "string" and src:find("UIController", 1, true) then
+				if name == "requestNextWaveFight" then found.push = fn elseif name == "requestFarm" then found.farm = fn end
+			end
+		end
+	end
+	fst.fns = found
+	return found
+end
+local function autoWaveOn() local ok, v = pcall(CS.IsAutoWaveActive); return ok and v == true end
+local function waveBusy()
+	if autoWaveOn() then return true end
+	local ok, w = pcall(CS.GetActiveWave)
+	return ok and type(w) == "table" and not w.Finished
+end
+local function stoppedByPlayer()
+	if not FightPC or not FightPC.IsStoppedByPlayer then return false end
+	local ok, v = pcall(FightPC.IsStoppedByPlayer)
+	return ok and v == true
+end
+local serverStopAt = 0
+pcall(function()
+	if NetClient and NetClient.OnAutoWaveStopped then
+		conns[#conns + 1] = NetClient.OnAutoWaveStopped:Connect(function() serverStopAt = os.clock() end)
+	end
+end)
+
+task.spawn(function()
+	while alive() do
+		local active = autoWaveOn()
+		if active then fst.playerStopAt = nil end
+		if fst.wasActive and not active then
+			fst.stops += 1
+			if stoppedByPlayer() then fst.playerStopAt = os.clock() end
+			fst.why = stoppedByPlayer() and "คุณกดหยุดเอง"
+				or (os.clock() - serverStopAt < 3 and "เซิร์ฟเวอร์สั่งหยุดออโต้")
+				or "ออโต้เกมหลุดเอง (แพ้ / จบรอบ)"
+			push(fst.log, "ออโต้เกมหยุด: " .. fst.why)
+		end
+		fst.wasActive = active
+		if e.fightOn then
+			if waveBusy() then
+				fst.idleSince = nil
+				fst.tries = 0
+				fst.status = "กำลังสู้ (ออโต้ของเกมทำงานอยู่)"
+			elseif e.fightRespectStop and fst.playerStopAt then
+				fst.idleSince = nil
+				fst.status = "คุณกดหยุดเองในเกม: รอจนกด FIGHT เองอีกครั้ง"
+			else
+				fst.idleSince = fst.idleSince or os.clock()
+				local left = (tonumber(e.fightDelay) or 3) - (os.clock() - fst.idleSince)
+				if left > 0 then
+					fst.status = ("ออโต้หลุด: กดสู้ใหม่ใน %d วิ"):format(math.ceil(left))
+				elseif os.clock() - fst.last >= ((fst.tries or 0) >= 3 and 15 or 4) then
+					fst.last = os.clock()
+					fst.tries = (fst.tries or 0) + 1
+					local mode = e.fightMode == "farm" and "farm" or "push"
+					local fn = fightFns()[mode]
+					if fn then
+						local ok, err = pcall(fn)
+						restoreCaps()
+						if ok then
+							fst.starts += 1
+							push(fst.log, "กด " .. MODE_TH[mode])
+						else
+							push(fst.log, "กดไม่ได้: " .. tostring(err):sub(1, 60))
+						end
+					else
+						fst.status = "หาปุ่มสู้ของเกมไม่เจอ (เกมอัปเดต?)"
+					end
+				else
+					fst.status = (fst.tries or 0) >= 3 and "กดแล้วเกมไม่เริ่มสู้ (ดูข้อความในเกม) ลองใหม่ทุก 15 วิ" or "กดแล้ว รอเกมเริ่มสู้"
+				end
+			end
+		else
+			fst.idleSince = nil
+			fst.status = "ปิดอยู่"
+		end
+		task.wait(0.5)
+	end
+end)
+
 -- ---------------------------------------------------------------- Anti-AFK
 pcall(function()
 	local VU = game:GetService("VirtualUser")
@@ -408,6 +506,7 @@ local TG = Win:TabGroup()
 local Tabs = {
 	Roll = TG:Tab({Name = "สุ่ม & ซื้อ", Image = "rbxassetid://10723346959"}),
 	Tree = TG:Tab({Name = "ต้นกล้วย", Image = "rbxassetid://10723407389"}),
+	Fight = TG:Tab({Name = "สู้ (Fight)", Image = "rbxassetid://10734975692"}),
 	Farm = TG:Tab({Name = "เงิน", Image = "rbxassetid://10709769841"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
 }
@@ -530,6 +629,34 @@ local treeLbl = TR:Label({Text = "-"})
 TR:Header({Text = "ล่าสุด"})
 local treeLogLbl = TR:Label({Text = "-"})
 
+-- -------------------------------------------------------------- tab: fight
+local GL = Tabs.Fight:Section({Side = "Left"})
+GL:Header({Text = "Auto Fight"})
+GL:Toggle({Name = "Auto Fight (ออโต้เกมหลุดเมื่อไหร่ กดสู้ใหม่ให้)", Default = e.fightOn, Callback = function(v)
+	e.fightOn = v; fst.idleSince = nil; fst.tries = 0; fst.playerStopAt = nil; sv()
+end}, "MTGFight")
+local modeVals = {"push", "farm"}
+sectionPreset(GL, "กดปุ่มไหน", modeVals, function(v) return MODE_TH[v] end, e.fightMode, "MTGFightMode", function(v) e.fightMode = v end)
+sectionPreset(GL, "รอก่อนกดสู้ใหม่", {1, 3, 5, 10, 30}, function(v) return v .. " วิ" end, e.fightDelay, "MTGFightDelay",
+	function(v) e.fightDelay = v end)
+GL:Toggle({Name = "ถ้ากดหยุดเองในเกม (หลังเปิดตัวนี้) ไม่ต้องกดสู้ต่อ", Default = e.fightRespectStop, Callback = function(v)
+	e.fightRespectStop = v; sv()
+end}, "MTGFightStop")
+GL:Button({Name = "กดสู้ตอนนี้", Callback = function()
+	local mode = e.fightMode == "farm" and "farm" or "push"
+	local fn = fightFns()[mode]
+	if fn then pcall(fn); restoreCaps(); push(fst.log, "กด " .. MODE_TH[mode] .. " (กดเอง)") end
+end})
+GL:Label({Text = "ใช้ปุ่มสู้ของเกมเอง เหมือนคลิก FIGHT จริง\n"
+	.. "ปุ่ม FIGHT = สู้เวฟถัดไป แพ้แล้วเกมจะฟาร์มต่อเอง\n"
+	.. "ฟาร์ม = สู้เวฟที่เกมเสนอว่าได้เงินดีสุด\n"
+	.. "ถ้าขึ้น 'กดแล้วเกมไม่เริ่มสู้' ให้ดูข้อความในเกม (เช่น ต้องเพิ่มพลังค่ายก่อน)"})
+local GR = Tabs.Fight:Section({Side = "Right"})
+GR:Header({Text = "สถานะ"})
+local fightLbl = GR:Label({Text = "-"})
+GR:Header({Text = "ล่าสุด"})
+local fightLogLbl = GR:Label({Text = "-"})
+
 -- ------------------------------------------------------------- tab: money
 local FL = Tabs.Farm:Section({Side = "Left"})
 FL:Header({Text = "ตู้เงินค่าย (Vault)"})
@@ -601,6 +728,20 @@ local function farmText()
 	}, "\n")
 end
 
+local function fightText()
+	local p = profile()
+	local wp = p and p.WaveProgress or {}
+	local arena = wp.SelectedArena
+	local best = arena and wp.BestWaveByArena and wp.BestWaveByArena[arena]
+	return table.concat({
+		"Auto Fight: " .. fst.status,
+		("ออโต้ของเกม: %s"):format(autoWaveOn() and "ทำงาน" or "หยุด"),
+		("สนาม %s · ดีสุดในสนามนี้ %s · ดีสุดรวม %s"):format(tostring(arena), tostring(best or "-"), tostring(wp.GlobalBestWave)),
+		("กดสู้ให้ %d ครั้ง · ออโต้เกมหยุด %d ครั้ง"):format(fst.starts, fst.stops),
+		"หยุดล่าสุดเพราะ: " .. fst.why,
+	}, "\n")
+end
+
 task.spawn(function()
 	while alive() do
 		pcall(function() setText(rollLbl, rollText()) end)
@@ -614,6 +755,8 @@ task.spawn(function()
 		pcall(function() setText(treeLbl, treeText()) end)
 		pcall(function() setText(treeLogLbl, #tst.log > 0 and table.concat(tst.log, "\n") or "-") end)
 		pcall(function() setText(farmLbl, farmText()) end)
+		pcall(function() setText(fightLbl, fightText()) end)
+		pcall(function() setText(fightLogLbl, #fst.log > 0 and table.concat(fst.log, "\n") or "-") end)
 		task.wait(0.5)
 	end
 end)
