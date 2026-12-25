@@ -58,8 +58,9 @@ local RAR_TH = {Common = "ธรรมดา", Uncommon = "ไม่ธรรม
 -- ------------------------------------------------------------------ settings
 local SF = ("MuayThaiGym/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {
-	rollOn = false, rollProtect = "", rollFar = false,
+	rollOn = false, rollProtect = "", rollFar = false, rollProtectOneIn = 0,
 	signOn = false, signRars = {}, signTiers = {}, signBoth = false, signKeepPct = 50, signMaxEach = 0,
+	signOneIn = 0, signStopAfter = false,
 	plantOn = false, plantTiers = {}, breakOn = false, breakTiers = {},
 	vaultOn = false, vaultEvery = 30, antiAfk = false,
 	fightOn = false, fightMode = "push", fightDelay = 3, fightRespectStop = true,
@@ -104,6 +105,21 @@ local function fire(name, ...)
 end
 local function setOf(list) local s = {} for _, v in ipairs(list or {}) do s[v] = true end return s end
 local function rarTh(r) return (RAR_TH[r] or tostring(r)) end
+-- "200B", "6M", "6,000,000", "1.5T", "1e12" -> number (0 = off)
+local SUFFIX = {K = 1e3, M = 1e6, B = 1e9, T = 1e12, QA = 1e15, QI = 1e18}
+local function parseAmount(txt)
+	txt = tostring(txt or ""):upper():gsub("[,%s_]", "")
+	if txt == "" then return 0 end
+	local num, suf = txt:match("^([%d%.]+[E]?[%+%-]?%d*)(%a*)$")
+	local n = tonumber(num or "")
+	if not n then return nil end
+	if suf ~= "" then
+		if not SUFFIX[suf] then return nil end
+		n *= SUFFIX[suf]
+	end
+	return math.max(0, n)
+end
+local function oneIn(c) return tonumber(c and c.ChanceOneIn) or 0 end
 
 local function newLog() return {} end
 local function push(log, line)
@@ -166,7 +182,9 @@ local function atRisk()
 	local best
 	for _, c in pairs(prev) do
 		if type(c) == "table" then
-			local keep = (protect and (RAR_RANK[c.Rarity] or 0) >= protect) or (signWanted and signWanted(c))
+			local keep = (protect and (RAR_RANK[c.Rarity] or 0) >= protect)
+				or ((tonumber(e.rollProtectOneIn) or 0) > 0 and oneIn(c) >= e.rollProtectOneIn)
+				or (signWanted and signWanted(c))
 			if keep and (not best or (RAR_RANK[c.Rarity] or 0) > (RAR_RANK[best.Rarity] or 0)) then best = c end
 		end
 	end
@@ -184,8 +202,8 @@ task.spawn(function()
 				-- the last pull was refused because an Epic+ tree would leave: confirm or hold
 				local c = atRisk()
 				if c then
-					rst.status = ("หยุดรอ: ต้น %s (%s · %s฿) จะหายถ้าสุ่มต่อ · ซื้อหรือปล่อยเอง"):format(
-						tostring(c.DisplayName), rarTh(c.Rarity), short(c.SignCostBaht))
+					rst.status = ("หยุดรอ: ต้น %s (%s · 1 in %s · %s฿) จะหายถ้าสุ่มต่อ · ซื้อหรือปล่อยเอง"):format(
+						tostring(c.DisplayName), rarTh(c.Rarity), short(oneIn(c)), short(c.SignCostBaht))
 					rst.held += 1
 					rst.visitorAt = now
 				elseif now - rst.lastPull >= 0.25 then
@@ -222,13 +240,15 @@ end
 local function matches(c)
 	if type(c) ~= "table" then return false end
 	local rs, ts = setOf(e.signRars), setOf(e.signTiers)
-	local hasR, hasT = next(rs) ~= nil, next(ts) ~= nil
-	if not hasR and not hasT then return false end
-	local okR, okT = rs[c.Rarity] == true, ts[c.BananaTierId] == true
-	if e.signBoth and hasR and hasT then return okR and okT end
-	return (hasR and okR) or (hasT and okT)
+	local minOne = tonumber(e.signOneIn) or 0
+	local hasR, hasT, hasO = next(rs) ~= nil, next(ts) ~= nil, minOne > 0
+	if not hasR and not hasT and not hasO then return false end
+	local okR, okT, okO = rs[c.Rarity] == true, ts[c.BananaTierId] == true, oneIn(c) >= minOne
+	if e.signBoth then return (not hasR or okR) and (not hasT or okT) and (not hasO or okO) end
+	return (hasR and okR) or (hasT and okT) or (hasO and okO)
 end
 signWanted = function(c) return e.signOn and matches(c) end
+getgenv().__MTGDBG.matches, getgenv().__MTGDBG.parseAmount, getgenv().__MTGDBG.atRisk = matches, parseAmount, atRisk
 
 task.spawn(function()
 	while alive() do
@@ -242,8 +262,8 @@ task.spawn(function()
 				sst.status = ("กระเป๋าต้นไม้เต็ม (%d/%d) · ปลูกหรือลบก่อน"):format(#bag, MAX_TREES)
 			elseif leverDist() > LEVER_RANGE then
 				sst.status = "อยู่ไกลคันโยก (ต้องยืนใกล้คันโยกถึงจะซื้อได้)"
-			elseif not (next(setOf(e.signRars)) or next(setOf(e.signTiers))) then
-				sst.status = "ยังไม่ได้เลือกแรร์หรือชนิดต้น"
+			elseif not (next(setOf(e.signRars)) or next(setOf(e.signTiers)) or (tonumber(e.signOneIn) or 0) > 0) then
+				sst.status = "ยังไม่ได้เลือกแรร์ ชนิดต้น หรือ 1 in"
 			else
 				local waiting
 				sst.status = "รอต้นที่ตรงเป้า"
@@ -266,7 +286,14 @@ task.spawn(function()
 							if t.n == 1 then
 								sst.signs += 1
 								sst.spent += cost
-								push(sst.log, ("ซื้อ %s · %s · ต้น %s · %s฿"):format(tostring(c.DisplayName), rarTh(c.Rarity), tostring(c.BananaTierId), short(cost)))
+								push(sst.log, ("ซื้อ %s · %s · 1 in %s · ต้น %s · %s฿"):format(tostring(c.DisplayName), rarTh(c.Rarity),
+									short(oneIn(c)), tostring(c.BananaTierId), short(cost)))
+								if e.signStopAfter then
+									e.rollOn, e.signOn = false, false
+									sv()
+									push(sst.log, "ได้ตัวที่ตั้งไว้แล้ว: ปิด Auto Roll + Auto ซื้อ")
+									if sst.onStop then task.spawn(sst.onStop) end
+								end
 							end
 						end
 					end
@@ -682,7 +709,7 @@ end
 -- ----------------------------------------------------------- tab: roll & sign
 local RL = Tabs.Roll:Section({Side = "Left"})
 RL:Header({Text = "Auto Roll (สุ่มฟรี)"})
-RL:Toggle({Name = "Auto Roll (สุ่มไม่หยุด ไม่จำกัด 200 ครั้ง)", Default = e.rollOn, Callback = function(v) e.rollOn = v; sv() end}, "MTGRoll")
+local rollToggle = RL:Toggle({Name = "Auto Roll (สุ่มไม่หยุด ไม่จำกัด 200 ครั้ง)", Default = e.rollOn, Callback = function(v) e.rollOn = v; sv() end}, "MTGRoll")
 local protOpts = {"ทิ้งได้หมด (เหมือน Auto ในเกม)"}
 local protVals = {""}
 for i, r in ipairs(RARITIES) do
@@ -696,6 +723,22 @@ RL:Dropdown({Name = "ถ้าสุ่มแล้วต้นดีจะห�
 		local i = table.find(protOpts, type(v) == "string" and v or picked(v)[1])
 		if i then e.rollProtect = protVals[i]; sv() end
 	end}, "MTGProtect")
+local function oneInInput(sec, name, key, flag)
+	local box
+	box = sec:Input({Name = name, Placeholder = "เช่น 200B, 500B, 6M (ว่าง = ปิด)", AcceptedCharacters = "All", Callback = function(txt)
+		local n = parseAmount(txt)
+		if n == nil then
+			restoreCaps()
+			pcall(function() box:UpdateText(e[key] > 0 and short(e[key]) or "") end)
+			return
+		end
+		e[key] = n
+		sv()
+	end}, flag)
+	if e[key] > 0 then pcall(function() box:UpdateText(short(e[key])) end) end
+	return box
+end
+oneInInput(RL, "หรือหยุดถ้ามีต้น 1 in ตั้งแต่", "rollProtectOneIn", "MTGProtectOneIn")
 RL:Button({Name = "เดินไปคันโยก", Callback = function()
 	local l, c = lever(), plr.Character
 	local hum = c and c:FindFirstChildOfClass("Humanoid")
@@ -703,22 +746,33 @@ RL:Button({Name = "เดินไปคันโยก", Callback = function()
 end})
 
 RL:Header({Text = "Auto ซื้อต้น (ใช้เงิน)"})
-local signToggle = RL:Toggle({Name = "Auto ซื้อต้นที่ตรงเป้า (ใช้ Baht)", Default = false, Callback = function(v)
+local signToggle
+signToggle = RL:Toggle({Name = "Auto ซื้อต้นที่ตรงเป้า (ใช้ Baht)", Default = false, Callback = function(v)
 	e.signOn = v
 	if v then sst.setFloor(); sst.tries = {} end
 	sv()
 end}, "MTGSign")
+sst.onStop = function()
+	restoreCaps()
+	pcall(function() rollToggle:UpdateState(false) end)
+	pcall(function() signToggle:UpdateState(false) end)
+end
 RL:Dropdown({Name = "1. แรร์ที่จะซื้อ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = rarOpts,
 	Default = rarLabels(e.signRars), Callback = function(v) e.signRars = rarPicked(v); sv() end}, "MTGSignRars")
 RL:Dropdown({Name = "2. หรือชนิดต้น (เลือกได้หลายอัน)", Multi = true, Required = false, Search = true, Options = TIERS,
 	Default = tierLabels(e.signTiers), Callback = function(v) e.signTiers = tierPicked(v); sv() end}, "MTGSignTiers")
-RL:Toggle({Name = "└ ต้องตรงทั้งแรร์และชนิดต้น", Default = e.signBoth, Callback = function(v) e.signBoth = v; sv() end}, "MTGSignBoth")
-sectionPreset(RL, "3. กันเงินไว้ (ไม่เอามาซื้อ)", {0, 25, 50, 75, 90}, function(v) return v == 0 and "ไม่กัน" or (v .. "% ของเงินตอนเปิด") end,
+oneInInput(RL, "3. หรือ 1 in ตั้งแต่ (ตัวเลข RARITY ในเกม)", "signOneIn", "MTGSignOneIn")
+RL:Toggle({Name = "└ ต้องตรงทุกข้อที่เลือก (แรร์ + ชนิดต้น + 1 in)", Default = e.signBoth, Callback = function(v) e.signBoth = v; sv() end}, "MTGSignBoth")
+RL:Toggle({Name = "└ ซื้อได้ 1 ต้นแล้วหยุด (ปิด Auto Roll + Auto ซื้อ)", Default = e.signStopAfter, Callback = function(v)
+	e.signStopAfter = v; sv()
+end}, "MTGSignStop")
+sectionPreset(RL, "4. กันเงินไว้ (ไม่เอามาซื้อ)", {0, 25, 50, 75, 90}, function(v) return v == 0 and "ไม่กัน" or (v .. "% ของเงินตอนเปิด") end,
 	e.signKeepPct, "MTGKeep", function(v) e.signKeepPct = v; if e.signOn then sst.setFloor() end end)
-sectionPreset(RL, "4. ราคาต่อต้นไม่เกิน", {0, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11},
+sectionPreset(RL, "5. ราคาต่อต้นไม่เกิน", {0, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11},
 	function(v) return v == 0 and "ไม่จำกัด" or (short(v) .. "฿") end, e.signMaxEach, "MTGMaxEach", function(v) e.signMaxEach = v end)
 RL:Label({Text = "สุ่มต้องยืนห่างคันโยกไม่เกิน " .. LEVER_RANGE .. " studs (เกมเช็ค)\n"
-	.. "ซื้อ: ดู 5 ช่องบนแท่น ตัวไหนตรงแรร์ หรือชนิดต้นที่เลือก ซื้อทันที\n"
+	.. "ซื้อ: ดู 5 ช่องบนแท่น ตัวไหนตรงแรร์ ชนิดต้น หรือ 1 in ที่ตั้ง ซื้อทันที\n"
+	.. "1 in = เลขใต้คำว่า RARITY ในเกม พิมพ์ได้แบบ 200B / 500B / 1.5T\n"
 	.. "เส้นกันเงิน = % ของเงินตอนกดเปิด ไม่ลดตามเงินที่เหลือ\n"
 	.. "สุ่ม 1 ครั้ง = เปลี่ยนต้นบนแท่นทั้ง 5 ช่อง\n"
 	.. "ถ้าต้นที่ตั้งให้ซื้อยังซื้อไม่ได้ Auto Roll จะไม่สุ่มทับมัน\n"
@@ -842,8 +896,8 @@ local function prevText()
 	table.sort(rows, function(a, b) return (a.SlotIndex or 0) < (b.SlotIndex or 0) end)
 	local out = {}
 	for _, c in ipairs(rows) do
-		out[#out + 1] = ("%d. %s · %s · ต้น %s x%s · %s฿%s"):format(c.SlotIndex or 0, tostring(c.DisplayName), rarTh(c.Rarity),
-			tostring(c.BananaTierId), tostring(c.BananaSizeMultiplier or 1), short(c.SignCostBaht), matches(c) and "  ← ตรงเป้า" or "")
+		out[#out + 1] = ("%d. %s · %s · 1 in %s · ต้น %s x%s · %s฿%s"):format(c.SlotIndex or 0, tostring(c.DisplayName), rarTh(c.Rarity),
+			short(oneIn(c)), tostring(c.BananaTierId), tostring(c.BananaSizeMultiplier or 1), short(c.SignCostBaht), matches(c) and "  ← ตรงเป้า" or "")
 	end
 	return #out > 0 and table.concat(out, "\n") or "-"
 end
