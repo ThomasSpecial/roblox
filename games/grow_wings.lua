@@ -777,11 +777,13 @@ local ust = {status = "ปิดอยู่", buys = 0, molts = 0, ascends = 0,
 -- Ascend = pay stamina + cash at the altar (7,700 studs); pets and bonuses stay. Pay only with 3.2B stamina to spare,
 -- so the high islands stay in reach, and only while no pet is worth a flight.
 local ASC_KEEP = 3.2e9
+local ASC_SHARE = 0.1 -- the bonus is small (additive to the boost), so a level is only worth it at <= 10% of the stamina
+local function ascendTarget(nx) return math.max(nx.Stamina + math.max(ASC_KEEP, C.Ascension.StaminaFloor or 0), nx.Stamina / ASC_SHARE) end
 local function ascendCost()
 	local lvl = math.floor(tonumber(attr("AscLevel")) or 0)
 	local nx = C.AscendNext(lvl)
 	if not nx then return nil, lvl, false end
-	local ready = (tonumber(attr("StaminaStat")) or 0) >= nx.Stamina + math.max(ASC_KEEP, C.Ascension.StaminaFloor or 0)
+	local ready = (tonumber(attr("StaminaStat")) or 0) >= ascendTarget(nx)
 		and (tonumber(attr("Money")) or 0) >= nx.Cash
 	return nx, lvl, ready
 end
@@ -1351,6 +1353,8 @@ FL:Toggle({Name = "Auto เอาตัวที่ดีสุดลงคอ�
 FL:Label({Text = "ต่ำกว่า Cosmic: วาร์ปจับ\nCosmic ขึ้นไป: เซิร์ฟเวอร์เตะคนวาร์ป เลยบินด้วยความเร็วปีกและพักเติมแรงบนเกาะ"})
 FL:Header({Text = "ฝึกแรง"})
 FL:Toggle({Name = "Auto ขี่กระแสลมตอนว่าง (เพิ่มสตามิน่าถาวร)", Default = e.rideOn, Callback = function(v) e.rideOn = v; sv() end}, "GWSRide")
+FL:Header({Text = "Rebirth ครั้งต่อไป"})
+local rebirthLbl = FL:Label({Text = "-"})
 local FR = Tabs.Farm:Section({Side = "Right"})
 FR:Header({Text = "สถานะ"})
 local farmLbl = FR:Label({Text = "-"})
@@ -1393,7 +1397,7 @@ preset(UL, "└ เก็บเงินไว้อย่างน้อย", {
 UL:Toggle({Name = "Auto Sky Tree (ซื้อช่องถูกสุดก่อน)", Default = false, Callback = function(v) e.treeOn = v; sv() end}, "GWSTree")
 UL:Header({Text = "Molt / Ascend"})
 UL:Toggle({Name = "Auto Molt (ใช้ขนนกโตขั้นถัดไป)", Default = false, Callback = function(v) e.moltOn = v; sv() end}, "GWSMolt")
-UL:Toggle({Name = "Auto Ascend (บินไปแท่นบูชา จ่ายแรง+เงิน เหลือแรงไว้ 3.2B เพ็ทอยู่ครบ ต้องเปิดโหมดบิน)", Default = false, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
+UL:Toggle({Name = "Auto Ascend (บินไปแท่นบูชา จ่ายแรง+เงิน เฉพาะตอนคุ้ม เพ็ทอยู่ครบ ต้องเปิดโหมดบิน)", Default = false, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
 UL:Label({Text = "ทั้งหน้านี้ใช้เงิน/ขนนก หรือรีเซ็ต เลยปิดเองทุกครั้งที่โหลดสคริปต์"})
 local UR = Tabs.Grow:Section({Side = "Right"})
 UR:Header({Text = "สถานะ"})
@@ -1418,6 +1422,74 @@ S:Toggle({Name = "Anti-AFK", Default = e.antiAfk, Callback = function(v) e.antiA
 S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
 
 -- live text
+-- income per minute of a stat, from its rises only (payments and one-off jumps are ignored)
+local gain = {}
+task.spawn(function()
+	local keys, last = {"StaminaStat", "Money", "Feathers"}, {}
+	for _, k in ipairs(keys) do gain[k] = {} end
+	while alive() do
+		for _, k in ipairs(keys) do
+			local v, l = tonumber(attr(k)), last[k]
+			if v and l then
+				local up = v - l
+				if up < 0 or (k == "StaminaStat" and up > l * 0.05) then up = 0 end
+				table.insert(gain[k], up)
+				if #gain[k] > 60 then table.remove(gain[k], 1) end
+			end
+			last[k] = v
+		end
+		task.wait(5)
+	end
+end)
+local function perMin(k)
+	local t, sum = gain[k] or {}, 0
+	if #t < 6 then return nil end
+	for _, v in ipairs(t) do sum += v end
+	return sum / (#t * 5) * 60
+end
+local function eta(k, target)
+	local left = target - (tonumber(attr(k)) or 0)
+	if left <= 0 then return 0, "ครบแล้ว" end
+	local rate = perMin(k)
+	if not rate then return math.huge, "กำลังวัดความเร็ว" end
+	if rate <= 0 then return math.huge, "ยังไม่เพิ่มเลย" end
+	local m = left / rate
+	if m > 6000 then return m, "อีกนานกว่า 100 ชม." end
+	return m, m >= 60 and ("อีก ~%d ชม. %d นาที"):format(m // 60, m % 60) or ("อีก ~%d นาที"):format(math.ceil(m))
+end
+local told = {}
+local function rebirthText()
+	local out = {}
+	local nx, lvl = ascendCost()
+	if nx then
+		local target = ascendTarget(nx)
+		local a, at = eta("StaminaStat", target)
+		local b, bt = eta("Money", nx.Cash)
+		local ready = a == 0 and b == 0
+		out[#out + 1] = ready and ("✅ Ascend %d: ทำได้เลย คุ้มแล้ว"):format(lvl + 1)
+			or ("⏳ Ascend %d: ยังไม่ควร · %s"):format(lvl + 1, a >= b and at or bt)
+		out[#out + 1] = ("   แรง %s / %s (%s) · จ่ายจริง %s"):format(short(attr("StaminaStat")), short(target), at, short(nx.Stamina))
+		out[#out + 1] = ("   เงิน $%s / $%s (%s)"):format(short(attr("Money")), short(nx.Cash), bt)
+		if ready and told.asc ~= lvl then
+			told.asc = lvl
+			pcall(function() Win:Notify({Title = "Ascend ได้แล้ว", Description = ("ขั้น %d คุ้มที่จะทำแล้ว"):format(lvl + 1), Lifetime = 12}) end)
+		end
+	else
+		out[#out + 1] = "Ascend: เต็มทุกขั้นแล้ว"
+	end
+	local stage = tonumber(attr("Stage")) or 1
+	if C.Stages and stage < #C.Stages then
+		local cost = C.Stage(stage + 1).Cost
+		local a, at = eta("Feathers", cost)
+		out[#out + 1] = (a == 0 and "✅ Molt %d: ทำได้เลย แรง +50%%" or "⏳ Molt %d: " .. at .. " · ได้แรง +50%%"):format(stage + 1)
+		out[#out + 1] = ("   ขนนก %s / %s"):format(short(attr("Feathers")), short(cost))
+		if a == 0 and told.molt ~= stage then
+			told.molt = stage
+			pcall(function() Win:Notify({Title = "Molt ได้แล้ว", Description = ("ขั้น %d พร้อมแล้ว"):format(stage + 1), Lifetime = 12}) end)
+		end
+	end
+	return table.concat(out, "\n")
+end
 local function farmText()
 	return table.concat({
 		"วาร์ปจับ: " .. pst.status,
@@ -1469,12 +1541,13 @@ task.spawn(function()
 		pcall(function() setText(farmLogLbl, (#vst.log + #pst.log) > 0 and (table.concat(vst.log, "\n") .. "\n" .. table.concat(pst.log, "\n")) or "-") end)
 		pcall(function() setText(featherLbl, featherText()) end)
 		pcall(function() setText(growLbl, growText()) end)
+		pcall(function() setText(rebirthLbl, rebirthText()) end)
 		pcall(function() setText(claimLbl, claimText()) end)
 		task.wait(0.5)
 	end
 end)
 
-getgenv().__GWSd = {ascendCost = ascendCost, ascendOnce = function(level) return withBody("fly", function() return table.pack(ascendTrip(level)) end) end, startY = startY, rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
+getgenv().__GWSd = {rebirthText = rebirthText, ascendCost = ascendCost, ascendOnce = function(level) return withBody("fly", function() return table.pack(ascendTrip(level)) end) end, startY = startY, rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
 restoreCaps()
 pcall(function() Tabs.Farm:Select() end)
 pcall(function()
