@@ -61,7 +61,7 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
 	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false,
 	autoSkip = false, fastReplay = false,
-	raidAttack = false, raidSkills = false, raidUlt = false, raidChests = false,
+	raidAttack = false, raidSkills = false, raidUlt = false, raidChests = false, raidClash = false,
 	potOn = false, potTypes = {}, potRefill = 30,
 	alertOn = false, alertLuck = 1000000, alertRars = {}, alertNames = {}, alertSound = true, alertEsp = true,
 	batOn = false, batWhere = "any", batSkipFriends = true,
@@ -798,6 +798,24 @@ function rdst.skillReady(i)
 	local t = b:FindFirstChild("Time")
 	return not (t and t.Visible)
 end
+-- Boss film "CLICK! CLICK! CLICK!" (Akaza clash, MugenTrain.BossFilms): the film's own InputBegan handler fires
+-- Towers.Weapon {Slot = 5} per click while film.Pushing. The live film table is the 1st upvalue of BossFilms.ClashEnd
+-- (nil when no clash), so we read film.Pushing exactly instead of guessing from the label.
+rdst.clashes, rdst.clashClicks = 0, 0
+function rdst.clashFilm()
+	if not rdst.BF then
+		local C = plr:FindFirstChild("PlayerScripts") and plr.PlayerScripts:FindFirstChild("Client")
+			and plr.PlayerScripts.Client:FindFirstChild("Controllers")
+		local mt = C and C:FindFirstChild("MugenTrain")
+		local bf = mt and mt:FindFirstChild("BossFilms")
+		if bf then pcall(function() rdst.BF = require(bf) end) end
+		restoreCaps()
+		if not rdst.BF then return nil end
+	end
+	local ok, ups = pcall(debug.getupvalues, rdst.BF.ClashEnd)
+	local film = ok and type(ups) == "table" and ups[1]
+	return type(film) == "table" and film or nil
+end
 function rdst.use(slot)
 	local ok = pcall(rdst.RW.Use, slot)
 	restoreCaps()
@@ -833,6 +851,32 @@ pcall(function()
 			rdst.row = nil
 		end
 	end)
+end)
+task.spawn(function()
+	local lastFilm
+	while alive() do
+		local film = e.raidClash and rdst.clashFilm()
+		if film and film.Pushing then
+			if film ~= lastFilm then
+				lastFilm = film
+				rdst.clashes += 1
+				rdst.add("CLICK! CLICK! โผล่ เริ่มกดให้")
+			end
+			pcall(function() Remotes.Get("Towers", "Weapon"):Fire({DX = 0, DZ = 1, Target = 0, Slot = 5}) end)
+			pcall(function()   -- same feedback the real click gives
+				film.Kick = 1
+				if film.Pop then film.Pop.Scale = 1.25; game:GetService("TweenService"):Create(film.Pop, TweenInfo.new(0.12), {Scale = 1}):Play() end
+			end)
+			rdst.clashClicks += 1
+			task.wait(1 / 12)   -- 12 clicks/s = a fast human clicker
+		else
+			if lastFilm and lastFilm.Ended then
+				rdst.add("CLICK! จบ: " .. (lastFilm.Won and "ชนะ" or "แพ้"))
+				lastFilm = nil
+			end
+			task.wait(0.1)
+		end
+	end
 end)
 task.spawn(function()
 	local reach
@@ -1933,6 +1977,9 @@ RL:Toggle({Name = "Auto ULT อาวุธ (C) เต็ม 100% ใช้ท�
 RL:Toggle({Name = "Auto สกิล Z + X (คูลดาวน์หมดใช้ทันที)", Default = e.raidSkills, Callback = function(v) e.raidSkills = v; sv() end}, "SAPRaidSkills")
 RL:Toggle({Name = "Auto ตีปกติ (เหมือนกดค้าง)", Default = e.raidAttack, Callback = function(v) e.raidAttack = v; sv() end}, "SAPRaidAttack")
 RL:Label({Text = "กดผ่านปุ่มอาวุธของเกมเอง คูลดาวน์ตามเกม\nตีปกติจะพุ่งเข้าหาศัตรูตัวใกล้สุดเหมือนกดเอง\nทำงานเฉพาะตอนแผงอาวุธขึ้น (ไม่กดระหว่างคัตซีน)"})
+RL:Header({Text = "CLICK! CLICK! CLICK! (ดันกับบอส)"})
+RL:Toggle({Name = "Auto CLICK! ตอนดันกับบอส", Default = e.raidClash, Callback = function(v) e.raidClash = v; sv() end}, "SAPRaidClash")
+RL:Label({Text = "หลอดชมพู/ขาวตอนบอสพุ่งมาชน กดให้เอง 12 ครั้ง/วิ (เท่าคนกดรัว)\nกดเฉพาะตอนเกมเปิดให้กด ไม่ต้องคลิกเมาส์เอง"})
 RL:Header({Text = "กล่อง Raid"})
 RL:Toggle({Name = "Auto เปิดกล่อง Raid", Default = e.raidChests, Callback = function(v) e.raidChests = v; sv() end}, "SAPRaidChests")
 RL:Label({Text = "กดเปิดให้ทันทีที่แถวกล่องโผล่ แล้วเกมจะเปิดครบทุกกล่องในแถวไล่ทีละใบ\nไม่เดินไปหากล่อง"})
@@ -1947,6 +1994,7 @@ function rdst.text()
 		inRaid and ("ULT อาวุธ: %d%% · แผงอาวุธ: %s"):format(tonumber(plr:GetAttribute("RaidUlt")) or 0,
 			(rdst.WP and select(2, pcall(rdst.WP.Shown))) and "ขึ้น" or "ไม่ขึ้น") or "ไม่ได้อยู่ใน Raid",
 		("กดไป: ตี %d · Z %d · X %d · C %d · กล่อง %d"):format(rdst.uses[0], rdst.uses[1], rdst.uses[2], rdst.uses[3], rdst.chests),
+		("CLICK! ดันบอส: %d รอบ · กดไป %d ครั้ง"):format(rdst.clashes, rdst.clashClicks),
 		("Skip กดไป %d · Replay กดไป %d · Skip Cinematics ของ Raid: %s"):format(qst.skips, qst.replays,
 			SettingsUtils and tostring(SettingsUtils.Get("RaidSkipFilms")) or "-"),
 	}, "\n")
