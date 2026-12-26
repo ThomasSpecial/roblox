@@ -64,9 +64,9 @@ local DEFAULTS = {
 	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
 	pickOn = false, replayOn = false, continueOn = false, presentOn = false, supplyOn = false,
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
-	hoverOn = false, hoverHeight = 15, hoverMode = "Route",
+	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 540,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
-	claimOn = false, antiAfk = false,
+	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -218,13 +218,14 @@ local function canShoot()
 end
 -- candidate points per zombie, preferred first: half-hidden zombies (head behind a rock, legs behind a wall)
 -- still get shot through whichever part is in sight
-local function aimPoints(r)
+local function aimPoints(r, dist)
 	local parts = r.body and r.body.parts
 	local scale = r.cfg and r.cfg.Scale or 1
 	local head = parts and parts.Head and parts.Head.Position or (r.position + Vector3.new(0, 3.2 * scale, 0))
 	local chest = r.position + Vector3.new(0, 2 * scale, 0)
 	local low = r.position + Vector3.new(0, 0.8 * scale, 0)
-	if e.aimPart == "Head" then return {head, chest, low} end
+	-- a head is ~1 stud: past 50 studs aim center mass, it lands far more often
+	if e.aimPart == "Head" and (dist or 0) <= 50 then return {head, chest, low} end
 	return {chest, head, low}
 end
 -- a shot is fine if the first thing it meets is any hostile zombie (the one in front takes the round instead)
@@ -235,10 +236,59 @@ local function clearShot(from, point)
 	return ok and rec ~= nil and not rec.thrall
 end
 
+-- accuracy: the game's spread is (Hip + walking + airborne + per-shot bloom) * 0.5 * (1 - 0.3*crouch) * (1 - ADS).
+-- Hold ADS (right mouse) while a target is locked, fire only while the scatter at that range fits the target
+-- (otherwise let the bloom recover for up to 0.35 s), and lead moving zombies by the bullet's travel time.
+local WeaponsCfg = (function() local ok, m = pcall(require, Config.Weapons) return ok and m or nil end)()
+local AimVIM = game:GetService("VirtualInputManager")
+local spreadFn
+local function findSpreadFn()
+	if spreadFn or not (WC and WC.update) then return spreadFn end
+	local seen = {}
+	local function scan(f, depth)
+		if depth > 3 or seen[f] or spreadFn then return end
+		seen[f] = true
+		for _, v in pairs(debug.getupvalues(f)) do
+			if type(v) == "function" and islclosure(v) then
+				if debug.info(v, "n") == "currentSpread" then spreadFn = v return end
+				scan(v, depth + 1)
+			end
+		end
+	end
+	pcall(scan, WC.update, 0)
+	return spreadFn
+end
+local function setADS(on)
+	if ast.ads == on then return end
+	ast.ads = on
+	local vp = workspace.CurrentCamera.ViewportSize
+	pcall(AimVIM.SendMouseButtonEvent, AimVIM, vp.X * 0.5, vp.Y * 0.5, 1, on, game, 0)
+end
+local lastPos = {}
+local function leadPoint(r, p, from, dt)
+	local prev = lastPos[r.id]
+	local now = os.clock()
+	lastPos[r.id] = {pos = r.position, t = now, vel = prev and prev.vel or Vector3.zero}
+	if prev and now - prev.t > 1e-3 and now - prev.t < 0.5 then
+		local v = (r.position - prev.pos) / (now - prev.t)
+		if v.Magnitude < 80 then lastPos[r.id].vel = prev.vel:Lerp(v, 0.35) end
+	end
+	local speed = 0
+	local okW, w = pcall(WC.weapon)
+	if WeaponsCfg and okW and type(w) == "table" then
+		local okS, sp = pcall(WeaponsCfg.bulletSpeed, w)
+		speed = okS and tonumber(sp) or 0
+	end
+	if speed <= 0 or getgenv().__ZDZnoLead then return p end
+	local t = (p - from).Magnitude / speed
+	return p + lastPos[r.id].vel * math.min(t, 1.5)
+end
+
 local function releaseFire()
 	if ast.setFire and WC then WC.autoFire = false end
 	ast.setFire = false
 	ast.target = nil
+	setADS(false)
 end
 
 local function aimStep()
@@ -264,9 +314,22 @@ local function aimStep()
 	end
 	table.sort(cands, function(a, b) return a.d < b.d end)
 	local best, bestD, bestP
-	for i = 1, math.min(#cands, 25) do
+	if ast.target then
+		for _, c in ipairs(cands) do
+			if c.r.id == ast.target then
+				for _, p in ipairs(aimPoints(c.r, c.d)) do
+					if (p - from).Magnitude <= range and clearShot(from, p) then best, bestD, bestP = c.r, c.d, p break end
+				end
+				break
+			end
+		end
+		-- switch only for a zombie that is much closer (or about to reach melee range)
+		local first = cands[1]
+		if best and first and first.r.id ~= best.id and (first.d < 15 or first.d < bestD * 0.55) then best = nil end
+	end
+	for i = 1, best and 0 or math.min(#cands, 25) do
 		local c = cands[i]
-		for _, p in ipairs(aimPoints(c.r)) do
+		for _, p in ipairs(aimPoints(c.r, c.d)) do
 			if (p - from).Magnitude <= range and clearShot(from, p) then
 				best, bestD, bestP = c.r, c.d, p
 				break
@@ -282,15 +345,64 @@ local function aimStep()
 	end
 	if ast.target ~= best.id then ast.locks += 1 end
 	ast.target, ast.dist = best.id, bestD
+	bestP = leadPoint(best, bestP, from)
 	local dir = (bestP - from).Unit
+	-- the server logs AIM: turn toward the target at a capped rate instead of snapping, and only pull the
+	-- trigger once the sights are within 5 degrees
+	local look = CC.aimCFrame.LookVector
+	local ang = math.acos(math.clamp(look:Dot(dir), -1, 1))
+	local maxA = math.rad(tonumber(e.aimTurn) or 540) * math.clamp(ast.dt or 1 / 60, 0, 0.1)
+	if ang > maxA and ang > 1e-3 then dir = look:Lerp(dir, maxA / ang).Unit end
 	pcall(CC.face, dir, math.asin(math.clamp(dir.Y, -1, 1)))
-	WC.autoFire = true
+	setADS(not ast.noADS)
+	-- fire only when the sights sit on the target: the allowed error is the angle the head / body covers at this range
+	-- on target = this frame's turn reaches the aim point (face() sets it exactly), or the leftover error is smaller
+	-- than the angle the head / body covers at this range
+	local scale = best.cfg and tonumber(best.cfg.Scale) or 1
+	local headShot = e.aimPart == "Head" and bestD <= 50
+	local hitR = (headShot and 1.0 or 1.6) * scale
+	local onTarget = ang <= maxA or ang <= math.max(math.atan(hitR / math.max(bestD, 1)), math.rad(0.6))
+	local fireOk = true
+	local sf = findSpreadFn()
+	if sf then
+		local okSp, sp = pcall(sf)
+		if okSp and tonumber(sp) then
+			ast.spread = sp
+			local now = os.clock()
+			if sp > 0.4 then
+				ast.wideSince = ast.wideSince or now
+				if now - ast.wideSince > 0.5 and (ast.adsRetry or 0) < now and not ast.noADS then
+					ast.adsRetry = now + 0.8
+					setADS(false)
+					setADS(true)
+				end
+			else
+				ast.wideSince = nil
+			end
+			local tol = (headShot and 1.5 or 2.2) * scale
+			local scatter = math.tan(math.rad(sp)) * bestD
+			local now = os.clock()
+			if scatter <= tol or (ast.burstUntil or 0) > now then
+				ast.holdSince = nil
+			else
+				ast.holdSince = ast.holdSince or now
+				fireOk = now - ast.holdSince > 0.2
+				if fireOk then ast.burstUntil, ast.holdSince = now + 0.3, nil end
+			end
+		end
+	end
+	WC.autoFire = onTarget and fireOk
 	ast.setFire = true
-	ast.status = ("ยิง %s ห่าง %d studs"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD))
+	ast.status = ("ยิง %s ห่าง %d studs · กระจาย %.1f°"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD), ast.spread or 0)
 end
 pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
-RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2, function()
+RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2, function(dt)
 	if not alive() then return end
+	ast.dt = dt
+	if (ast.gcAt or 0) < os.clock() then
+		ast.gcAt = os.clock() + 5
+		for id, v in pairs(lastPos) do if os.clock() - v.t > 3 then lastPos[id] = nil end end
+	end
 	local ok, err = pcall(aimStep)
 	if not ok then ast.status = "error: " .. tostring(err); releaseFire() end
 end)
@@ -379,10 +491,29 @@ end)
 -- UserIds) once your character is within ~5 studs (measured 2026-12-26: 8 studs no, 5 studs yes; a hop onto it
 -- registers in ~0.3 s). Each player takes each present once. Supply crates (ZY_Supply) use a ProximityPrompt.
 local pst = {got = 0, supply = 0, fails = 0, log = {}}
-local groundBusy = 0   -- >0 while a hop / prompt press needs the character on the ground (hover pauses)
+local groundBusy = 0
+local moveReq = {}   -- moveReq.goal: a pickup the mover loop should walk to first
+local hst = {}       -- hst.chase / hst.pack: densest zombie pack to walk toward
 getgenv().__ZDZDBG.pst = pst
 local function takenByMe(m)
 	return string.find("," .. tostring(m:GetAttribute("Taken") or "") .. ",", "," .. plr.UserId .. ",", 1, true) ~= nil
+end
+-- walk mode: hand the target to the mover loop, wait until done / gone / timeout
+local function walkTo(pos, done, timeout)
+	moveReq.goal = pos
+	local t0, ok = os.clock(), false
+	while alive() and os.clock() - t0 < (timeout or 15) do
+		if done() then ok = true break end
+		local h = hum()
+		if not h or h.Health <= 0 then break end
+		task.wait(0.1)
+	end
+	moveReq.goal = nil
+	return ok
+end
+local function pickupNear(pos)
+	local root = char() and char():FindFirstChild("HumanoidRootPart")
+	return root and (pos - root.Position).Magnitude <= 120
 end
 local function hopTo(pos, done, timeout)
 	local c = char()
@@ -413,10 +544,15 @@ task.spawn(function()
 			for _, m in ipairs(f and f:GetChildren() or {}) do
 				if not alive() or not allOn("presentOn") then break end
 				if m:IsA("Model") and not takenByMe(m) and (tonumber(m:GetAttribute("Land")) or 0) <= now then
-					local ok = hopTo(m:GetPivot().Position, function() return takenByMe(m) or not m.Parent end)
+					local pos, ok = m:GetPivot().Position, nil
+					if e.pickMove == "Hop" then
+						ok = hopTo(pos, function() return takenByMe(m) or not m.Parent end)
+					elseif pickupNear(pos) then
+						ok = walkTo(pos, function() return takenByMe(m) or not m.Parent end, 15)
+					end
 					if ok then
 						pst.got += 1
-					else
+					elseif ok == false then
 						pst.fails += 1
 					end
 					task.wait(0.15)
@@ -429,10 +565,19 @@ task.spawn(function()
 				if pp and pp.Enabled and not takenByMe(box) and fireproximityprompt then
 					local part = pp.Parent:IsA("BasePart") and pp.Parent or box:FindFirstChildWhichIsA("BasePart", true)
 					if part then
-						local ok = hopTo(part.Position, function()
-							pcall(fireproximityprompt, pp)
+						local function grabbed()
+							local root = char() and char():FindFirstChild("HumanoidRootPart")
+							if root and (part.Position - root.Position).Magnitude <= (pp.MaxActivationDistance or 10) - 1 then
+								pcall(fireproximityprompt, pp)
+							end
 							return takenByMe(box) or not pp.Enabled or not box.Parent
-						end, 2)
+						end
+						local ok = false
+						if e.pickMove == "Hop" then
+							ok = hopTo(part.Position, grabbed, 2)
+						elseif pickupNear(part.Position) then
+							ok = walkTo(part.Position, grabbed, 15)
+						end
 						if ok then pst.supply += 1; push(pst.log, "เก็บ Supply") end
 						task.wait(0.15)
 					end
@@ -447,6 +592,112 @@ end)
 -- the server publishes the current objective on workspace attributes: ZY_Objective (text), ZY_ObjectivePos
 -- (Vector3), ZY_Phase. Plant / samples / console / upgrade caches are ProximityPrompts (hold 0.4-3 s).
 local PFS = game:GetService("PathfindingService")
+-- ------------------------------------------------------------------ dodge
+-- every boss / spitter attack registers itself in the Danger module's list ({kind, position, radius, due, ends}):
+-- stomps (Blast), shockwaves (Quake), beams, acid pools, spit landing spots, storms. When the character stands in
+-- one, walk (sprinting) to the nearest reachable spot outside every active danger. Walking only, no warps.
+local dodge = {active = false, n = 0, kind = "-"}
+getgenv().__ZDZDBG.dodge = dodge
+local DangerM = req("Danger")
+local dangerList
+local function getDangerList()
+	if dangerList then return dangerList end
+	if DangerM and DangerM.add then
+		for _, v in pairs(debug.getupvalues(DangerM.add)) do
+			if type(v) == "table" then dangerList = v break end
+		end
+	end
+	return dangerList
+end
+local dodgeParams = RaycastParams.new()
+dodgeParams.FilterType = Enum.RaycastFilterType.Exclude
+local DIRS = {}
+for i = 0, 15 do local a = i * math.pi / 8 DIRS[#DIRS + 1] = Vector3.new(math.cos(a), 0, math.sin(a)) end
+local STEPS = {7, 11, 16, 22, 30, 40, 52, 66}
+local function flatDist(a, b) return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnitude end
+local function activeDangers()
+	local list = getDangerList()
+	local out, now = {}, os.clock()
+	for _, it in ipairs(list or {}) do
+		local pos = it.position
+		if typeof(pos) == "Instance" then pos = pos:IsA("Attachment") and pos.WorldPosition or (pos:IsA("BasePart") and pos.Position) end
+		if typeof(pos) == "Vector3" and tonumber(it.radius) and (it.ends or 0) > now then
+			out[#out + 1] = {pos = pos, r = it.radius, due = it.due, kind = it.kind}
+		end
+	end
+	return out
+end
+local function safeSpot(p, ds, margin)
+	for _, d in ipairs(ds) do
+		if flatDist(p, d.pos) <= d.r + margin and math.abs(p.Y - d.pos.Y) <= d.r + 6 then return false end
+	end
+	return true
+end
+local function pickEscape(root, ds, toward)
+	local me = root.Position
+	dodgeParams.FilterDescendantsInstances = {char(), workspace.CurrentCamera, workspace:FindFirstChild("ZY_Effects"), workspace:FindFirstChild("ZY_Zombies")}
+	for _, dist in ipairs(STEPS) do
+		local best, bestScore
+		for _, dir in ipairs(DIRS) do
+			local cand = me + dir * dist
+			if safeSpot(cand, ds, 3) then
+				local wall = workspace:Raycast(me + Vector3.new(0, 1, 0), dir * dist, dodgeParams)
+				local floor = not wall and workspace:Raycast(cand + Vector3.new(0, 4, 0), Vector3.new(0, -14, 0), dodgeParams)
+				if floor then
+					local score = toward and -dir:Dot(Vector3.new(toward.X - me.X, 0, toward.Z - me.Z).Unit) or 0
+					if not bestScore or score < bestScore then best, bestScore = floor.Position, score end
+				end
+			end
+		end
+		if best then return best end
+	end
+	return nil
+end
+local function setSprint(on)
+	if dodge.sprint == on then return end
+	dodge.sprint = on
+	local word = BindsC and select(2, pcall(BindsC.word, "Sprint"))
+	local kc = type(word) == "string" and Enum.KeyCode[word]
+	if kc then pcall(VIM.SendKeyEvent, VIM, on, kc, false, game) end
+end
+task.spawn(function()
+	while alive() do
+		local h = hum()
+		local root = char() and char():FindFirstChild("HumanoidRootPart")
+		local was = dodge.active
+		dodge.active = false
+		if allOn("dodgeOn") and h and root and h.Health > 0 then
+			local ds = activeDangers()
+			local inside
+			for _, d in ipairs(ds) do
+				if flatDist(root.Position, d.pos) <= d.r + 2 and math.abs(root.Position.Y - d.pos.Y) <= d.r + 6 then inside = d break end
+			end
+			if inside then
+				dodge.active = true
+				if not was then dodge.n += 1; dodge.kind = tostring(inside.kind) end
+				local goal = workspace:GetAttribute("ZY_ObjectivePos")
+				local spot = (dodge.spot and safeSpot(dodge.spot, ds, 2)) and dodge.spot or pickEscape(root, ds, typeof(goal) == "Vector3" and goal or nil)
+				dodge.spot = spot
+				if spot then
+					h:MoveTo(spot)
+				else
+					local away = Vector3.new(root.Position.X - inside.pos.X, 0, root.Position.Z - inside.pos.Z)
+					h:MoveTo(root.Position + (away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)) * 20)
+				end
+				if e.dodgeSprint then setSprint(true) end
+				ast.noADS = e.dodgeSprint and true or nil
+			end
+		end
+		if not dodge.active then
+			ast.noADS = nil
+			dodge.spot = nil
+			if dodge.sprint then setSprint(false) end
+			if was then dodge.justEnded = true end
+		end
+		task.wait(0.05)
+	end
+end)
+
 local ost = {status = "ปิดอยู่", prompts = 0, caches = 0, path = nil, wp = 0, goal = nil, lastCalc = 0, lastProg = 0,
 	bestD = math.huge, log = {}}
 getgenv().__ZDZDBG.ost = ost
@@ -475,26 +726,20 @@ conns[#conns + 1] = workspace.DescendantRemoving:Connect(function(d) promptSet[d
 local function usePromptsNear(origin, radius, onlyCache)
 	local used = 0
 	for pp in pairs(promptSet) do
+		if dodge.active then break end
 		if pp.Parent and pp.Enabled and not SKIP_PROMPT[string.upper(pp.ActionText or "")] then
 			local isCache = tostring(pp.ObjectText):lower():find("cache") ~= nil
 			if not onlyCache or isCache then
 				local pos = promptPos(pp)
 				if pos and (pos - origin).Magnitude <= radius then
 					local root = char() and char():FindFirstChild("HumanoidRootPart")
-					groundBusy += 1
-					if root and e.hoverOn then
-						root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
-						root.AssemblyLinearVelocity = Vector3.zero
-						task.wait(0.1)
-					elseif root and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 1 then
+					if root and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 1 then
 						local h = hum()
 						if h then h:MoveTo(pos) end
 						local t0 = os.clock()
 						while os.clock() - t0 < 4 and root.Parent and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 2 do task.wait(0.1) end
 					end
-					local okHold = holdPrompt(pp)
-					groundBusy -= 1
-					if okHold then
+					if holdPrompt(pp) then
 						used += 1
 						if isCache then ost.caches += 1 else ost.prompts += 1 end
 						push(ost.log, ("กด %s · %s"):format(tostring(pp.ActionText), tostring(pp.ObjectText)))
@@ -511,24 +756,10 @@ local function walkStep(goal)
 	local h = hum()
 	if not root or not h or h.Health <= 0 then return end
 	local d = (goal - root.Position).Magnitude
-	if e.hoverOn then
-		local flat = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
-		if flat.Magnitude > 0.5 then
-			root.CFrame = root.CFrame + flat.Unit * math.min(flat.Magnitude, 25)
-			root.AssemblyLinearVelocity = Vector3.zero
-		end
-		return
-	end
-	if e.objMove == "Teleport" then
-		local step = math.min(d, 40)
-		root.CFrame = CFrame.new(root.Position + (goal - root.Position).Unit * step + Vector3.new(0, 1, 0))
-		root.AssemblyLinearVelocity = Vector3.zero
-		return
-	end
 	local now = os.clock()
 	if d < ost.bestD - 1.5 then ost.bestD, ost.lastProg = d, now end
 	local stuck = now - ost.lastProg > 2.5
-	if not ost.path or ost.goal ~= goal or now - ost.lastCalc > 4 or stuck then
+	if not ost.path or not ost.goal or (ost.goal - goal).Magnitude > 8 or now - ost.lastCalc > 4 or stuck then
 		ost.goal, ost.lastCalc = goal, now
 		if stuck then ost.lastProg, ost.bestD = now, d; h.Jump = true end
 		local path = PFS:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6})
@@ -553,7 +784,8 @@ end
 task.spawn(function()
 	while alive() do
 		local h = hum()
-		if inMission and h and h.Health > 0 and not (CC and CC.picking) then
+		if dodge.justEnded then dodge.justEnded = false; ost.path = nil end
+		if inMission and h and h.Health > 0 and not (CC and CC.picking) and not dodge.active then
 			if allOn("cacheOn") then
 				local root = char() and char():FindFirstChild("HumanoidRootPart")
 				if root then pcall(usePromptsNear, root.Position, 45, true) end
@@ -563,10 +795,11 @@ task.spawn(function()
 				local root = char() and char():FindFirstChild("HumanoidRootPart")
 				if typeof(goal) == "Vector3" and root then
 					local d = (goal - root.Position).Magnitude
-					if e.hoverOn then d = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z).Magnitude end
 					ost.status = ("%s · %d m · %s"):format(tostring(workspace:GetAttribute("ZY_Objective") or "-"), math.floor(d),
 						tostring(workspace:GetAttribute("ZY_Phase") or "-"))
-					if d > 9 then
+					if moveReq.goal or hst.chase then
+						-- the pickup walker / pack chase below owns the legs this tick
+					elseif d > 9 then
 						pcall(walkStep, goal)
 					else
 						ost.path = nil
@@ -578,64 +811,72 @@ task.spawn(function()
 			else
 				ost.status = "ปิดอยู่"
 			end
+			local root = char() and char():FindFirstChild("HumanoidRootPart")
+			if root and moveReq.goal then
+				pcall(walkStep, moveReq.goal)
+			elseif root and hst.chase then
+				if (hst.chase - root.Position).Magnitude > 28 then pcall(walkStep, hst.chase) else ost.path = nil; h:MoveTo(root.Position) end
+			end
 		end
-		task.wait(e.objMove == "Teleport" and 0.15 or 0.1)
+		task.wait(0.1)
 	end
 end)
 
--- ------------------------------------------------------------------ hover above the horde
--- keeps the character a fixed height above the ground under it (or above the nearest zombie), so walkers and
--- runners can't reach. Spitters' acid, jumpers and bosses still land hits. Pauses while a hop / prompt needs the ground.
-local hst = {status = "ปิดอยู่"}
+-- ------------------------------------------------------------------ pack chase
+-- the server anti-cheat logs SPEED / NO-CLIP / FLYING / AIM (flag -> pull back -> kick -> ban). Hover got this
+-- account kicked, so every movement here is plain Humanoid walking at the game's own speed.
 getgenv().__ZDZDBG.hst = hst
-local downParams = RaycastParams.new()
-downParams.FilterType = Enum.RaycastFilterType.Exclude
--- floor under the character (cast from the character, not from the sky, so indoors it finds the floor, not the
--- roof) and the room left above it, so the hover never pushes into a ceiling
-local function groundBelow(x, y, z)
-	local zf = workspace:FindFirstChild("ZY_Zombies")
-	downParams.FilterDescendantsInstances = {char(), workspace.CurrentCamera, workspace:FindFirstChild("ZY_Effects"), zf}
-	local hit = workspace:Raycast(Vector3.new(x, y + 1, z), Vector3.new(0, -400, 0), downParams)
-	if not hit then return nil, nil end
-	local gy = hit.Position.Y
-	local up = workspace:Raycast(Vector3.new(x, gy + 3, z), Vector3.new(0, 60, 0), downParams)
-	return gy, up and (up.Position.Y - gy) or math.huge
+-- pack chase (walking): walk to about 28 studs from the densest pack near the objective so it's in range and in
+-- sight; when no zombies are left near the objective, the follower goes back to the objective.
+-- Chase radius around the objective: 30 studs while a zone must be held, 90 otherwise, none while boarding the evac.
+local function chaseRadius()
+	local phase = tostring(workspace:GetAttribute("ZY_Phase") or "")
+	local text = tostring(workspace:GetAttribute("ZY_Objective") or ""):upper()
+	if phase == "Board" or phase == "Over" or text:find("EVAC") or text:find("BIRD") and not text:find("HOLD") then return 0 end
+	if phase == "Hold" or text:find("HOLD") or text:find("DEFEND") or text:find("PROTECT") then return 30 end
+	return tonumber(e.chaseRadius) or 90
 end
-local hoverConn = RunService.Heartbeat:Connect(function()
-	if not alive() then return end
-	if not (e.hoverOn and inMission) then hst.status = "ปิดอยู่" return end
-	if groundBusy > 0 or (CC and CC.picking) then hst.status = "ลงพื้นชั่วคราว" return end
-	local c = char()
-	local root = c and c:FindFirstChild("HumanoidRootPart")
-	local h = hum()
-	if not root or not h or h.Health <= 0 then return end
-	local x, z = root.Position.X, root.Position.Z
-	if e.hoverMode == "Zombie" and not allOn("objOn") then
-		local best, bd
-		pcall(ZR.targets, recs)
-		for _, r in ipairs(recs) do
-			if r.position and not r.thrall then
-				local dd = (Vector3.new(r.position.X, 0, r.position.Z) - Vector3.new(x, 0, z)).Magnitude
-				if dd < 120 and (not bd or dd < bd) then best, bd = r, dd end
+local packRecs = {}
+task.spawn(function()
+	while alive() do
+		hst.chase, hst.pack = nil, 0
+		local root = char() and char():FindFirstChild("HumanoidRootPart")
+		if e.chaseOn and inMission and root and ZR and not moveReq.goal then
+			local goal = workspace:GetAttribute("ZY_ObjectivePos")
+			local center = (typeof(goal) == "Vector3" and allOn("objOn")) and goal or root.Position
+			local radius = (typeof(goal) == "Vector3" and allOn("objOn")) and chaseRadius() or 120
+			if radius > 0 and pcall(ZR.targets, packRecs) then
+				local pts = {}
+				for _, r in ipairs(packRecs) do
+					if r.position and not r.thrall and (Vector3.new(r.position.X - center.X, 0, r.position.Z - center.Z)).Magnitude <= radius then
+						pts[#pts + 1] = r.position
+					end
+				end
+				local bestN, bestP, bestD = 0, nil, math.huge
+				for i = 1, #pts do
+					local n = 0
+					for j = 1, #pts do
+						if (pts[i] - pts[j]).Magnitude <= 20 then n += 1 end
+					end
+					local d = (pts[i] - root.Position).Magnitude
+					if n > bestN or (n == bestN and d < bestD) then bestN, bestP, bestD = n, pts[i], d end
+				end
+				local now = os.clock()
+				if bestP and bestN >= 3 and now >= (hst.coolUntil or 0) then
+					hst.since = hst.since or now
+					if now - hst.since > 25 then
+						hst.since, hst.coolUntil = nil, now + 15
+					else
+						hst.chase, hst.pack = bestP, bestN
+					end
+				else
+					hst.since = nil
+				end
 			end
 		end
-		if best then
-			local step = math.min(bd, 3)
-			local dir = Vector3.new(best.position.X - x, 0, best.position.Z - z)
-			if dir.Magnitude > 0.1 then x, z = x + dir.Unit.X * step, z + dir.Unit.Z * step end
-		end
+		task.wait(0.25)
 	end
-	local want = tonumber(e.hoverHeight) or 15
-	local gy, room = groundBelow(x, root.Position.Y, z)
-	if not gy then return end
-	local lift = math.min(want, (room or math.huge) - 4)
-	if lift < 5 then hst.status = "เพดานต่ำ เดินบนพื้น" return end
-	local ty = gy + lift
-	root.CFrame = CFrame.new(x, ty, z) * (root.CFrame - root.CFrame.Position)
-	root.AssemblyLinearVelocity = Vector3.zero
-	hst.status = ("ลอยสูง %d studs เหนือพื้น"):format(math.floor(ty - gy))
 end)
-conns[#conns + 1] = hoverConn
 
 -- ------------------------------------------------------------------ upgrades
 local RAR_RANK = {}
@@ -830,21 +1071,22 @@ local shootLbl = SR:Label({Text = "-"})
 local ML = Tabs.Mission:Section({Side = "Left"})
 ML:Header({Text = "โหมด AFK ภารกิจ"})
 ML:Toggle({Name = "⭐ ลงภารกิจแล้วทำทุกอย่างให้ (เปิดทุกอัน)", Default = e.allOn, Callback = function(v) e.allOn = v; sv() end}, "ZDZAll")
-ML:Label({Text = "เปิดอันนี้อันเดียว = ยิง + รีโหลด + Q/E/G + เดินไปเป้าหมาย + กด F ที่เป้าหมาย\n+ เปิดกล่องอัปเกรด + เลือกการ์ด + เก็บกล่อง/Supply + Replay\n(ทำงานเฉพาะในเซิร์ฟภารกิจ ปุ่มย่อยข้างล่างไม่ต้องเปิด)"})
+ML:Label({Text = "เปิดอันนี้อันเดียว = ยิง + รีโหลด + Q/E/G + เดินไปเป้าหมาย + กด F ที่เป้าหมาย\n+ หลบสกิลบอส + เปิดกล่องอัปเกรด + เลือกการ์ด + เก็บกล่อง/Supply + Replay\n(ทำงานเฉพาะในเซิร์ฟภารกิจ ปุ่มย่อยข้างล่างไม่ต้องเปิด)"})
 ML:Toggle({Name = "Auto เดินไปเป้าหมาย + กด F ที่เป้าหมาย", Default = e.objOn, Callback = function(v) e.objOn = v; sv() end}, "ZDZObj")
-preset(ML, "วิธีไปเป้าหมาย", {"Walk", "Teleport"}, function(v) return v == "Walk" and "เดิน (หาทางเอง)" or "วาร์ปทีละ 40 studs" end, e.objMove, "ZDZObjMove", function(v) e.objMove = v end)
-ML:Toggle({Name = "ลอยเหนือฝูงซอมบี้ (มือตีไม่ถึง)", Default = e.hoverOn, Callback = function(v) e.hoverOn = v; sv() end}, "ZDZHover")
-preset(ML, "└ ความสูง", {8, 12, 15, 20, 30}, function(v) return v .. " studs" end, e.hoverHeight, "ZDZHoverH", function(v) e.hoverHeight = v end)
-preset(ML, "└ ลอยตรงไหน", {"Route", "Zombie"}, function(v) return v == "Route" and "ตามทางไปเป้าหมาย" or "บนหัวซอมบี้ใกล้สุด (ตอนปิดเดินไปเป้าหมาย)" end,
-	e.hoverMode, "ZDZHoverMode", function(v) e.hoverMode = v end)
-ML:Label({Text = "ตัวที่พ่นกรด/กระโดด/บอส ยังโดนได้ · ลงพื้นเองตอนกด F / เก็บกล่อง\nเกมมี CheatLog: ลอยนานๆ เสี่ยงกว่าเดิน"})
+ML:Toggle({Name = "Auto หลบสกิลบอส / กรด / วงระเบิด", Default = e.dodgeOn, Callback = function(v) e.dodgeOn = v; sv() end}, "ZDZDodge")
+ML:Toggle({Name = "└ วิ่ง (Sprint) ตอนหลบ", Default = e.dodgeSprint, Callback = function(v) e.dodgeSprint = v; sv() end}, "ZDZDodgeSprint")
+ML:Label({Text = "อ่านวงเตือนของเกมเอง (กระทืบ, คลื่นกระแทก, ลำแสง, บ่อกรด, ก้อนที่ตัวพ่นปามา)\nยืนอยู่ในวงเมื่อไหร่ เดินออกไปจุดที่ใกล้สุดที่ปลอดภัยและไม่มีกำแพงขวาง"})
+ML:Toggle({Name = "Auto เดินไล่ฝูงซอมบี้ (หมดแล้วกลับไปเป้าหมาย)", Default = e.chaseOn, Callback = function(v) e.chaseOn = v; sv() end}, "ZDZChase")
+preset(ML, "└ ไล่ห่างจากเป้าหมายไม่เกิน", {40, 60, 90, 150}, function(v) return v .. " studs" end, e.chaseRadius, "ZDZChaseR", function(v) e.chaseRadius = v end)
+ML:Label({Text = "เดินไปให้ฝูงที่ใหญ่สุดอยู่ห่าง ~28 studs แล้วยืนยิง · ตอนเฝ้าจุด (HOLD) ไล่แค่ 30 studs รอบจุด\nเดินด้วยความเร็วปกติของเกม ไม่วาร์ป/ไม่ลอย (เกมมี anti-cheat เตะ SPEED/FLY/NOCLIP)"})
 ML:Toggle({Name = "Auto เปิดกล่องอัปเกรด (Upgrade cache) ใกล้ตัว", Default = e.cacheOn, Callback = function(v) e.cacheOn = v; sv() end}, "ZDZCache")
 ML:Header({Text = "ในภารกิจ"})
 ML:Toggle({Name = "Auto เลือกการ์ดอัปเกรด (แรร์สุด)", Default = e.pickOn, Callback = function(v) e.pickOn = v; sv() end}, "ZDZPick")
 ML:Toggle({Name = "Auto Replay เมื่อจบภารกิจ", Default = e.replayOn, Callback = function(v) e.replayOn = v; sv() end}, "ZDZReplay")
 ML:Toggle({Name = "Auto Continue (ช่วงพักระหว่างชั้น)", Default = e.continueOn, Callback = function(v) e.continueOn = v; sv() end}, "ZDZCont")
-ML:Toggle({Name = "Auto เก็บกล่องของขวัญทั้งแมพ (วาร์ปไป-กลับ)", Default = e.presentOn, Callback = function(v) e.presentOn = v; sv() end}, "ZDZPresent")
-ML:Toggle({Name = "Auto เก็บ Supply (วาร์ปไป-กลับ)", Default = e.supplyOn, Callback = function(v) e.supplyOn = v; sv() end}, "ZDZSupply")
+ML:Toggle({Name = "Auto เก็บกล่องของขวัญ", Default = e.presentOn, Callback = function(v) e.presentOn = v; sv() end}, "ZDZPresent")
+ML:Toggle({Name = "Auto เก็บ Supply", Default = e.supplyOn, Callback = function(v) e.supplyOn = v; sv() end}, "ZDZSupply")
+preset(ML, "└ วิธีเก็บ", {"Walk", "Hop"}, function(v) return v == "Walk" and "เดินไปเก็บ (ในระยะ 120 studs)" or "วาร์ปไป-กลับ (เสี่ยงโดนเตะ SPEED)" end, e.pickMove, "ZDZPickMove", function(v) e.pickMove = v end)
 ML:Label({Text = "กล่องไม่มีปุ่มเก็บ เซิร์ฟเวอร์เช็คว่าตัวอยู่ใกล้ไม่เกิน ~5 studs\nเลยวาร์ปไปแตะ ~0.3 วิ แล้ววาร์ปกลับที่เดิม"})
 ML:Header({Text = "เริ่มภารกิจจาก HQ"})
 ML:Toggle({Name = "Auto เริ่มภารกิจ (ตอนอยู่ HQ)", Default = e.startOn, Callback = function(v) e.startOn = v; sv() end}, "ZDZStart")
@@ -908,7 +1150,8 @@ local function missionText()
 	return table.concat({
 		"อยู่ที่: " .. (inHQ and "HQ (ล็อบบี้)" or inMission and "ภารกิจ" or tostring(game.PlaceId)) .. (e.allOn and " · โหมด AFK เปิด" or ""),
 		"เป้าหมาย: " .. ost.status,
-		"ลอย: " .. hst.status,
+		("หลบ: %s · หลบไปแล้ว %d ครั้ง (ล่าสุด %s)"):format(dodge.active and "กำลังหลบ" or "-", dodge.n, dodge.kind),
+		"ไล่ฝูง: " .. (hst.chase and ("ฝูง %d ตัว"):format(hst.pack or 0) or ((hst.coolUntil or 0) > os.clock() and "พัก กลับไปเป้าหมาย" or "-")),
 		("กด F ที่เป้าหมาย %d · เปิดกล่องอัปเกรด %d"):format(ost.prompts, ost.caches),
 		#ost.log > 0 and table.concat(ost.log, "\n", 1, math.min(#ost.log, 3)) or "",
 		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d"):format(mst.picks, mst.replays, mst.continues, mst.starts),
