@@ -113,13 +113,23 @@ end
 local function curling() local c = char(); return c and c:GetAttribute("Curling") == true end
 
 task.spawn(function()
-	local gap = 1 / math.max(1, (tonumber(StrengthCfg.Clicks) or 6) - 0.3)
+	-- the server counts at most Strength.Clicks per rolling second (measured: 15/s gave the same curls as 5.5/s),
+	-- so fill that window exactly like the game's own click handler and no more
+	local cap = tonumber(StrengthCfg.Clicks) or 6
+	local stamps = {}
 	while alive() do
 		if e.gymClick and curling() then
-			gst.status = "กำลังกดฝึก"
-			fire("Gym", "Click")
-			gst.clicks += 1
-			task.wait(gap)
+			gst.status = "กำลังกดฝึก (" .. cap .. " ครั้ง/วิ เต็มลิมิตเกม)"
+			local now = os.clock()
+			while stamps[1] and now - stamps[1] > 1.03 do table.remove(stamps, 1) end
+			if #stamps < cap then
+				stamps[#stamps + 1] = now
+				fire("Gym", "Click")
+				gst.clicks += 1
+				task.wait()
+			else
+				task.wait(math.max(0, 1.03 - (now - stamps[1])))
+			end
 		else
 			gst.status = e.gymClick and "รอยืนบนที่ยกเวท" or "ปิดอยู่"
 			task.wait(0.3)
