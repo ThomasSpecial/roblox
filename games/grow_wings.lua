@@ -506,6 +506,11 @@ local function climbCost(y0, y1)
 	return math.max(0, at(y1) - at(y0))
 end
 local islands = nil
+-- flying sideways costs too, and in thin air it empties the bar in seconds
+local function flatCost(dist, y)
+	return dist * C.ThinAirAt(math.max(0, y)) * C.Stamina.HorizontalCostPerStud * (tonumber(wing().CostMult) or 1)
+		* (1 - (tonumber(attr("T_CostForward")) or 0)) * (1 - (tonumber(attr("T_CostAll")) or 0)) * 1.1
+end
 local function islandList()
 	if islands then return islands end
 	islands = {}
@@ -604,15 +609,17 @@ local function route(y0, y1, bar, at)
 	mx = (bar or mx) * 0.8
 	local r1, r2 = charges()
 	local stops, y = {waits = 0}, y0
+	local from = Vector3.zero
 	for _ = 1, 14 do
+		local side = at and flatCost(Vector3.new(at.X - from.X, 0, at.Z - from.Z).Magnitude, y) + flatCost(60, y1) or 0
 		local cost, a, b, h = bestLeg(y, y1, r1, r2, mx)
-		if cost <= mx then stops.burst = h return stops end
+		if cost + side <= mx then stops.burst = h return stops end
 		local last = stops[#stops]
 		if last and last.wait == 0 and charged() and math.max(r1, r2 < 99 and r2 or 0) > 0 then
 			local w = math.max(r1, r2 < 99 and r2 or 0)
 			local z = r2 < 99 and 0 or r2
 			local cost2, _, _, h2 = bestLeg(y, y1, 0, z, mx)
-			if cost2 <= mx then
+			if cost2 + side <= mx then
 				last.wait = w; stops.waits += w; stops.burst = h2
 				return stops
 			end
@@ -640,7 +647,7 @@ local function route(y0, y1, bar, at)
 		end
 		if not best then return nil end
 		stops[#stops + 1] = {pos = best, wait = 0, burst = bc[3]}
-		y, r1, r2 = best.Y, bc[1], bc[2]
+		y, r1, r2, from = best.Y, bc[1], bc[2], best
 	end
 	return nil
 end
@@ -666,6 +673,13 @@ function flyTo(goal, near, step, burst)
 		if not g then return false end
 		if (g - pos).Magnitude <= near then return true end
 		if exhausted() then return false end
+		local holding = carryCount() > 0
+		if pos.Y > 4600 and g.Y - pos.Y > -300 then
+			local st, mx = stamina()
+			if st < mx * (holding and 0.25 or 0.06) then
+				if surge() and abilityLeft() <= 0 then useAbility() else vst.saved = os.clock() return false end
+			end
+		end
 		local fv, dy = Vector3.new(g.X - pos.X, 0, g.Z - pos.Z), g.Y - pos.Y
 		if dy > 20 and surge() then
 			local st, mx = stamina()
@@ -677,7 +691,8 @@ function flyTo(goal, near, step, burst)
 		local cs = tonumber(attr("CarryScale")) or 0
 		if cs > 2 and carryCount() > 0 then local okC, m = pcall(C.CarrySpeedMult, cs); speed *= okC and tonumber(m) or 1 end
 		local mv = Vector3.zero
-		if fv.Magnitude > 0.01 then mv = fv.Unit * math.min(fv.Magnitude, speed * dt) end
+		-- going down: dive first, cross over where the air is thick and cheap
+		if fv.Magnitude > 0.01 and not (dy < -300 and pos.Y > 4600) then mv = fv.Unit * math.min(fv.Magnitude, speed * dt) end
 		local vy = math.clamp(dy, -(dy < -120 and dive or down) * dt, up * dt)
 		pos += mv + Vector3.new(0, vy, 0)
 		h.CFrame = CFrame.new(pos)
@@ -723,8 +738,11 @@ local function pickRare(fromY, bar)
 			if p and (not bestInc or inc > bestInc) then
 				local stops
 				if bar then 
-					local c, _, _, h = bestLeg(fromY, p.Y, charges())
-					stops = c <= bar * 0.6 and {burst = h} or nil
+					local h = hrp()
+					local _, mx = stamina()
+					local need = climbCost(fromY, p.Y) * 1.2
+						+ (h and flatCost(Vector3.new(p.X - h.Position.X, 0, p.Z - h.Position.Z).Magnitude + 60, math.max(fromY, p.Y)) or math.huge) * 1.2
+					stops = bar - need >= mx * 0.35 and {} or nil
 				else
 					stops = route(fromY, p.Y, nil, p)
 				end
@@ -834,6 +852,7 @@ local function rareTrip()
 	local inst, stops = pickRare(startY(), nil)
 	if not inst then return end
 	vst.trips += 1
+	local gotNow = 0
 	do
 		local p0 = petPos(inst:GetAttributes())
 		vst.status = "โดดแทรมโพลีนขึ้นไป"
@@ -876,10 +895,11 @@ local function rareTrip()
 			if carryCount() > c0 and (tries > 0 or gone) then
 				vst.skip[inst.Name] = os.clock() + 120 -- its State attribute lags behind, never pick it twice
 				vst.caught += 1
+				gotNow += 1
 				push(vst.log, "จับได้ " .. label)
 			else
 				vst.skip[inst.Name] = os.clock() + 120
-				push(vst.log, (tries > 0 and "เซิร์ฟเวอร์ไม่ให้จับ " or (not inst.Parent or inst:GetAttribute("State") ~= "Wild") and "มีคนเอาไปก่อน " or late() and "เวลาไม่พอก่อนหมอกลง ถอยก่อน " or exhausted() and "แรงหมดกลางทาง " or "ไปไม่ถึง ") .. label)
+				push(vst.log, (tries > 0 and "เซิร์ฟเวอร์ไม่ให้จับ " or (not inst.Parent or inst:GetAttribute("State") ~= "Wild") and "มีคนเอาไปก่อน " or late() and "เวลาไม่พอก่อนหมอกลง ถอยก่อน " or exhausted() and "แรงหมดกลางทาง " or vst.saved and os.clock() - vst.saved < 4 and "แรงใกล้หมด ถอยก่อนเพ็ทหลุด " or "ไปไม่ถึง ") .. label)
 				if tries >= 3 then vst.blocked = os.clock() + 180 end
 			end
 		else
@@ -898,12 +918,21 @@ local function rareTrip()
 	-- fly back down (no warp) and land at home
 	vst.status = "บินกลับบ้าน"
 	local t0, h = os.clock(), hrp()
+	local had, slipped = carryCount(), exhausted()
 	if h and e.flyOn then flyTo(function() return HOME end, 2) end
 	h = hrp()
 	while alive() and h and h.Parent and carryCount() > 0 and os.clock() - t0 < 300 do
 		h.AssemblyLinearVelocity = Vector3.new(0, exhausted() and -60 or -8, 0)
 		if h.Position.Y < GROUND + 12 then break end
 		task.wait(0.2)
+	end
+	if exhausted() then slipped = true end
+	if gotNow > 0 and (slipped or had < gotNow) then
+		vst.lost = (vst.lost or 0) + math.max(1, gotNow - had)
+		push(vst.log, ("⚠ แรงหมด เพ็ทหลุดมือ %d ตัว"):format(math.max(1, gotNow - had)))
+	elseif had > 0 then
+		vst.home = (vst.home or 0) + had
+		push(vst.log, ("ถึงบ้านครบ %d ตัว"):format(had))
 	end
 	task.wait(1.5)
 end
@@ -1493,7 +1522,7 @@ end
 local function farmText()
 	return table.concat({
 		"วาร์ปจับ: " .. pst.status,
-		("บินจับ Cosmic+: %s · ได้ %d ตัว / %d เที่ยว · สกิล %d ครั้ง"):format(vst.status, vst.caught, vst.trips, vst.abil or 0),
+		("บินจับ Cosmic+: %s · ถึงบ้าน %d ตัว / %d เที่ยว · สกิล %d ครั้ง"):format(vst.status, vst.home or 0, vst.trips, vst.abil or 0),
 		("จับได้ %d · พาเข้าบ้าน %d · จับพลาด %d · ถืออยู่ %d/%d"):format(pst.caught, pst.banked, pst.fails, carryCount(), carryCap()),
 		("สตามิน่า %d%% · กลับเติม %d ครั้ง%s"):format(math.floor(stamina() / select(2, stamina()) * 100), pst.refills, pst.ceil < math.huge and (" · พักโซนสูงกว่า " .. math.floor(pst.ceil)) or ""),
 		("ฝึกแรง: %s · แรงสูงสุด %s%s"):format(rst.status, short(select(2, stamina())), rst.base and os.clock() - rst.at > 20 and (" · +%s/นาที"):format(short((select(2, stamina()) - rst.base) / (os.clock() - rst.at) * 60)) or ""),
