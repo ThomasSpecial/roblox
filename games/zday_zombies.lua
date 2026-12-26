@@ -1206,7 +1206,8 @@ task.spawn(function()
 			push(mst.log, "ออกจากภารกิจ (Leave) เพื่อเข้าเรดใหม่")
 		end
 		local stage = workspace:GetAttribute("ZY_RaidStage")
-		if e.raidStart and inHQ and stage == "Muster" and workspace:GetAttribute("ZY_RaidStarts") == nil then
+		-- muster rooms show up on either place (HQ or the missions place)
+		if e.raidStart and stage == "Muster" and workspace:GetAttribute("ZY_RaidStarts") == nil then
 			local opens = workspace:GetAttribute("ZY_RaidOpens")
 			if opens and opens <= workspace:GetServerTimeNow() and os.clock() - (mst.lastRaidStart or 0) > 3 then
 				mst.lastRaidStart = os.clock()
