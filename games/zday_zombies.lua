@@ -341,7 +341,22 @@ local function aimStep()
 			end
 		end
 	end
-	table.sort(cands, function(a, b) return (a.p or a.d) < (b.p or b.d) end)
+	-- order by how cheap the shot is: degrees of turn from where the gun points now (turning is the time when
+	-- nothing fires), plus distance (small target, damage falloff past 150 studs). Threats jump the queue: a
+	-- lancer aiming at us, or anything inside 15 studs.
+	local okLk, lookNow = pcall(function() return CC.aimCFrame.LookVector end)
+	for _, c in ipairs(cands) do
+		local sc = c.r.cfg and tonumber(c.r.cfg.Scale) or 1
+		local tp = c.r.position + Vector3.new(0, 2 * sc, 0)
+		local turn = okLk and math.deg(math.acos(math.clamp(lookNow:Dot((tp - from).Unit), -1, 1))) or 0
+		c.a = turn
+		-- ~1 degree of turn costs about as much as 4 studs inside 120; far zombies are small (shots wait for the
+		-- crosshair to sit on a sliver) and take falloff damage, so distance past 120 counts heavily
+		c.s = turn + c.d * 0.25 + math.max(0, c.d - 120) * 0.6
+		if getgenv().__ZDZnearPick then c.s = c.d end
+		if c.p then c.s = -2000 + c.p elseif c.d < 15 then c.s = -1000 + c.d end
+	end
+	table.sort(cands, function(a, b) return a.s < b.s end)
 	local best, bestD, bestP
 	if ast.target then
 		for _, c in ipairs(cands) do
@@ -352,9 +367,9 @@ local function aimStep()
 				break
 			end
 		end
-		-- switch only for a zombie that is much closer (or about to reach melee range)
+		-- stay on the current target until it dies; leave it only for a threat (lancer / inside 15 studs)
 		local first = cands[1]
-		if best and first and first.r.id ~= best.id and (first.p or first.d < 15 or first.d < bestD * 0.55) then best = nil end
+		if best and first and first.r.id ~= best.id and (first.p or (first.d < 15 and bestD >= 15)) then best = nil end
 	end
 	for i = 1, best and 0 or math.min(#cands, 25) do
 		local c = cands[i]
