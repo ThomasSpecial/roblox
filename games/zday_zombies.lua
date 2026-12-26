@@ -130,6 +130,27 @@ local function canRebirth()
 end
 local function curling() local c = char(); return c and c:GetAttribute("Curling") == true end
 
+-- the game's own click handler (Gym.onInput): it fires the same "Click" remote but also feeds the click meter
+-- (the white bar turns yellow) and its local rate window, so going through it looks exactly like a real click
+local gymInput
+local function findGymInput()
+	if gymInput then return gymInput end
+	if not getgc then return nil end
+	for _, f in ipairs(getgc(false)) do
+		if type(f) == "function" and islclosure(f) and debug.info(f, "n") == "onInput" and tostring(debug.info(f, "s")):find("Gym") then
+			gymInput = f
+			break
+		end
+	end
+	return gymInput
+end
+local FAKE_CLICK = {UserInputType = Enum.UserInputType.MouseButton1, KeyCode = Enum.KeyCode.Unknown}
+local function gymClick()
+	local f = findGymInput()
+	if f and pcall(f, FAKE_CLICK, false) then return end
+	fire("Gym", "Click")
+end
+
 task.spawn(function()
 	-- the server counts at most Strength.Clicks per rolling second (measured: 15/s gave the same curls as 5.5/s),
 	-- so fill that window exactly like the game's own click handler and no more
@@ -142,7 +163,7 @@ task.spawn(function()
 			while stamps[1] and now - stamps[1] > 1.03 do table.remove(stamps, 1) end
 			if #stamps < cap then
 				stamps[#stamps + 1] = now
-				fire("Gym", "Click")
+				gymClick()
 				gst.clicks += 1
 				task.wait()
 			else
