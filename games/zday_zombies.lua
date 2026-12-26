@@ -1,0 +1,512 @@
+-- [🎅] Operation Z-Day: Zombies (HQ place 137591092988284, missions place 83114359505103, universe 10774046818)
+-- Gym (auto click / auto rebirth), Auto Shoot (lock nearest zombie inside the gun's own range, game fire rate),
+-- Auto upgrade pick, Auto Replay / Continue, Auto start mission, Auto claim daily + challenges. MacLib, RightShift.
+--
+-- How the game works (read from the client 2026-12-26, v104):
+--   Gym: remote Gym. Character attribute "Curling" = standing on a weight station. Gym:FireServer("Click") while
+--     curling, client caps it at Strength.Clicks (6) per rolling second. Gym:FireServer("Rebirth") when
+--     StrengthLevel >= RebirthAt and Strength.canRebirth(Rebirths). The client fires Gym "Rejoin" after
+--     Strength.AfkRejoin (1080 s) without input: Gym.update upvalue #19 holds the last-input clock.
+--   Shooting: WeaponController.fireOnce aims with CameraController.aimCFrame. CameraController.face(dir, pitch)
+--     sets the yaw/pitch the camera builds aimCFrame from. WeaponController.autoFire = true makes the game's own
+--     fire loop shoot at the gun's own rate (that's what the phone aim assist flips). ZombieRenderer.targets(t) lists
+--     live zombie records {id, position, body.parts.Head, cfg, thrall}; ZombieRenderer.identify(part) -> record.
+--   Upgrades.choose(key): pick from the open cache (state = upvalue 1 of choose: {id, choices, only, armed}),
+--     choices[key] = {name, rarity, rerollable}. Rarity order in Config.Upgrades.Rarities (Common 1 .. Legendary 4).
+--   Mission end: results screen button "Replay" -> Remotes.Replay:FireServer(). Rest screen -> Remotes.Continue.
+--   Start: Remotes.Play:FireServer("Solo"|"Queue", missionKey, difficulty) (Gauntlet = difficulty 1).
+--   Rewards: Remotes.Rewards:FireServer("Claim") when attr DailyReady; ("Quest", kind, index) for attr Challenges
+--     entries [id, progress, done, claimed] of kinds Daily / Weekly / Vault.
+
+getgenv().__ZDZ = (getgenv().__ZDZ or 0) + 1
+local G = getgenv().__ZDZ
+pcall(function() if getgenv().__ZDZW then getgenv().__ZDZW:Unload() end end)
+local function alive() return getgenv().__ZDZ == G end
+
+local setIdentity = setthreadidentity or set_thread_identity or setidentity or setthreadcontext
+local function restoreCaps() pcall(function() if setIdentity then setIdentity(8) end end) end
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HS = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local plr = Players.LocalPlayer
+
+local HQ_PLACE, MISSION_PLACE = 137591092988284, 83114359505103
+local Client = plr:WaitForChild("PlayerScripts"):WaitForChild("Client")
+local Remotes = RS:WaitForChild("Remotes")
+local Config = RS:WaitForChild("Shared"):WaitForChild("Config")
+local function req(name)
+	local m = Client:WaitForChild(name, 20)
+	if not m then return nil end
+	local ok, r = pcall(require, m)
+	return ok and r or nil
+end
+local CC = req("CameraController")
+local WC = req("WeaponController")
+local ZR = req("ZombieRenderer")
+local Upg = req("Upgrades")
+local Gym = req("Gym")
+local StrengthCfg = require(Config.Strength)
+local UpgCfg = require(Config.Upgrades)
+local Missions = require(Config.Missions)
+local Difficulty = require(Config.Difficulty)
+restoreCaps()
+
+local inHQ = game.PlaceId == HQ_PLACE
+local inMission = game.PlaceId == MISSION_PLACE
+
+-- ------------------------------------------------------------------ settings
+local SF = ("ZDayZombies/state_%d.json"):format(plr.UserId)
+local DEFAULTS = {
+	gymClick = false, gymRebirth = false,
+	shootOn = false, aimPart = "Head", shootRange = 300, shootBoss = true,
+	pickOn = false, replayOn = false, continueOn = false,
+	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
+	claimOn = false, antiAfk = false,
+}
+local e = {}
+pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
+for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
+local function sv()
+	pcall(function()
+		if makefolder and not isfolder("ZDayZombies") then makefolder("ZDayZombies") end
+		writefile(SF, HS:JSONEncode(e))
+	end)
+end
+
+local function fire(name, ...)
+	local r = Remotes:FindFirstChild(name)
+	if r then r:FireServer(...) return true end
+	return false
+end
+local function push(log, line)
+	table.insert(log, 1, os.date("%H:%M:%S ") .. line)
+	while #log > 8 do table.remove(log) end
+end
+local function char() return plr.Character end
+local function hum() local c = char(); return c and c:FindFirstChildOfClass("Humanoid") end
+local function attr(n) return plr:GetAttribute(n) end
+local function shown(gui)
+	if not gui or not gui:IsA("GuiObject") or not gui.Visible then return false end
+	local p = gui.Parent
+	while p and not p:IsA("ScreenGui") do
+		if p:IsA("GuiObject") and not p.Visible then return false end
+		p = p.Parent
+	end
+	return p == nil or p.Enabled
+end
+
+local gst = {clicks = 0, rebirths = 0, lastReb = 0, status = "ปิดอยู่", log = {}}
+local ast = {status = "ปิดอยู่", target = nil, dist = 0, setFire = false, locks = 0}
+local mst = {picks = 0, replays = 0, continues = 0, starts = 0, lastStart = 0, lastReplay = 0, lastCont = 0, log = {}}
+local rst = {claims = 0, tried = {}, log = {}}
+getgenv().__ZDZDBG = {e = e, gst = gst, ast = ast, mst = mst, rst = rst}
+
+-- ------------------------------------------------------------------ gym
+local function strengthLevel() return attr("StrengthLevel") or 0 end
+local function rebirthAt() return attr("RebirthAt") or StrengthCfg.First or 10 end
+local function canRebirth()
+	local ok, r = pcall(StrengthCfg.canRebirth, attr("Rebirths") or 0)
+	return strengthLevel() >= rebirthAt() and ok and r
+end
+local function curling() local c = char(); return c and c:GetAttribute("Curling") == true end
+
+task.spawn(function()
+	local gap = 1 / math.max(1, (tonumber(StrengthCfg.Clicks) or 6) - 0.3)
+	while alive() do
+		if e.gymClick and curling() then
+			gst.status = "กำลังกดฝึก"
+			fire("Gym", "Click")
+			gst.clicks += 1
+			task.wait(gap)
+		else
+			gst.status = e.gymClick and "รอยืนบนที่ยกเวท" or "ปิดอยู่"
+			task.wait(0.3)
+		end
+	end
+end)
+
+task.spawn(function()
+	while alive() do
+		if e.gymRebirth and canRebirth() and os.clock() - gst.lastReb > 6 then
+			gst.lastReb = os.clock()
+			fire("Gym", "Rebirth")
+			gst.rebirths += 1
+			push(gst.log, ("Rebirth (Strength Lv %d)"):format(strengthLevel()))
+		end
+		task.wait(1)
+	end
+end)
+
+-- keeps the gym's own "AFK -> rejoin" timer fresh (Gym.update upvalue 19 = last input clock)
+local function touchGymClock()
+	if not Gym or not Gym.update then return end
+	pcall(function()
+		local v = debug.getupvalue(Gym.update, 19)
+		if type(v) == "number" and v <= os.clock() + 1 then debug.setupvalue(Gym.update, 19, os.clock()) end
+	end)
+end
+
+-- ------------------------------------------------------------------ auto shoot
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.CollisionGroup = "Bullets"
+local recs = {}
+
+local function weaponRange()
+	local ok, w = pcall(WC.weapon)
+	if not ok or type(w) ~= "table" then return nil, nil end
+	return math.min(tonumber(w.Range) or 300, 300), w
+end
+local function canShoot()
+	if not (CC and WC and ZR) then return false end
+	if CC.lobby or CC.free or CC.scene ~= nil or CC.photo or CC.picking then return false end
+	if WC.blocked or WC.readying or WC.sheathed then return false end
+	local okA, able = pcall(WC.able)
+	if okA and not able then return false end
+	local h = hum()
+	return h and h.Health > 0
+end
+local function aimPoint(r)
+	local parts = r.body and r.body.parts
+	if e.aimPart == "Head" and parts and parts.Head then return parts.Head.Position end
+	local scale = r.cfg and r.cfg.Scale or 1
+	if e.aimPart ~= "Head" then return r.position + Vector3.new(0, 2 * scale, 0) end
+	return r.position + Vector3.new(0, 3.2 * scale, 0)
+end
+local function clearShot(from, point, r)
+	local hit = workspace:Raycast(from, point - from, rayParams)
+	if not hit then return true end
+	local ok, rec = pcall(ZR.identify, hit.Instance)
+	return ok and rec == r
+end
+
+local function releaseFire()
+	if ast.setFire and WC then WC.autoFire = false end
+	ast.setFire = false
+	ast.target = nil
+end
+
+local function aimStep()
+	if not e.shootOn or not canShoot() then
+		ast.status = e.shootOn and "รอ (ไม่อยู่ในภารกิจ / ถือปืนไม่ได้)" or "ปิดอยู่"
+		releaseFire()
+		return
+	end
+	local range = weaponRange()
+	if not range then releaseFire() return end
+	range = math.min(range, tonumber(e.shootRange) or 300)
+	local from = CC.aimCFrame.Position
+	local fx = workspace:FindFirstChild("ZY_Effects")
+	rayParams.FilterDescendantsInstances = {workspace.CurrentCamera, fx, char()}
+	local okT = pcall(ZR.targets, recs)
+	if not okT then releaseFire() return end
+	local best, bestD, bestP
+	for _, r in ipairs(recs) do
+		if r.position and not r.thrall and (e.shootBoss or not (r.cfg and r.cfg.Boss)) then
+			local p = aimPoint(r)
+			local d = (p - from).Magnitude
+			if d > 1 and d <= range and (not bestD or d < bestD) and clearShot(from, p, r) then
+				best, bestD, bestP = r, d, p
+			end
+		end
+	end
+	if not best then
+		ast.status = ("ไม่มีซอมบี้ในระยะ %d"):format(range)
+		releaseFire()
+		return
+	end
+	if ast.target ~= best.id then ast.locks += 1 end
+	ast.target, ast.dist = best.id, bestD
+	local dir = (bestP - from).Unit
+	pcall(CC.face, dir, math.asin(math.clamp(dir.Y, -1, 1)))
+	WC.autoFire = true
+	ast.setFire = true
+	ast.status = ("ยิง %s ห่าง %d studs"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD))
+end
+pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
+RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2, function()
+	if not alive() then return end
+	local ok, err = pcall(aimStep)
+	if not ok then ast.status = "error: " .. tostring(err); releaseFire() end
+end)
+
+-- ------------------------------------------------------------------ upgrades
+local RAR_RANK = {}
+for k, v in pairs(UpgCfg.Rarities or {}) do RAR_RANK[k] = tonumber(type(v) == "table" and (v.Order or v.Rank) or nil) end
+for i, k in ipairs(UpgCfg.RarityOrder or {}) do RAR_RANK[k] = RAR_RANK[k] or i end
+local lastPickId
+task.spawn(function()
+	while alive() do
+		if e.pickOn and Upg and Upg.choose then
+			pcall(function()
+				local s = debug.getupvalue(Upg.choose, 1)
+				if type(s) ~= "table" or s.chosen or type(s.choices) ~= "table" then return end
+				if os.clock() < (tonumber(s.armed) or 0) then return end
+				local key = s.only
+				if key == nil then
+					local bestR = -1
+					for k, c in pairs(s.choices) do
+						local r = type(c) == "table" and (RAR_RANK[c[2]] or 0) or 0
+						if r > bestR then bestR, key = r, k end
+					end
+				end
+				if key ~= nil and s.id ~= lastPickId then
+					lastPickId = s.id
+					Upg.choose(key)
+					local c = s.choices[key]
+					mst.picks += 1
+					push(mst.log, ("เลือกอัปเกรด %s (%s)"):format(tostring(type(c) == "table" and c[1] or key), tostring(type(c) == "table" and c[2] or "?")))
+				end
+			end)
+			restoreCaps()
+		end
+		task.wait(0.2)
+	end
+end)
+
+-- ------------------------------------------------------------------ replay / continue / start
+local function findButton(guiName, btnName)
+	local pg = plr:FindFirstChild("PlayerGui")
+	local g = pg and pg:FindFirstChild(guiName)
+	if not g then return nil end
+	for _, d in ipairs(g:GetDescendants()) do
+		if d.Name == btnName and d:IsA("GuiButton") and shown(d) then return d end
+	end
+	return nil
+end
+task.spawn(function()
+	while alive() do
+		if e.replayOn and inMission and os.clock() - mst.lastReplay > 4 and findButton("ZY_Mission", "Replay") then
+			mst.lastReplay = os.clock()
+			fire("Replay")
+			mst.replays += 1
+			push(mst.log, "กด Replay")
+		end
+		if e.continueOn and os.clock() - mst.lastCont > 3 then
+			local b = findButton("ZY_Rest", "Continue")
+			if b then
+				mst.lastCont = os.clock()
+				fire("Continue")
+				mst.continues += 1
+				push(mst.log, "กด Continue")
+			end
+		end
+		if e.startOn and inHQ and os.clock() - mst.lastStart > 25 and not curling() then
+			local m = Missions[e.startMission]
+			if type(m) == "table" then
+				mst.lastStart = os.clock()
+				local diff = m.Trials and 1 or (tonumber(e.startDiff) or 1)
+				fire("Play", e.startMode == "Queue" and "Queue" or "Solo", e.startMission, diff)
+				mst.starts += 1
+				push(mst.log, ("เริ่ม %s (%s)"):format(tostring(m.Name), tostring(Difficulty.Levels[diff] and Difficulty.Levels[diff].Name or diff)))
+			end
+		end
+		task.wait(0.5)
+	end
+end)
+
+-- ------------------------------------------------------------------ rewards
+local KINDS = {"Daily", "Weekly", "Vault"}
+task.spawn(function()
+	while alive() do
+		if e.claimOn then
+			if attr("DailyReady") and os.clock() - (rst.tried.daily or 0) > 15 then
+				rst.tried.daily = os.clock()
+				fire("Rewards", "Claim")
+				rst.claims += 1
+				push(rst.log, "รับรางวัลรายวัน")
+			end
+			local ok, ch = pcall(HS.JSONDecode, HS, attr("Challenges") or "")
+			if ok and type(ch) == "table" then
+				for _, kind in ipairs(KINDS) do
+					for i, q in ipairs(type(ch[kind]) == "table" and ch[kind] or {}) do
+						local key = kind .. i .. ":" .. tostring(q[1])
+						if type(q) == "table" and q[3] == true and q[4] ~= true and os.clock() - (rst.tried[key] or 0) > 15 then
+							rst.tried[key] = os.clock()
+							fire("Rewards", "Quest", kind, i)
+							rst.claims += 1
+							push(rst.log, ("รับเควส %s #%d"):format(kind, i))
+						end
+					end
+				end
+			end
+		end
+		task.wait(2)
+	end
+end)
+
+-- ------------------------------------------------------------------ anti afk
+local conns = {}
+conns[#conns + 1] = plr.Idled:Connect(function()
+	if not e.antiAfk then return end
+	pcall(function()
+		local VU = game:GetService("VirtualUser")
+		VU:CaptureController()
+		VU:ClickButton2(Vector2.new())
+	end)
+end)
+task.spawn(function()
+	while alive() do
+		if e.antiAfk then touchGymClock() end
+		task.wait(20)
+	end
+end)
+
+-- ---------------------------------------------------------------------- UI
+restoreCaps()
+local okL, Lib = pcall(function()
+	return loadstring(game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
+end)
+if not okL or not Lib then warn("[ZDZ] MacLib failed: " .. tostring(Lib)) return end
+if not alive() then return end
+local Win = Lib:Window({Title = "Operation Z-Day: Zombies", Subtitle = "ยิม · ยิง · ภารกิจ", DragStyle = 1, ShowUserInfo = true, AcrylicBlur = false})
+getgenv().__ZDZW = Win
+local TG = Win:TabGroup()
+local Tabs = {
+	Gym = TG:Tab({Name = "ยิม", Image = "rbxassetid://10734975692"}),
+	Shoot = TG:Tab({Name = "ยิง", Image = "rbxassetid://10723434711"}),
+	Mission = TG:Tab({Name = "ภารกิจ", Image = "rbxassetid://10723407389"}),
+	Reward = TG:Tab({Name = "รางวัล", Image = "rbxassetid://10709769841"}),
+	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
+}
+local function setText(lbl, txt) restoreCaps(); pcall(function() lbl:UpdateName(txt) end) end
+local function picked(v)
+	local out = {}
+	for k, on in pairs(type(v) == "table" and v or {}) do
+		local label = type(k) == "number" and on or (on and k)
+		if type(label) == "string" then out[#out + 1] = label end
+	end
+	return out
+end
+local function preset(sec, name, values, fmt, current, flag, set)
+	local opts, def = {}, nil
+	for i, v in ipairs(values) do
+		opts[i] = fmt(v)
+		if v == current then def = i end
+	end
+	return sec:Dropdown({Name = name, Multi = false, Required = true, Options = opts, Default = def or 1, Callback = function(v)
+		local i = table.find(opts, type(v) == "string" and v or picked(v)[1])
+		if i then set(values[i]); sv() end
+	end}, flag)
+end
+
+-- gym
+local GL = Tabs.Gym:Section({Side = "Left"})
+GL:Header({Text = "ฝึก Strength (1 Strength = ดาเมจ +1%)"})
+GL:Toggle({Name = "Auto Click ฝึก (แทน Auto Clicker 149 R$)", Default = e.gymClick, Callback = function(v) e.gymClick = v; sv() end}, "ZDZGymClick")
+GL:Toggle({Name = "Auto Rebirth เมื่อถึงเลเวล (แทน 199 R$)", Default = e.gymRebirth, Callback = function(v) e.gymRebirth = v; sv() end}, "ZDZGymReb")
+GL:Label({Text = "ต้องยืนบนที่ยกเวทเอง (ขึ้น CLICK TO TRAIN FASTER!)\nกด " .. tostring(StrengthCfg.Clicks or 6) .. " ครั้ง/วิ เท่าที่เกมรับได้\nRebirth รีเซ็ต Strength แต่ได้ +3 Skill Point และฝึกได้ไวขึ้น"})
+local GR = Tabs.Gym:Section({Side = "Right"})
+GR:Header({Text = "สถานะ"})
+local gymLbl = GR:Label({Text = "-"})
+
+-- shoot
+local SL = Tabs.Shoot:Section({Side = "Left"})
+SL:Header({Text = "Auto Shoot"})
+SL:Toggle({Name = "Auto Shoot (หันเล็งซอมบี้ใกล้สุด + ยิงเอง)", Default = e.shootOn, Callback = function(v) e.shootOn = v; sv() end}, "ZDZShoot")
+preset(SL, "เล็งที่", {"Head", "Body"}, function(v) return v == "Head" and "หัว (Headshot)" or "ลำตัว" end, e.aimPart, "ZDZAimPart", function(v) e.aimPart = v end)
+preset(SL, "ระยะสูงสุด (ไม่เกินระยะปืน)", {60, 100, 150, 200, 300}, function(v) return v .. " studs" end, e.shootRange, "ZDZRange", function(v) e.shootRange = v end)
+SL:Toggle({Name = "ยิงบอสด้วย", Default = e.shootBoss, Callback = function(v) e.shootBoss = v; sv() end}, "ZDZBoss")
+SL:Label({Text = "ยิงตามจังหวะปืนของเกม ไม่ยิงรัว\nยิงเฉพาะตัวที่มองเห็น (ไม่ทะลุกำแพง) และอยู่ในระยะปืน\nเดิน/ทำภารกิจเองได้ปกติ กล้องจะหันตามเป้า"})
+local SR = Tabs.Shoot:Section({Side = "Right"})
+SR:Header({Text = "สถานะ"})
+local shootLbl = SR:Label({Text = "-"})
+
+-- mission
+local ML = Tabs.Mission:Section({Side = "Left"})
+ML:Header({Text = "ในภารกิจ"})
+ML:Toggle({Name = "Auto เลือกการ์ดอัปเกรด (แรร์สุด)", Default = e.pickOn, Callback = function(v) e.pickOn = v; sv() end}, "ZDZPick")
+ML:Toggle({Name = "Auto Replay เมื่อจบภารกิจ", Default = e.replayOn, Callback = function(v) e.replayOn = v; sv() end}, "ZDZReplay")
+ML:Toggle({Name = "Auto Continue (ช่วงพักระหว่างชั้น)", Default = e.continueOn, Callback = function(v) e.continueOn = v; sv() end}, "ZDZCont")
+ML:Header({Text = "เริ่มภารกิจจาก HQ"})
+ML:Toggle({Name = "Auto เริ่มภารกิจ (ตอนอยู่ HQ)", Default = e.startOn, Callback = function(v) e.startOn = v; sv() end}, "ZDZStart")
+local mKeys = {}
+for k, m in pairs(Missions) do
+	if type(m) == "table" and not m.Off and not m.Tutorial and not m.Test and not m.Raid and not m.GuildOnly then mKeys[#mKeys + 1] = k end
+end
+table.sort(mKeys, function(a, b) return tostring(Missions[a].Name) < tostring(Missions[b].Name) end)
+preset(ML, "ภารกิจ", mKeys, function(k)
+	local m = Missions[k]
+	return ("%s · %s%s"):format(tostring(m.Name), tostring(m.Kind), m.MinLevel and (" · Lv " .. m.MinLevel) or "")
+end, e.startMission, "ZDZMission", function(v) e.startMission = v end)
+local diffs = {}
+for i = 1, 8 do if Difficulty.Levels[i] then diffs[#diffs + 1] = i end end
+preset(ML, "ความยาก", diffs, function(i) local d = Difficulty.Levels[i]; return d.Name .. (d.MinLevel and (" (Lv " .. d.MinLevel .. ")") or "") end,
+	e.startDiff, "ZDZDiff", function(v) e.startDiff = v end)
+preset(ML, "โหมด", {"Solo", "Queue"}, function(v) return v == "Solo" and "Solo (เล่นคนเดียว)" or "Queue (หาทีม)" end, e.startMode, "ZDZMode", function(v) e.startMode = v end)
+ML:Label({Text = "Wave Defense (DEADWELL / IRONGATE) ยืนเฝ้าจุดเดียว เหมาะเปิด Auto Shoot ทิ้งไว้\nภารกิจอื่นต้องเดินทำเป้าหมายเอง\nภารกิจอยู่อีกเซิร์ฟ ต้องให้ loader รันสคริปต์ตอนย้ายเซิร์ฟ"})
+local MR = Tabs.Mission:Section({Side = "Right"})
+MR:Header({Text = "สถานะ"})
+local missionLbl = MR:Label({Text = "-"})
+
+-- rewards
+local RL = Tabs.Reward:Section({Side = "Left"})
+RL:Toggle({Name = "Auto รับรางวัลรายวัน + เควส (Daily / Weekly / Vault)", Default = e.claimOn, Callback = function(v) e.claimOn = v; sv() end}, "ZDZClaim")
+local RR = Tabs.Reward:Section({Side = "Right"})
+local rewardLbl = RR:Label({Text = "-"})
+
+-- settings
+local S = Tabs.Settings:Section({Side = "Left"})
+S:Keybind({Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift,
+	Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end}, "ZDZToggleUI")
+S:Toggle({Name = "Anti-AFK (กันโดนเตะ + กันเกมรีจอยตอนยืนฝึกนาน)", Default = e.antiAfk, Callback = function(v) e.antiAfk = v; sv() end}, "ZDZAfk")
+S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
+
+-- ------------------------------------------------------------------ live text
+local function gymText()
+	return table.concat({
+		"Auto Click: " .. gst.status,
+		("Strength Lv %d / Rebirth ที่ Lv %d · Rebirth แล้ว %d"):format(strengthLevel(), rebirthAt(), attr("Rebirths") or 0),
+		("Strength %s · Skill Point ว่าง %s"):format(tostring(attr("Strength") or 0), tostring(attr("SkillPoints") or 0)),
+		("กดไป %d ครั้ง · Rebirth ให้ %d ครั้ง%s"):format(gst.clicks, gst.rebirths, canRebirth() and " · Rebirth ได้แล้ว" or ""),
+		#gst.log > 0 and table.concat(gst.log, "\n") or "",
+	}, "\n")
+end
+local function shootText()
+	local range, w = weaponRange()
+	return table.concat({
+		"Auto Shoot: " .. ast.status,
+		("ปืน: %s · ระยะปืน %s"):format(tostring(w and (w.Name or w.Id) or "-"), tostring(range or "-")),
+		("ล็อกเป้าไป %d ตัว · ซอมบี้ในแมพ %d"):format(ast.locks, #recs),
+	}, "\n")
+end
+local function missionText()
+	return table.concat({
+		"อยู่ที่: " .. (inHQ and "HQ (ล็อบบี้)" or inMission and "ภารกิจ" or tostring(game.PlaceId)),
+		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d"):format(mst.picks, mst.replays, mst.continues, mst.starts),
+		#mst.log > 0 and table.concat(mst.log, "\n") or "-",
+	}, "\n")
+end
+local function rewardText()
+	return ("รับไป %d ครั้ง · รายวันพร้อม: %s\n%s"):format(rst.claims, attr("DailyReady") and "ใช่" or "ไม่",
+		#rst.log > 0 and table.concat(rst.log, "\n") or "-")
+end
+task.spawn(function()
+	while alive() do
+		pcall(function() setText(gymLbl, gymText()) end)
+		pcall(function() setText(shootLbl, shootText()) end)
+		pcall(function() setText(missionLbl, missionText()) end)
+		pcall(function() setText(rewardLbl, rewardText()) end)
+		task.wait(0.5)
+	end
+end)
+
+restoreCaps()
+pcall(function() (inMission and Tabs.Shoot or Tabs.Gym):Select() end)
+local function cleanup()
+	pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
+	releaseFire()
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+end
+pcall(function()
+	Win.onUnloaded(function()
+		cleanup()
+		if getgenv().__ZDZ == G then getgenv().__ZDZ = G + 1 end
+	end)
+end)
+task.spawn(function()
+	while alive() do task.wait(1) end
+	cleanup()
+end)
