@@ -59,8 +59,9 @@ local inMission = game.PlaceId == MISSION_PLACE
 -- ------------------------------------------------------------------ settings
 local SF = ("ZDayZombies/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {
-	gymClick = false, gymRebirth = false,
+	gymClick = false, gymRebirth = false, gymShake = false,
 	shootOn = false, aimPart = "Head", shootRange = 300, shootBoss = true,
+	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
 	pickOn = false, replayOn = false, continueOn = false,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
 	claimOn = false, antiAfk = false,
@@ -137,15 +138,47 @@ task.spawn(function()
 	end
 end)
 
+-- strength stops counting once the level hits RebirthAt ("STRENGTH MAXED"), so every second spent there is lost:
+-- rebirth the moment it opens, then wait only until the Rebirths attribute moves (not a fixed cooldown)
 task.spawn(function()
 	while alive() do
-		if e.gymRebirth and canRebirth() and os.clock() - gst.lastReb > 6 then
+		if e.gymRebirth and canRebirth() and os.clock() - gst.lastReb > 0.6 then
+			local before = attr("Rebirths") or 0
 			gst.lastReb = os.clock()
 			fire("Gym", "Rebirth")
-			gst.rebirths += 1
-			push(gst.log, ("Rebirth (Strength Lv %d)"):format(strengthLevel()))
+			local t0 = os.clock()
+			while alive() and (attr("Rebirths") or 0) == before and os.clock() - t0 < 2.5 do task.wait() end
+			if (attr("Rebirths") or 0) ~= before then
+				gst.rebirths += 1
+				push(gst.log, ("Rebirth %d (ใช้ %.2f วิ)"):format(attr("Rebirths") or 0, os.clock() - t0))
+			end
 		end
-		task.wait(1)
+		task.wait(0.05)
+	end
+end)
+
+-- protein / energy shakes (drop in missions): drink when the gym boost of that kind has run out
+local GymBoostsCfg = nil
+pcall(function() GymBoostsCfg = require(Config.GymBoosts) end)
+task.spawn(function()
+	while alive() do
+		if e.gymShake and GymBoostsCfg and curling() then
+			pcall(function()
+				local fit = HS:JSONDecode(attr("Fit") or "{}")
+				local shakes = type(fit.Shakes) == "table" and fit.Shakes or {}
+				local now = workspace:GetServerTimeNow()
+				for _, kind in ipairs(GymBoostsCfg.ShakeOrder or {}) do
+					local have = tonumber(shakes[kind]) or 0
+					local okL, left = pcall(GymBoostsCfg.shakeLeft, plr, kind, now)
+					if have > 0 and (not okL or (tonumber(left) or 0) <= 0) and os.clock() - (gst["drank" .. kind] or 0) > 10 then
+						gst["drank" .. kind] = os.clock()
+						fire("FreeBoosts", "Drink", kind)
+						push(gst.log, "ดื่ม " .. kind)
+					end
+				end
+			end)
+		end
+		task.wait(2)
 	end
 end)
 
@@ -240,6 +273,85 @@ RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2
 	if not alive() then return end
 	local ok, err = pcall(aimStep)
 	if not ok then ast.status = "error: " .. tostring(err); releaseFire() end
+end)
+
+-- ------------------------------------------------------------------ reload / abilities
+-- the game never reloads on its own (empty mag + autoFire just dry-fires). WeaponController.update keeps
+-- startReload and the ammo table (per gun: {mag, reserve}) as upvalues; startReload has its own guards.
+local wcUp = {}
+local function wcLookup()
+	if wcUp.reload and wcUp.ammo then return true end
+	if not (WC and WC.update) then return false end
+	for i, v in pairs(debug.getupvalues(WC.update)) do
+		if type(v) == "function" and debug.info(v, "n") == "startReload" then wcUp.reload = v end
+		if type(v) == "table" and not wcUp.ammo then
+			for _, w in pairs(v) do
+				if type(w) == "table" and w.mag ~= nil then wcUp.ammo = v break end
+			end
+		end
+	end
+	return wcUp.reload ~= nil and wcUp.ammo ~= nil
+end
+local function curAmmo()
+	local ok, w = pcall(WC.weapon)
+	if not ok or type(w) ~= "table" or not wcLookup() then return nil end
+	local slot = wcUp.ammo[w.Model] or wcUp.ammo[w.Id] or wcUp.ammo[w.Name]
+	return slot, w
+end
+local rlst = {reloads = 0, last = 0, abil = {Ability = 0, Ultimate = 0, Gadget = 0}, used = {Ability = 0, Ultimate = 0, Gadget = 0}}
+getgenv().__ZDZDBG.rlst = rlst
+
+local VIM = game:GetService("VirtualInputManager")
+local BindsC = req("Binds")
+local function pressAction(id)
+	local word = BindsC and select(2, pcall(BindsC.word, id))
+	local kc = type(word) == "string" and Enum.KeyCode[word]
+	if not kc then return false end
+	VIM:SendKeyEvent(true, kc, false, game)
+	task.wait(0.05)
+	VIM:SendKeyEvent(false, kc, false, game)
+	return true
+end
+local function abilityReady(id)
+	if id == "Ability" then
+		local r = tonumber(attr("AbilityQReady")) or 0
+		return r <= workspace:GetServerTimeNow()
+	elseif id == "Ultimate" then
+		return (tonumber(attr("AbilityCharge")) or 0) >= 100
+	elseif id == "Gadget" then
+		return (tonumber(attr("GadgetCharges")) or 0) > 0
+	end
+	return false
+end
+
+task.spawn(function()
+	while alive() do
+		if e.reloadOn and canShoot() then
+			pcall(function()
+				local slot, w = curAmmo()
+				if not slot then return end
+				local mag, size = tonumber(slot.mag) or 0, tonumber(w.MagSize) or 0
+				local empty = mag <= 0
+				local topUp = e.reloadEarly and ast.target == nil and size > 0 and mag < size
+				if (empty or topUp) and (tonumber(slot.reserve) or 1) > 0 and os.clock() - rlst.last > 0.4 then
+					rlst.last = os.clock()
+					wcUp.reload()
+					rlst.reloads += 1
+				end
+			end)
+			restoreCaps()
+		end
+		if ast.target and canShoot() then
+			for _, id in ipairs({"Ability", "Ultimate", "Gadget"}) do
+				local on = (id == "Ability" and e.useQ) or (id == "Ultimate" and e.useE) or (id == "Gadget" and e.useG)
+				if on and abilityReady(id) and os.clock() - rlst.abil[id] > 2 then
+					rlst.abil[id] = os.clock()
+					if pressAction(id) then rlst.used[id] += 1 end
+				end
+			end
+		end
+		task.wait(0.1)
+	end
 end)
 
 -- ------------------------------------------------------------------ upgrades
@@ -407,6 +519,7 @@ local GL = Tabs.Gym:Section({Side = "Left"})
 GL:Header({Text = "ฝึก Strength (1 Strength = ดาเมจ +1%)"})
 GL:Toggle({Name = "Auto Click ฝึก (แทน Auto Clicker 149 R$)", Default = e.gymClick, Callback = function(v) e.gymClick = v; sv() end}, "ZDZGymClick")
 GL:Toggle({Name = "Auto Rebirth เมื่อถึงเลเวล (แทน 199 R$)", Default = e.gymRebirth, Callback = function(v) e.gymRebirth = v; sv() end}, "ZDZGymReb")
+GL:Toggle({Name = "Auto ดื่ม Protein / Energy Shake ตอนฝึก (ใช้ของ)", Default = e.gymShake, Callback = function(v) e.gymShake = v; sv() end}, "ZDZGymShake")
 GL:Label({Text = "ต้องยืนบนที่ยกเวทเอง (ขึ้น CLICK TO TRAIN FASTER!)\nกด " .. tostring(StrengthCfg.Clicks or 6) .. " ครั้ง/วิ เท่าที่เกมรับได้\nRebirth รีเซ็ต Strength แต่ได้ +3 Skill Point และฝึกได้ไวขึ้น"})
 local GR = Tabs.Gym:Section({Side = "Right"})
 GR:Header({Text = "สถานะ"})
@@ -419,6 +532,13 @@ SL:Toggle({Name = "Auto Shoot (หันเล็งซอมบี้ใกล�
 preset(SL, "เล็งที่", {"Head", "Body"}, function(v) return v == "Head" and "หัว (Headshot)" or "ลำตัว" end, e.aimPart, "ZDZAimPart", function(v) e.aimPart = v end)
 preset(SL, "ระยะสูงสุด (ไม่เกินระยะปืน)", {60, 100, 150, 200, 300}, function(v) return v .. " studs" end, e.shootRange, "ZDZRange", function(v) e.shootRange = v end)
 SL:Toggle({Name = "ยิงบอสด้วย", Default = e.shootBoss, Callback = function(v) e.shootBoss = v; sv() end}, "ZDZBoss")
+SL:Header({Text = "กระสุน & สกิล"})
+SL:Toggle({Name = "Auto Reload (แม็กหมดรีโหลดเอง)", Default = e.reloadOn, Callback = function(v) e.reloadOn = v; sv() end}, "ZDZReload")
+SL:Toggle({Name = "└ เติมแม็กตอนว่าง (ไม่มีเป้า)", Default = e.reloadEarly, Callback = function(v) e.reloadEarly = v; sv() end}, "ZDZReloadEarly")
+SL:Toggle({Name = "Auto ใช้สกิล Q เมื่อพร้อม", Default = e.useQ, Callback = function(v) e.useQ = v; sv() end}, "ZDZUseQ")
+SL:Toggle({Name = "Auto ใช้ Ultimate E เมื่อเต็ม", Default = e.useE, Callback = function(v) e.useE = v; sv() end}, "ZDZUseE")
+SL:Toggle({Name = "Auto ใช้ Gadget G เมื่อมีชาร์จ", Default = e.useG, Callback = function(v) e.useG = v; sv() end}, "ZDZUseG")
+SL:Label({Text = "สกิลกดเฉพาะตอนล็อกเป้าอยู่ จะพุ่งไปทางซอมบี้ที่เล็ง"})
 SL:Label({Text = "ยิงตามจังหวะปืนของเกม ไม่ยิงรัว\nยิงเฉพาะตัวที่มองเห็น (ไม่ทะลุกำแพง) และอยู่ในระยะปืน\nเดิน/ทำภารกิจเองได้ปกติ กล้องจะหันตามเป้า"})
 local SR = Tabs.Shoot:Section({Side = "Right"})
 SR:Header({Text = "สถานะ"})
@@ -480,6 +600,12 @@ local function shootText()
 		"Auto Shoot: " .. ast.status,
 		("ปืน: %s · ระยะปืน %s"):format(tostring(w and (w.Name or w.Id) or "-"), tostring(range or "-")),
 		("ล็อกเป้าไป %d ตัว · ซอมบี้ในแมพ %d"):format(ast.locks, #recs),
+		(function()
+			local slot = curAmmo()
+			return ("กระสุน %s / สำรอง %s · รีโหลดให้ %d ครั้ง"):format(slot and tostring(slot.mag) or "-", slot and tostring(slot.reserve) or "-", rlst.reloads)
+		end)(),
+		("ใช้ Q %d · E %d (ชาร์จ %s%%) · G %d (เหลือ %s)"):format(rlst.used.Ability, rlst.used.Ultimate, tostring(attr("AbilityCharge") or 0),
+			rlst.used.Gadget, tostring(attr("GadgetCharges") or 0)),
 	}, "\n")
 end
 local function missionText()
