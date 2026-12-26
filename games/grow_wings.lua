@@ -62,15 +62,16 @@ local UPG_TH = {Training = "ฝึก (Training)", Trampoline = "แทรมโ
 -- ------------------------------------------------------------------ settings
 local SF = ("GrowWings/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {
-	farmOn = false, farmRars = {"Legendary", "Mythic"}, farmPick = "income", farmMaxY = 7000,
-	featherOn = false, featherEvery = 20,
-	claimOn = false, upgOn = false, upgList = {}, upgKeep = 0,
+	farmOn = false, farmRars = {"Legendary", "Mythic"}, farmPick = "income", farmMaxY = 0, farmFallback = false, penBest = false, betterOnly = true, flyOn = false, abilOn = false,
+	featherOn = false, featherEvery = 20, skyOn = false,
+	claimOn = false, deerOn = false, deliverOn = false, treeOn = false, upgOn = false, upgList = {}, upgKeep = 0,
 	moltOn = false, ascOn = false, antiAfk = false,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
-e.upgOn, e.moltOn, e.ascOn = false, false, false -- spend cash / feathers or reset progress: never resume on load
+if e.farmMaxY == 7000 then e.farmMaxY = 0 end -- old default; 0 = no limit
+e.upgOn, e.moltOn, e.ascOn, e.treeOn = false, false, false, false -- spend cash / feathers or reset progress: never resume on load
 getgenv().__GWSe = e
 local function sv()
 	pcall(function()
@@ -117,11 +118,30 @@ local function serverNow() local ok, t = pcall(Store.ServerNow); return ok and t
 local function petPos(A) local ok, p = pcall(Util.PetPosition, A, serverNow()); return ok and typeof(p) == "Vector3" and p or nil end
 local function speciesOf(A) return C.Species and C.Species[A.Species] end
 local function rarityOf(A) local sp = speciesOf(A); return sp and sp.Rarity or "?" end
-local function incomeOf(A) local sp = speciesOf(A); return (sp and tonumber(sp.Income) or 0) * (tonumber(A.Size) or 1) end
+-- the game's formula: species income x size^1.85 (softer past size 5) x mutation multiplier
+local function petIncome(species, size, mutation, fixed)
+	local ok, v = pcall(C.PetIncome, species, tonumber(size) or 1, mutation or "None", fixed)
+	return ok and tonumber(v) or 0
+end
+local function incomeOf(A) return petIncome(A.Species, A.Size, A.Mutation) end
 local function snap() return Store.Snapshot or {} end
 
+-- only one job may move the character at a time (farm / feathers / molt / event)
+local mover = nil
+local function withBody(name, fn)
+	while mover and alive() do task.wait(0.05) end
+	if not alive() then return false end
+	mover = name
+	local ok, a = pcall(fn)
+	mover = nil
+	if not ok then warn("[GWS] " .. name .. ": " .. tostring(a)) return false, a end
+	return true, a
+end
+
 -- hold the character still at a spot for a moment (the server reads position on its own tick)
+local lastWarp = os.clock()
 local function pin(pos, seconds)
+	lastWarp = os.clock()
 	local h = hrp()
 	if not h then return end
 	local t0 = os.clock()
@@ -146,12 +166,12 @@ local function featherPiles()
 end
 local fst = {status = "ปิดอยู่", got = 0, sweeps = 0, last = 0}
 -- visit every waiting pile (piles within 7 studs of each other share one stop)
-local function sweepFeathers(maxDist)
+local function sweepFeathers(maxDist, kind)
 	local h = hrp()
 	if not h then return 0 end
 	local stops = {}
 	for _, p in pairs(featherPiles()) do
-		if type(p) == "table" and typeof(p.Base) == "Vector3" and p.State ~= "Fly" then
+		if type(p) == "table" and typeof(p.Base) == "Vector3" and p.State ~= "Fly" and (not kind or (p.Kind == "Pen") == (kind == "Pen")) then
 			if not maxDist or (p.Base - h.Position).Magnitude <= maxDist then
 				local merged = false
 				for _, s in ipairs(stops) do
@@ -177,13 +197,13 @@ end
 
 -- ------------------------------------------------------------------ farm
 local pst = {status = "ปิดอยู่", caught = 0, banked = 0, fails = 0, skip = {}, log = {}, target = "-", refills = 0}
--- teleporting up is charged as climbing (cost per stud x ThinAir, steep above ~2,500): learn how high one trip
--- from a full bar can go; an Exhausted trip lowers it, every clean catch nudges it back up
-pst.ceil = math.max(1200, math.min(2800, tonumber(attr("BestY")) or 2800))
+-- teleporting up costs stamina; how high is fine depends on the stamina stat (2026-12-27: 488M reached 6,266 on
+-- 2-4% of the bar, 20M ran dry near 5,000). No ceiling until a trip ends Exhausted; it lifts again after 2 min.
+pst.ceil, pst.ceilAt = math.huge, 0
 local function stamina() return tonumber(attr("Stamina")) or 0, math.max(tonumber(attr("MaxStamina")) or 1, 1) end
 local function exhausted() return attr("FlightState") == "Exhausted" end
 getgenv().__GWSp = pst
-local function wanted(A)
+local function wanted(A, any)
 	if A.State ~= "Wild" then return false end
 	if (tonumber(A.OwnerUserId) or 0) ~= 0 and A.OwnerUserId ~= plr.UserId then return false end
 	if (tonumber(A.CarrierUserId) or 0) ~= 0 then return false end
@@ -192,9 +212,40 @@ local function wanted(A)
 	local r = rarityOf(A)
 	local o = RAR_ORDER[r]
 	if not o or o >= GUARD_ORDER then return false end -- the server guards these against teleport catches
-	return setOf(e.farmRars)[r] == true
+	return any or setOf(e.farmRars)[r] == true
 end
-local function pickTarget()
+-- weakest pet earning in the pens (0 while a pen slot is empty): anything below it is not worth a trip
+local weak = {at = 0, v = 0}
+local function weakestPen()
+	if os.clock() - weak.at < 1 then return weak.v end
+	weak.at = os.clock()
+	local s, n, low = snap(), 0, nil
+	for _, id in pairs(s.Pen or {}) do
+		local pet = s.Pets and s.Pets[id]
+		if not pet then for _, q in pairs(s.Pets or {}) do if q.Id == id then pet = q break end end end
+		local sp = pet and C.Species[pet.S]
+		if sp then
+			n += 1
+			local inc = petIncome(pet.S, pet.Z, pet.M, pet.I)
+			if not low or inc < low then low = inc end
+		end
+	end
+	weak.v = n >= (tonumber(s.PenSlots) or 0) and low or 0
+	return weak.v
+end
+local function worthIt(A)
+	if not e.betterOnly then return true end
+	if e.farmPick == "new" and not (snap().Discovered or {})[A.Species] then return true end
+	return incomeOf(A) > weakestPen()
+end
+local function ceiling()
+	if os.clock() - pst.ceilAt > 120 then pst.ceil = math.huge end
+	local cap = tonumber(e.farmMaxY) or 0
+	return math.min(cap > 0 and cap or math.huge, pst.ceil)
+end
+local function petTotal() local n = 0 for _ in pairs(snap().Pets or {}) do n += 1 end return n end
+local function bagCap() return tonumber(snap().InventoryCap) or math.huge end
+local function pickTarget(any)
 	local h = hrp()
 	if not h then return nil end
 	local best, bestScore
@@ -202,10 +253,11 @@ local function pickTarget()
 	for _, inst in ipairs(PetsFolder:GetChildren()) do
 		if (pst.skip[inst.Name] or 0) < now then
 			local A = inst:GetAttributes()
-			if wanted(A) then
+			if wanted(A, any) and worthIt(A) then
 				local p = petPos(A)
-				if p and p.Y <= math.min(tonumber(e.farmMaxY) or 7000, pst.ceil) then
+				if p and p.Y <= ceiling() then
 					local score = e.farmPick == "near" and -(p - h.Position).Magnitude or incomeOf(A)
+					if e.farmPick == "new" and not (snap().Discovered or {})[A.Species] then score += 1e15 end
 					if not bestScore or score > bestScore then best, bestScore = inst, score end
 				end
 			end
@@ -217,6 +269,7 @@ local function grab(inst)
 	local h = hrp()
 	if not h then return false end
 	local c0 = carryCount()
+	lastWarp = os.clock()
 	local t0, lastFire = os.clock(), 0
 	while alive() and os.clock() - t0 < 1.1 do
 		if not inst.Parent or inst:GetAttribute("State") ~= "Wild" then break end
@@ -250,55 +303,361 @@ local function bankHome(full)
 	return carryCount() == 0
 end
 
+-- PenBest = the game's own "Equip Best" button: strongest pets go into the pens (moves pets, spends nothing)
+local penState = {at = 0, count = -1, runs = 0}
+local function penBest(force)
+	if not force and (penState.count == petTotal() or os.clock() - penState.at < 5) then return end
+	penState.at = os.clock()
+	local n = petTotal()
+	local ok, why = invoke("PetAction", "PenBest")
+	penState.count = n
+	if ok then penState.runs += 1 else penState.why = tostring(why) end
+	return ok, why
+end
+task.spawn(function()
+	while alive() do
+		if e.penBest then pcall(penBest) end
+		task.wait(3)
+	end
+end)
+
+local function farmStep()
+	local st, mx = stamina()
+	if exhausted() or st < mx * 0.35 then
+		pst.status = "สตามิน่าหมด กลับบ้านเติม"
+		pst.refills += 1
+		bankHome(true)
+		return
+	end
+	local full = petTotal() + carryCount() >= bagCap()
+	if carryCount() >= carryCap() or (full and carryCount() > 0) then
+		pst.status = "พาเพ็ทกลับบ้าน"
+		bankHome(true)
+		if e.featherOn then sweepFeathers(400, "Pen") end
+		return
+	end
+	if full then
+		pst.status = ("กระเป๋าเต็ม %d/%d ขายหรือรวมเพ็ทก่อน"):format(petTotal(), bagCap())
+		return 2
+	end
+	local inst = pickTarget(false) or (e.farmFallback and pickTarget(true) or nil)
+	if not inst then
+		if carryCount() > 0 then bankHome() end
+		pst.status = e.betterOnly and ("รอตัวใหม่ที่ดีกว่าในคอก (> %s/วิ)"):format(short(weakestPen())) or "ระดับที่เลือกโดนจับหมดแล้ว รอตัวใหม่เกิด"
+		return 0.5
+	end
+	local A = inst:GetAttributes()
+	pst.target = ("%s · %s · รายได้ %s/วิ"):format(tostring(A.Species), RAR_TH[rarityOf(A)] or rarityOf(A), short(incomeOf(A)))
+	pst.status = "จับ " .. pst.target
+	local py = (petPos(A) or Vector3.zero).Y
+	local got = grab(inst)
+	if exhausted() and not got then
+		pst.ceil, pst.ceilAt = math.max(800, py * 0.9), os.clock()
+		push(pst.log, ("หมดแรงที่สูง %d → พักโซนสูง 2 นาที"):format(py))
+	end
+	if got then
+		pst.caught += 1
+		push(pst.log, "จับได้ " .. pst.target)
+		if e.skyOn then sweepFeathers(120, "Sky") end
+	else
+		pst.fails += 1
+		pst.skip[inst.Name] = os.clock() + 15
+	end
+end
 task.spawn(function()
 	while alive() do
 		if e.farmOn and hrp() then
-			local ok, err = pcall(function()
-				local st, mx = stamina()
-				if exhausted() or st < mx * 0.35 then
-					pst.status = "สตามิน่าหมด กลับบ้านเติม"
-					pst.refills += 1
-					bankHome(true)
-					if e.featherOn then sweepFeathers(400) end
-					return
-				end
-				if carryCount() >= carryCap() then
-					pst.status = "พาเพ็ทกลับบ้าน"
-					bankHome(true)
-					if e.featherOn then fst.status = "เก็บขนนกที่คอก"; sweepFeathers(400) end
-					return
-				end
-				local inst = pickTarget()
-				if not inst then
-					pst.status = "ไม่มีเพ็ทระดับที่เลือก (หรือสูงเกินกำหนด)"
-					if carryCount() > 0 then bankHome() end
-					task.wait(1)
-					return
-				end
-				local A = inst:GetAttributes()
-				pst.target = ("%s · %s · รายได้ %s/วิ"):format(tostring(A.Species), RAR_TH[rarityOf(A)] or rarityOf(A), short(incomeOf(A)))
-				pst.status = "จับ " .. pst.target
-				local py = (petPos(A) or Vector3.zero).Y
-				local got = grab(inst)
-				if exhausted() then
-					pst.ceil = math.max(800, math.min(pst.ceil, py) - 200)
-					push(pst.log, ("หมดแรงที่สูง %d → เพดานใหม่ %d"):format(py, pst.ceil))
-				elseif got then
-					pst.ceil = math.min(tonumber(e.farmMaxY) or 7000, pst.ceil + 25)
-				end
-				if got then
-					pst.caught += 1
-					push(pst.log, "จับได้ " .. pst.target)
-				else
-					pst.fails += 1
-					pst.skip[inst.Name] = os.clock() + 15
-				end
-			end)
-			if not ok then pst.status = "error: " .. tostring(err) task.wait(1) end
-			task.wait(0.05)
+			local ok, waitFor = withBody("farm", farmStep)
+			if not ok then pst.status = "error: " .. tostring(waitFor) end
+			task.wait(ok and type(waitFor) == "number" and waitFor or 0.05)
 		else
+			if pst.status ~= "ปิดอยู่" and carryCount() > 0 and hrp() then withBody("farm", bankHome) end -- switched off mid-trip
 			pst.status = "ปิดอยู่"
 			task.wait(0.4)
+		end
+	end
+end)
+
+-- Cosmic and rarer: the server refuses (then kicks) characters that teleported there, so this mode really flies:
+-- wing speed only, no warp for 65 s before take-off or during the trip, landing on islands to refill stamina.
+local vst = {status = "ปิดอยู่", caught = 0, trips = 0, log = {}, skip = {}}
+local function wing() local ok, i = pcall(Store.SpeciesInfo); return ok and type(i) == "table" and i or {} end
+-- wing ability (E). Sunburst: 15 s of 2x sideways speed, climbing is free up to the highest island ever landed on
+-- and costs half above it, so it is kept for the expensive part of the climb.
+local function ability()
+	local name = wing().Ability
+	local a = name and C.Abilities and C.Abilities[name]
+	if not a or a.Passive then return nil end
+	return a, name
+end
+local function abilityLeft() -- seconds until ready
+	local a = ability()
+	if not a then return math.huge end
+	local cd = tonumber(a.Cooldown) or 60
+	if not a.FixedCooldown then
+		local okB, buff = pcall(C.CooldownBuffMult, attr("CooldownBuffUntil"), serverNow())
+		cd *= math.max(0.3, 1 - (tonumber(attr("T_AbilityCD")) or 0)) * (okB and tonumber(buff) or 1)
+	end
+	return math.max(0, (tonumber(attr("AbilityUsedAt")) or 0) + cd + 0.5 - serverNow())
+end
+local function abilityActive()
+	local a = ability()
+	return a ~= nil and serverNow() - (tonumber(attr("AbilityUsedAt")) or 0) < (tonumber(a.Duration) or 0) - 0.5
+end
+local abilTry = 0
+local function useAbility()
+	if e.abilOn and abilityLeft() <= 0 and os.clock() - abilTry > 1.5 then
+		abilTry = os.clock()
+		fire("Ability")
+		vst.abil = (vst.abil or 0) + 1
+	end
+end
+local function sunburst() local _, n = ability(); return e.abilOn and n == "Sunburst" end
+local climbSum, climbKey = nil, nil
+local function climbCost(y0, y1)
+	local cm = tonumber(wing().CostMult) or 1
+	if climbKey ~= cm then
+		climbKey, climbSum = cm, {[0] = 0}
+		local acc = 0
+		for i = 1, 800 do
+			acc += C.ThinAirAt(i * 20) * 20 * C.Stamina.ClimbCostPerStud * cm
+			climbSum[i] = acc
+		end
+	end
+	local function at(y) return climbSum[math.clamp(math.floor(y / 20), 0, 800)] end
+	return math.max(0, at(y1) - at(y0))
+end
+local islands = nil
+local function islandList()
+	if islands then return islands end
+	islands = {}
+	for _, tier in ipairs(C.World.Tiers) do
+		for i = 1, tier.Count do
+			local ok, p = pcall(C.IslandPosition, tier, i)
+			if ok and typeof(p) == "Vector3" then islands[#islands + 1] = p end
+		end
+	end
+	return islands
+end
+-- islands to rest on between y0 and y1 so that no leg uses more than 70% of a full bar; nil = out of reach
+local function route(y0, y1)
+	local _, mx = stamina()
+	local stops, y = {}, y0
+	while climbCost(y, y1) > mx * 0.7 do
+		-- last leg on Sunburst: half price for ~15 s of climbing
+		if #stops > 0 and sunburst() and y1 - y < 14 * C.Flight.ClimbSpeed * (tonumber(wing().Climb) or 1) * 0.9 and climbCost(y, y1) * 0.5 <= mx * 0.65 then
+			stops.burst = true
+			break
+		end
+		local best
+		for _, p in ipairs(islandList()) do
+			if p.Y > y + 60 and p.Y < y1 and climbCost(y, p.Y) <= mx * 0.7 and (not best or p.Y > best.Y) then best = p end
+		end
+		if not best then return nil end
+		stops[#stops + 1] = best
+		y = best.Y
+	end
+	return stops
+end
+-- move at (or under) the wing's own speed until within `near` of goal(); returns true on arrival
+local function flyTo(goal, near, step)
+	local h = hrp()
+	if not h then return false end
+	local w = wing()
+	local flat = C.Flight.Speed * (tonumber(w.Speed) or 1) * 0.9
+	local up = C.Flight.ClimbSpeed * (tonumber(w.Climb) or 1) * 0.9
+	local down = C.Flight.DescendSpeed * (tonumber(w.Descend) or 1) * 0.9
+	local pos = h.Position
+	while alive() and e.flyOn and h.Parent do
+		local dt = math.min(Run.Heartbeat:Wait(), 0.1)
+		local g = goal()
+		if not g then return false end
+		if (g - pos).Magnitude <= near then return true end
+		if exhausted() then return false end
+		local fv, dy = Vector3.new(g.X - pos.X, 0, g.Z - pos.Z), g.Y - pos.Y
+		if e.abilOn and math.abs(dy) + fv.Magnitude > 150 and (pos.Y > 4600 or dy < 0 or g.Y < 4600) then useAbility() end
+		local speed = flat
+		if sunburst() and abilityActive() then speed *= tonumber((ability()).SpeedMult) or 1 end
+		local cs = tonumber(attr("CarryScale")) or 0
+		if cs > 2 and carryCount() > 0 then local okC, m = pcall(C.CarrySpeedMult, cs); speed *= okC and tonumber(m) or 1 end
+		local mv = Vector3.zero
+		if fv.Magnitude > 0.01 then mv = fv.Unit * math.min(fv.Magnitude, speed * dt) end
+		local vy = math.clamp(dy, -down * dt, up * dt)
+		pos += mv + Vector3.new(0, vy, 0)
+		h.CFrame = CFrame.new(pos)
+		h.AssemblyLinearVelocity = (mv + Vector3.new(0, vy, 0)) / math.max(dt, 1 / 240)
+		if step then step(pos) end
+	end
+	return false
+end
+local function landOn(isle, waitAbility)
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = {plr.Character}
+	local hit
+	if not flyTo(function() return isle + Vector3.new(0, 50, 0) end, 6) then return false end
+	hit = workspace:Raycast(isle + Vector3.new(0, 50, 0), Vector3.new(0, -140, 0), rp)
+	local top = (hit and hit.Position or isle) + Vector3.new(0, 3, 0)
+	if not flyTo(function() return top end, 1.5) then return false end
+	local h, t0 = hrp(), os.clock()
+	while alive() and e.flyOn and h and h.Parent and os.clock() - t0 < (waitAbility and 60 or 12) do
+		h.AssemblyLinearVelocity = Vector3.new(0, -4, 0)
+		local st, mx = stamina()
+		if st >= mx * 0.95 and os.clock() - t0 > 0.5 and (not waitAbility or abilityLeft() <= 0) then return true end
+		Run.Heartbeat:Wait()
+	end
+	return false
+end
+local function pickRare(fromY, bar)
+	local best, bestInc, bestStops
+	for _, inst in ipairs(PetsFolder:GetChildren()) do
+		local A = inst:GetAttributes()
+		if (RAR_ORDER[rarityOf(A)] or 0) >= GUARD_ORDER and A.State == "Wild" and (tonumber(A.CarrierUserId) or 0) == 0
+			and ((tonumber(A.ReservedFor) or 0) == 0 or A.ReservedFor == plr.UserId)
+			and (vst.skip[inst.Name] or 0) < os.clock() and incomeOf(A) > weakestPen() then
+			local p, inc = petPos(A), incomeOf(A)
+			if p and (not bestInc or inc > bestInc) then
+				local stops
+				if bar then stops = climbCost(fromY, p.Y) <= bar * 0.6 and {} or nil else stops = route(fromY, p.Y) end
+				if stops then best, bestInc, bestStops = inst, inc, stops end
+			end
+		end
+	end
+	return best, bestStops
+end
+local function rareTrip()
+	local strikes0 = tonumber((snap().Stats or {}).Strikes) or 0
+	local inst, stops = pickRare(GROUND, nil)
+	if not inst then return end
+	vst.trips += 1
+	while inst and alive() and e.flyOn do
+		local name = tostring(inst:GetAttribute("Species"))
+		local label = ("%s · %s · %s/วิ"):format(name, RAR_TH[rarityOf(inst:GetAttributes())] or "?", short(incomeOf(inst:GetAttributes())))
+		local ok = true
+		for i, isle in ipairs(stops) do
+			vst.status = ("บินไป %s · พักเกาะ %d/%d (สูง %d)"):format(label, i, #stops, isle.Y)
+			ok = landOn(isle, stops.burst and i == #stops)
+			if not ok then break end
+		end
+		if ok then
+			vst.status = "บินไป " .. label
+			local c0, tries, last = carryCount(), 0, 0
+			local function goal()
+				if not inst.Parent or inst:GetAttribute("State") ~= "Wild" then return nil end
+				local p = petPos(inst:GetAttributes())
+				local h = hrp()
+				if not p or not h then return nil end
+				-- cross sideways while still low, where the air costs little, then climb
+				local side = Vector3.new(p.X - h.Position.X, 0, p.Z - h.Position.Z).Magnitude
+				if side > 60 and p.Y - h.Position.Y > 80 then return Vector3.new(p.X, math.max(h.Position.Y, GROUND + 60), p.Z) end
+				return p
+			end
+			flyTo(function() if carryCount() > c0 or tries >= 3 then return nil end return goal() end, 0.5, function(pos)
+				local p = inst.Parent and petPos(inst:GetAttributes())
+				if p and (p - pos).Magnitude <= 6 and os.clock() - last > 0.8 then
+					last = os.clock(); tries += 1
+					fire("Catch", inst.Name)
+				end
+			end)
+			task.wait(0.3)
+			if carryCount() > c0 then
+				vst.caught += 1
+				push(vst.log, "จับได้ " .. label)
+			else
+				vst.skip[inst.Name] = os.clock() + 120
+				push(vst.log, (tries > 0 and "เซิร์ฟเวอร์ไม่ให้จับ " or "ไปไม่ถึง/มีคนเอาไปก่อน ") .. label)
+				if tries >= 3 then vst.blocked = os.clock() + 180 end
+			end
+		else
+			vst.skip[inst.Name] = os.clock() + 120
+		end
+		if (tonumber((snap().Stats or {}).Strikes) or 0) > strikes0 then
+			e.flyOn = false; sv()
+			push(vst.log, "เซิร์ฟเวอร์เตือน ปิดโหมดนี้ให้แล้ว")
+			break
+		end
+		if vst.blocked or exhausted() or carryCount() >= carryCap() then break end
+		local h = hrp()
+		inst, stops = nil, nil
+		if h then inst, stops = pickRare(h.Position.Y, (stamina())) end
+	end
+	-- fly back down (no warp) and land at home
+	vst.status = "บินกลับบ้าน"
+	local t0, h = os.clock(), hrp()
+	if h and e.flyOn then flyTo(function() return HOME end, 2) end
+	h = hrp()
+	while alive() and h and h.Parent and carryCount() > 0 and os.clock() - t0 < 300 do
+		h.AssemblyLinearVelocity = Vector3.new(0, exhausted() and -60 or -8, 0)
+		if h.Position.Y < GROUND + 12 then break end
+		task.wait(0.2)
+	end
+	task.wait(1.5)
+end
+task.spawn(function()
+	while alive() do
+		if e.flyOn and hrp() then
+			if vst.blocked and os.clock() > vst.blocked then vst.blocked = nil end
+			if vst.blocked then
+				vst.status = "พักก่อน เซิร์ฟเวอร์ไม่ให้จับ"
+			elseif carryCount() > 0 then
+				vst.status = "รอส่งเพ็ทที่ถืออยู่"
+				if not e.farmOn then withBody("fly", bankHome) end
+			elseif petTotal() >= bagCap() then
+				vst.status = "กระเป๋าเต็ม"
+			elseif not pickRare(GROUND, nil) then
+				vst.status = "ยังไม่มี Cosmic ขึ้นไปที่บินถึงและดีกว่าในคอก"
+			else
+				withBody("fly", function()
+					bankHome(true)
+					while alive() and e.flyOn and os.clock() - lastWarp < 65 do
+						vst.status = ("พักวาร์ปก่อนบิน %d วิ"):format(65 - (os.clock() - lastWarp))
+						task.wait(0.5)
+					end
+					if e.flyOn then rareTrip() end
+				end)
+			end
+		else
+			vst.status = "ปิดอยู่"
+		end
+		task.wait(1)
+	end
+end)
+
+-- sky feathers: WILD PETS drop them when a flying character is within Feathers.SkyRange (50), worth more by rarity:
+-- stay next to the rarest unguarded pet and touch every feather that falls
+local kst = {status = "ปิดอยู่", got = 0}
+task.spawn(function()
+	while alive() do
+		local idleFarm = not e.farmOn or pst.status:find("รอตัวใหม่") ~= nil
+		if e.skyOn and idleFarm and hrp() and carryCount() == 0 then
+			withBody("sky", function()
+				local st, mx = stamina()
+				if exhausted() or st < mx * 0.35 then kst.status = "กลับบ้านเติมแรง"; bankHome(true) end
+				kst.status = "ลอยรอขนนก"
+				local f0, t0 = tonumber(attr("Feathers")) or 0, os.clock()
+				local host, rank
+				for _, inst in ipairs(PetsFolder:GetChildren()) do
+					local A = inst:GetAttributes()
+					if wanted(A, true) then
+						local p, o = petPos(A), RAR_ORDER[rarityOf(A)] or 0
+						if p and p.Y > 80 and p.Y <= ceiling() and (not rank or o > rank) then host, rank = inst, o end
+					end
+				end
+				if not host then kst.status = "ไม่มีเพ็ทให้ตาม" task.wait(1) return end
+				kst.status = "ตาม " .. tostring(host:GetAttribute("Species"))
+				while alive() and e.skyOn and not exhausted() and host.Parent and host:GetAttribute("State") == "Wild" and os.clock() - t0 < 12 do
+					local p = petPos(host:GetAttributes())
+					if not p then break end
+					pin(p + Vector3.new(0, 4, 16), 0.15)
+					sweepFeathers(90, "Sky")
+				end
+				kst.got += math.max(0, (tonumber(attr("Feathers")) or 0) - f0)
+				if not e.skyOn then bankHome() end
+			end)
+			task.wait(0.1)
+		else
+			kst.status = e.skyOn and "เก็บระหว่างจับเพ็ท" or "ปิดอยู่"
+			task.wait(0.5)
 		end
 	end
 end)
@@ -306,19 +665,19 @@ end)
 -- feathers on their own (farm off): sweep the pens, then go back to where the character stood
 task.spawn(function()
 	while alive() do
-		if e.featherOn and not e.farmOn and hrp() then
+		if e.featherOn and (not e.farmOn or carryCount() == 0) and hrp() then
 			local n = 0
-			for _ in pairs(featherPiles()) do n += 1 end
+			for _, p in pairs(featherPiles()) do if p.Kind == "Pen" then n += 1 end end
 			if n > 0 and os.clock() - fst.last >= (tonumber(e.featherEvery) or 20) then
 				fst.status = ("เก็บขนนก %d กอง"):format(n)
-				local back = hrp().CFrame
-				pcall(sweepFeathers)
-				pin(back.Position, 0.1)
+				withBody("feather", function()
+					local back = hrp().CFrame
+					sweepFeathers(nil, "Pen")
+					pin(back.Position, 0.1)
+				end)
 			else
 				fst.status = n > 0 and ("รอรอบถัดไป · มี %d กอง"):format(n) or "ยังไม่มีขนนก"
 			end
-		elseif e.featherOn then
-			fst.status = "เก็บระหว่างพาเพ็ทเข้าบ้าน"
 		else
 			fst.status = "ปิดอยู่"
 		end
@@ -345,25 +704,28 @@ task.spawn(function()
 				end
 			end)
 			pcall(function()
-				local d = snap().Daily or {}
-				local today = math.floor(serverNow() / 86400)
-				if (tonumber(d.Day) or 0) < today and os.clock() - cst.tDaily > 60 then
+								local today = math.floor(serverNow() / 86400)
+				if type(attr("DailyDay")) == "number" and attr("DailyDay") < today and os.clock() - cst.tDaily > 60 then
 					cst.tDaily = os.clock()
 					local ok = invoke("ClaimDaily")
 					if ok then cst.claims += 1; push(cst.log, "รับรางวัลรายวัน") end
 				end
 			end)
-			if os.clock() - cst.tIndex > 120 then
+			if os.clock() - cst.tIndex > 30 and (next(snap().IndexRewards or {}) or next(snap().ZoneRewards or {})) then
 				cst.tIndex = os.clock()
-				local ok = invoke("IndexClaim", "All")
-				if type(ok) == "table" then cst.claims += 1; push(cst.log, "รับรางวัล Index") end
+				local got = invoke("IndexClaim", "All")
+				local n = type(got) == "table" and #(got.Species or {}) + #(got.Zones or {}) or 0
+				if n > 0 then cst.claims += n; push(cst.log, ("รับรางวัล Index %d ชิ้น"):format(n)) end
 			end
-			if os.clock() - cst.tFree > 90 then
+			if (attr("FreePet") or "") ~= "" and os.clock() - cst.tFree > 90 then
 				cst.tFree = os.clock()
-				local can = invoke("FreePet", "Check")
-				if can == true or (type(can) == "table" and (can.Ready or can.Can or can.Ok)) then
-					local ok = invoke("FreePet", "Claim")
-					if ok then cst.claims += 1; push(cst.log, "รับเพ็ทฟรี") end
+				local ok, info = invoke("FreePet", "Check")
+				if ok and type(info) == "table" and info.InGroup then
+					local name = attr("FreePet")
+					if invoke("FreePet", "Claim") then cst.claims += 1; push(cst.log, "รับเพ็ทฟรี " .. tostring(name)) end
+					cst.free = nil
+				else
+					cst.free = ("เพ็ทฟรี %s รออยู่ · ต้องเข้ากลุ่ม %s ก่อน"):format(tostring(attr("FreePet")), tostring(C.FreePet and C.FreePet.GroupName or "ของเกม"))
 				end
 			end
 			cst.status = "รอรอบถัดไป"
@@ -374,7 +736,103 @@ task.spawn(function()
 	end
 end)
 
--- ------------------------------------------------------------------ upgrades / molt / ascend
+-- ------------------------------------------------------------------ christmas event
+local xst = {deer = "ปิดอยู่", del = "ปิดอยู่", found = 0, delivered = 0, log = {}, skip = {}, retry = 0}
+local function deerFound()
+	local t, n = {}, 0
+	for m in string.gmatch(attr("XmasRd") or "", "%d+") do if not t[tonumber(m)] then t[tonumber(m)] = true; n += 1 end end
+	return t, n
+end
+local function xmasOpen()
+	local ok, on = pcall(function()
+		local st = C.XmasState()
+		return st.Open and C.XmasGamesOn(workspace:GetServerTimeNow(), st.Games)
+	end)
+	return ok and on and true or false
+end
+local function counterPos()
+	local w = workspace:FindFirstChild("GrowWingsWorld")
+	local isl = w and w:FindFirstChild("Islands") and w.Islands:FindFirstChild("ChristmasIsland")
+	local p = isl and isl:FindFirstChild("Point_Counter", true)
+	return p and (p:IsA("Attachment") and p.WorldPosition or p.Position) or nil
+end
+task.spawn(function()
+	while alive() do
+		if e.deerOn then
+			pcall(function()
+				local have, n = deerFound()
+				if n >= 9 then xst.deer = "ครบ 9/9 แล้ว" return end
+				if not xmasOpen() then xst.deer = "อีเวนต์ยังไม่เปิด/จบแล้ว" return end
+				local folder = RS:FindFirstChild("GrowWingsXmas") and RS.GrowWingsXmas:FindFirstChild("Reindeer")
+				xst.deer = ("เจอแล้ว %d/9"):format(n)
+				for i = 1, 9 do
+					local spot = folder and folder:FindFirstChild("R" .. i)
+					if spot and not have[i] and (xst.skip[i] or 0) < os.clock() and e.deerOn and carryCount() == 0 then
+						withBody("deer", function()
+							local back = hrp().CFrame
+							pin(spot.Position + Vector3.new(0, 5, 0), 0.5)
+							local ok, info = invoke("Xmas", "Reindeer", i)
+							if ok then
+								xst.found += 1
+								push(xst.log, ("เจอกวางตัวที่ %d %s"):format(i, type(info) == "table" and tostring(info.Text or "") or ""))
+							else
+								xst.skip[i] = os.clock() + 60
+								push(xst.log, ("กวาง %d: %s"):format(i, tostring(info)))
+							end
+							pin(back.Position, 0.1)
+						end)
+						task.wait(0.5)
+					end
+				end
+			end)
+		else
+			xst.deer = "ปิดอยู่"
+		end
+		task.wait(3)
+	end
+end)
+task.spawn(function()
+	while alive() do
+		if e.deliverOn and carryCount() == 0 and hrp() then
+			pcall(function()
+				local phase, x, y, z = string.match(attr("XmasDel") or "", "^(%d)|([^,]+),([^,]+),([^,]+)$")
+				if phase then
+					local to = phase == "1" and Vector3.new(tonumber(x), tonumber(y), tonumber(z)) or counterPos()
+					if not to then return end
+					xst.del = phase == "1" and "เอาพัสดุไปส่ง" or "กลับไปที่เคาน์เตอร์"
+					local was = attr("XmasDel")
+					withBody("deliver", function()
+						local t0 = os.clock()
+						repeat pin(to + Vector3.new(0, 4, 0), 0.3) until attr("XmasDel") ~= was or os.clock() - t0 > 3 or not e.deliverOn
+					end)
+					if attr("XmasDel") ~= was then
+						if phase ~= "1" then xst.delivered += 1; push(xst.log, "ส่งพัสดุสำเร็จ") end
+					else
+						task.wait(10)
+					end
+				elseif not xmasOpen() then
+					xst.del = "อีเวนต์ยังไม่เปิด/จบแล้ว"
+				elseif os.clock() > xst.retry then
+					local at = counterPos()
+					if not at then return end
+					withBody("deliver", function()
+						local back = hrp().CFrame
+						pin(at + Vector3.new(0, 4, 0), 0.5)
+						local ok, why = invoke("Xmas", "Deliver")
+						xst.retry = os.clock() + (ok and 5 or 60)
+						xst.del = ok and "รับพัสดุแล้ว" or ("รอ: " .. tostring(why))
+						if not ok then pin(back.Position, 0.1) end
+					end)
+				end
+			end)
+		elseif not e.deliverOn then
+			xst.del = "ปิดอยู่"
+		end
+		task.wait(1)
+	end
+end)
+
+-- ------------------------------------------------------------------ upgrades / sky tree / molt / ascend
 local ust = {status = "ปิดอยู่", buys = 0, molts = 0, ascends = 0, log = {}}
 local function upgCost(name)
 	local ok, c = pcall(Util.UpgradeCost, name, tonumber(attr(UPG_ATTR[name] or "")) or 0)
@@ -388,6 +846,8 @@ task.spawn(function()
 			local bestName, bestCost
 			for _, name in ipairs(e.upgList or {}) do
 				local c = upgCost(name)
+				local okL, lock = pcall(C.UpgradeLockZone, name, tonumber(attr(UPG_ATTR[name] or "")) or 0, tonumber(attr("BestY")) or 0)
+				if okL and lock then c = nil end
 				if c and (not bestCost or c < bestCost) then bestName, bestCost = name, c end
 			end
 			if bestName and money - bestCost >= keep then
@@ -397,15 +857,60 @@ task.spawn(function()
 					push(ust.log, ("อัป %s ($%s)"):format(UPG_TH[bestName] or bestName, short(bestCost)))
 				else
 					ust.status = "อัปไม่ได้: " .. tostring(why)
+					task.wait(5)
 				end
 				task.wait(0.3)
 			else
-				ust.status = bestName and ("รอเงิน $%s สำหรับ %s"):format(short(bestCost), UPG_TH[bestName] or bestName) or "ยังไม่ได้เลือกอัปเกรด"
+				ust.status = bestName and ("รอเงิน $%s สำหรับ %s"):format(short(bestCost), UPG_TH[bestName] or bestName) or (#(e.upgList or {}) == 0 and "ยังไม่ได้เลือกอัปเกรด" or "ที่เลือกเต็ม/ติดล็อกโซนแล้ว")
 				task.wait(1)
 			end
 		else
 			task.wait(1)
 		end
+	end
+end)
+-- Sky Tree: cheapest node that is reachable, unlocked and not one of the three spine upgrades above
+local tst = {status = "ปิดอยู่", buys = 0}
+local function treeNext()
+	local T = C.SkyTree
+	if not T then return nil end
+	local own, up = {}, {}
+	for m in string.gmatch(attr("TreeOwned") or "", "[^,]+") do own[m] = true end
+	for n, a in pairs(UPG_ATTR) do up[n] = tonumber(attr(a)) or 0 end
+	local best, cost
+	for _, node in ipairs(T.List) do
+		if node.Kind ~= "Start" and node.Kind ~= "Spine" and not T.Owns(node, own, up) and T.CanReach(node, own, up)
+			and not C.NodeHidden(node) and not C.NodeLockZone(node, tonumber(attr("BestY")) or 0) then
+			local p = T.Price(node, T.CreepFor(node, own))
+			if p and (not cost or p < cost) then best, cost = node, p end
+		end
+	end
+	return best, cost
+end
+task.spawn(function()
+	while alive() do
+		if e.treeOn then
+			local okT, node, cost = pcall(treeNext)
+			if not okT then
+				tst.status = "error: " .. tostring(node)
+			elseif not node then
+				tst.status = "ไม่มีช่องที่ซื้อได้ตอนนี้"
+			elseif (tonumber(attr("Money")) or 0) - cost < (tonumber(e.upgKeep) or 0) then
+				tst.status = ("รอเงิน $%s ซื้อ %s"):format(short(cost), tostring(node.Name or node.Id))
+			else
+				local ok, why = invoke("SkyTree", "Buy", node.Id)
+				if ok then
+					tst.buys += 1
+					push(ust.log, ("Sky Tree: %s ($%s)"):format(tostring(node.Name or node.Id), short(cost)))
+				else
+					tst.status = "ซื้อไม่ได้: " .. tostring(why)
+					task.wait(5)
+				end
+			end
+		else
+			tst.status = "ปิดอยู่"
+		end
+		task.wait(1)
 	end
 end)
 task.spawn(function()
@@ -418,13 +923,20 @@ task.spawn(function()
 					if (tonumber(attr("Feathers")) or 0) >= cost and Feathers and Feathers.NestPosition then
 						local nest = Feathers.NestPosition()
 						if typeof(nest) == "Vector3" then
-							local back = hrp() and hrp().CFrame
-							pin(nest + Vector3.new(0, 3, 4), 0.3)
-							fire("Molt")
-							ust.molts += 1
-							push(ust.log, ("Molt → ขั้น %d (ใช้ขนนก %s)"):format(stage + 1, short(cost)))
-							task.wait(9)
-							if back and not e.farmOn then pin(back.Position, 0.1) end
+							withBody("molt", function()
+								local back = hrp() and hrp().CFrame
+								pin(nest + Vector3.new(0, 3, 4), 0.4)
+								fire("Molt")
+								local t0 = os.clock()
+								repeat task.wait(0.2) until (tonumber(attr("Stage")) or 1) > stage or os.clock() - t0 > 12
+								if (tonumber(attr("Stage")) or 1) > stage then
+									ust.molts += 1
+									push(ust.log, ("Molt → ขั้น %d (ใช้ขนนก %s)"):format(stage + 1, short(cost)))
+								else
+									push(ust.log, "Molt ไม่สำเร็จ จะลองใหม่")
+								end
+								if back and not e.farmOn then pin(back.Position, 0.1) end
+							end)
 						end
 					end
 				end
@@ -516,9 +1028,16 @@ FL:Dropdown({Name = "└ จับระดับ", Multi = true, Required = fal
 	for _, lbl in ipairs(picked(v)) do if rarOf[lbl] then out[#out + 1] = rarOf[lbl] end end
 	e.farmRars = out; sv()
 end}, "GWSFarmRars")
-preset(FL, "└ เลือกตัวไหนก่อน", {"income", "near"}, function(v) return v == "income" and "รายได้สูงสุดก่อน" or "ใกล้สุดก่อน" end, e.farmPick, "GWSFarmPick", function(v) e.farmPick = v end)
-preset(FL, "└ ความสูงไม่เกิน", {2500, 4000, 7000, 9000}, function(v) return v .. " studs" end, tonumber(e.farmMaxY) or 7000, "GWSFarmMaxY", function(v) e.farmMaxY = v end)
-FL:Label({Text = ("วาร์ปไปจับแล้ววาร์ปกลับบ้านทันที (ไวสุด)\n%s ขึ้นไปเซิร์ฟเวอร์ตรวจวาร์ป (3 ครั้ง = เตะ) เลยไม่จับให้"):format(RARS[GUARD_ORDER] or "Cosmic")})
+preset(FL, "└ เลือกตัวไหนก่อน", {"income", "new", "near"}, function(v) return v == "income" and "รายได้สูงสุดก่อน" or v == "new" and "ชนิดที่ยังไม่เคยจับก่อน (ได้แรงเพิ่ม)" or "ใกล้สุดก่อน" end, e.farmPick, "GWSFarmPick", function(v) e.farmPick = v end)
+preset(FL, "└ ความสูงไม่เกิน", {0, 2500, 4000, 7000, 9000}, function(v) return v == 0 and "ไม่จำกัด" or (v .. " studs") end, tonumber(e.farmMaxY) or 0, "GWSFarmMaxY", function(v) e.farmMaxY = v end)
+FL:Toggle({Name = "└ ระดับที่เลือกหมด ให้จับระดับอื่นแทน", Default = e.farmFallback, Callback = function(v) e.farmFallback = v; sv() end}, "GWSFallback")
+FL:Toggle({Name = "└ จับเฉพาะตัวที่ทำเงินมากกว่าในคอก", Default = e.betterOnly, Callback = function(v) e.betterOnly = v; sv() end}, "GWSBetter")
+FL:Header({Text = "Cosmic ขึ้นไป (บินจริง ไม่วาร์ป)"})
+FL:Toggle({Name = "Auto บินไปจับ Cosmic+ ที่ทำเงินสุดที่บินถึง", Default = e.flyOn, Callback = function(v) e.flyOn = v; sv() end}, "GWSFly")
+FL:Toggle({Name = "└ ใช้สกิลปีกอัตโนมัติ (E)", Default = e.abilOn, Callback = function(v) e.abilOn = v; sv() end}, "GWSAbil")
+FL:Header({Text = "คอก"})
+FL:Toggle({Name = "Auto เอาตัวที่ดีสุดลงคอก (Equip Best)", Default = e.penBest, Callback = function(v) e.penBest = v; sv() end}, "GWSPenBest")
+FL:Label({Text = "ต่ำกว่า Cosmic: วาร์ปจับ\nCosmic ขึ้นไป: เซิร์ฟเวอร์เตะคนวาร์ป เลยบินด้วยความเร็วปีกและพักเติมแรงบนเกาะ"})
 local FR = Tabs.Farm:Section({Side = "Right"})
 FR:Header({Text = "สถานะ"})
 local farmLbl = FR:Label({Text = "-"})
@@ -529,11 +1048,14 @@ local EL = Tabs.Feather:Section({Side = "Left"})
 EL:Header({Text = "Auto เก็บขนนก"})
 EL:Toggle({Name = "Auto เก็บขนนกที่คอก (วาร์ปเก็บทุกกอง)", Default = e.featherOn, Callback = function(v) e.featherOn = v; sv() end}, "GWSFeather")
 preset(EL, "└ เก็บทุก (ตอนไม่ได้ฟาร์ม)", {10, 20, 60}, function(v) return v .. " วิ" end, tonumber(e.featherEvery) or 20, "GWSFeatherEvery", function(v) e.featherEvery = v end)
+EL:Toggle({Name = "Auto เก็บขนนกบนฟ้า (ตามเพ็ทป่าระดับสูงสุด)", Default = e.skyOn, Callback = function(v) e.skyOn = v; sv() end}, "GWSSky")
 EL:Button({Name = "เก็บตอนนี้", Callback = function()
 	task.spawn(function()
-		local back = hrp() and hrp().CFrame
-		pcall(sweepFeathers)
-		if back and not e.farmOn then pin(back.Position, 0.1) end
+		withBody("feather", function()
+			local back = hrp() and hrp().CFrame
+			sweepFeathers(nil, "Pen")
+			if back and not e.farmOn then pin(back.Position, 0.1) end
+		end)
 	end)
 end})
 EL:Label({Text = "เซิร์ฟเวอร์ให้ขนนกเมื่อตัวอยู่ใกล้กอง ~9 studs\nเลยวาร์ปแวะทุกกองแป๊บเดียวแล้วกลับที่เดิม (ตอนฟาร์มจะเก็บตอนพาเพ็ทเข้าบ้าน)"})
@@ -555,10 +1077,11 @@ UL:Dropdown({Name = "└ อัปอะไรบ้าง", Multi = true, Requi
 	e.upgList = out; sv()
 end}, "GWSUpgList")
 preset(UL, "└ เก็บเงินไว้อย่างน้อย", {0, 1e6, 1e9, 1e12}, function(v) return v == 0 and "ไม่เก็บ" or ("$" .. short(v)) end, tonumber(e.upgKeep) or 0, "GWSUpgKeep", function(v) e.upgKeep = v end)
+UL:Toggle({Name = "Auto Sky Tree (ซื้อช่องถูกสุดก่อน)", Default = false, Callback = function(v) e.treeOn = v; sv() end}, "GWSTree")
 UL:Header({Text = "Molt / Ascend"})
 UL:Toggle({Name = "Auto Molt (ใช้ขนนกโตขั้นถัดไป)", Default = false, Callback = function(v) e.moltOn = v; sv() end}, "GWSMolt")
 UL:Toggle({Name = "Auto Ascend (รีเซ็ตความคืบหน้า แลกโบนัส)", Default = false, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
-UL:Label({Text = "ทั้ง 3 อันใช้เงิน/ขนนก หรือรีเซ็ต เลยปิดเองทุกครั้งที่โหลดสคริปต์"})
+UL:Label({Text = "ทั้งหน้านี้ใช้เงิน/ขนนก หรือรีเซ็ต เลยปิดเองทุกครั้งที่โหลดสคริปต์"})
 local UR = Tabs.Grow:Section({Side = "Right"})
 UR:Header({Text = "สถานะ"})
 local growLbl = UR:Label({Text = "-"})
@@ -567,6 +1090,9 @@ local growLbl = UR:Label({Text = "-"})
 local CL = Tabs.Free:Section({Side = "Left"})
 CL:Header({Text = "Auto รับของฟรี"})
 CL:Toggle({Name = "Auto รับ (ของขวัญเวลาเล่น · รายวัน · Index · เพ็ทฟรี)", Default = e.claimOn, Callback = function(v) e.claimOn = v; sv() end}, "GWSClaim")
+CL:Header({Text = "อีเวนต์คริสต์มาส"})
+CL:Toggle({Name = "Auto หากวางเรนเดียร์ (9 ตัว)", Default = e.deerOn, Callback = function(v) e.deerOn = v; sv() end}, "GWSDeer")
+CL:Toggle({Name = "Auto ส่งพัสดุ", Default = e.deliverOn, Callback = function(v) e.deliverOn = v; sv() end}, "GWSDeliver")
 local CR = Tabs.Free:Section({Side = "Right"})
 CR:Header({Text = "สถานะ"})
 local claimLbl = CR:Label({Text = "-"})
@@ -581,9 +1107,11 @@ S:Label({Text = "ตั้งค่าเซฟที่: " .. SF})
 -- live text
 local function farmText()
 	return table.concat({
-		"สถานะ: " .. pst.status,
+		"วาร์ปจับ: " .. pst.status,
+		("บินจับ Cosmic+: %s · ได้ %d ตัว / %d เที่ยว · สกิล %d ครั้ง"):format(vst.status, vst.caught, vst.trips, vst.abil or 0),
 		("จับได้ %d · พาเข้าบ้าน %d · จับพลาด %d · ถืออยู่ %d/%d"):format(pst.caught, pst.banked, pst.fails, carryCount(), carryCap()),
-		("สตามิน่า %d%% · เพดานที่บินไหว %d studs · กลับเติม %d ครั้ง"):format(math.floor(stamina() / select(2, stamina()) * 100), pst.ceil, pst.refills),
+		("สตามิน่า %d%% · กลับเติม %d ครั้ง%s"):format(math.floor(stamina() / select(2, stamina()) * 100), pst.refills, pst.ceil < math.huge and (" · พักโซนสูงกว่า " .. math.floor(pst.ceil)) or ""),
+		("กระเป๋า %d/%s · จัดคอกไป %d ครั้ง"):format(petTotal(), tostring(snap().InventoryCap or "?"), penState.runs),
 		("เงิน $%s · รายได้ %s"):format(short(attr("Money")), tostring(plr:FindFirstChild("leaderstats") and plr.leaderstats:FindFirstChild("Income") and plr.leaderstats.Income.Value or "-")),
 	}, "\n")
 end
@@ -591,7 +1119,8 @@ local function featherText()
 	local n = 0
 	for _ in pairs(featherPiles()) do n += 1 end
 	return table.concat({
-		"สถานะ: " .. fst.status,
+		"คอก: " .. fst.status,
+		("บนฟ้า: %s · ได้ %s"):format(kst.status, short(kst.got)),
 		("ขนนก %s · กองที่รอ %d · เก็บไป %d รอบ · ได้ %s"):format(short(attr("Feathers")), n, fst.sweeps, short(fst.got)),
 	}, "\n")
 end
@@ -603,6 +1132,7 @@ local function growText()
 	for _, n in ipairs(UPGRADES) do parts[#parts + 1] = ("%s Lv%s ($%s)"):format(UPG_TH[n] or n, tostring(attr(UPG_ATTR[n] or "") or "?"), short(upgCost(n))) end
 	local out = {
 		"อัปเกรด: " .. ust.status,
+		("Sky Tree: %s · ซื้อไป %d"):format(tst.status, tst.buys),
 		table.concat(parts, "\n"),
 		("ขั้น %d · Molt ถัดไปใช้ขนนก %s · Ascend ระดับ %s"):format(stage, nextCost, tostring(attr("AscLevel") or 0)),
 		("ซื้อไป %d · Molt %d · Ascend %d"):format(ust.buys, ust.molts, ust.ascends),
@@ -612,13 +1142,17 @@ local function growText()
 end
 local function claimText()
 	local out = {"สถานะ: " .. cst.status, ("รับไป %d ครั้ง · เวลาเล่น %d นาที"):format(cst.claims, math.floor((tonumber(attr("GiftPlaytime")) or 0) / 60))}
+	if cst.free then out[#out + 1] = cst.free end
+	out[#out + 1] = "กวาง: " .. xst.deer
+	out[#out + 1] = ("พัสดุ: %s · ส่งแล้ว %d"):format(xst.del, xst.delivered)
 	for _, l in ipairs(cst.log) do out[#out + 1] = l end
+	for _, l in ipairs(xst.log) do out[#out + 1] = l end
 	return table.concat(out, "\n")
 end
 task.spawn(function()
 	while alive() do
 		pcall(function() setText(farmLbl, farmText()) end)
-		pcall(function() setText(farmLogLbl, #pst.log > 0 and table.concat(pst.log, "\n") or "-") end)
+		pcall(function() setText(farmLogLbl, (#vst.log + #pst.log) > 0 and (table.concat(vst.log, "\n") .. "\n" .. table.concat(pst.log, "\n")) or "-") end)
 		pcall(function() setText(featherLbl, featherText()) end)
 		pcall(function() setText(growLbl, growText()) end)
 		pcall(function() setText(claimLbl, claimText()) end)
@@ -626,6 +1160,7 @@ task.spawn(function()
 	end
 end)
 
+getgenv().__GWSd = {vst = vst, route = route, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
 restoreCaps()
 pcall(function() Tabs.Farm:Select() end)
 pcall(function()
