@@ -66,6 +66,7 @@ local DEFAULTS = {
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
 	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 300,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
+	raidStart = false, raidLeave = false, raidJoin = false, raidDiff = 4, raidPick = "Event",
 	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true, dodgeMelee = true, autoRelock = true,
 }
 local e = {}
@@ -1186,7 +1187,40 @@ local function findButton(guiName, btnName)
 end
 task.spawn(function()
 	while alive() do
-		if allOn("replayOn") and inMission and os.clock() - mst.lastReplay > 4 and findButton("ZY_Mission", "Replay") then
+		-- raid loop: results screen -> Leave (a raid Replay needs the others to vote and usually stalls), HQ -> Join the
+		-- raid queue again, muster room -> Start as soon as the room opens (the server only lets it through when allowed)
+		local resultsUp = inMission and findButton("ZY_Mission", "Replay") ~= nil
+		if e.raidLeave and resultsUp and os.clock() - (mst.lastLeave or 0) > 6 then
+			mst.lastLeave = os.clock()
+			fire("Leave")
+			mst.leaves = (mst.leaves or 0) + 1
+			push(mst.log, "ออกจากภารกิจ (Leave) เพื่อเข้าเรดใหม่")
+		end
+		local stage = workspace:GetAttribute("ZY_RaidStage")
+		if e.raidStart and inHQ and stage == "Muster" and workspace:GetAttribute("ZY_RaidStarts") == nil then
+			local opens = workspace:GetAttribute("ZY_RaidOpens")
+			if opens and opens <= workspace:GetServerTimeNow() and os.clock() - (mst.lastRaidStart or 0) > 3 then
+				mst.lastRaidStart = os.clock()
+				fire("Raid", "Start")
+				mst.raidStarts = (mst.raidStarts or 0) + 1
+				push(mst.log, ("กด START เรด (%d/%d คน)"):format(workspace:GetAttribute("ZY_RaidOps") or 0, workspace:GetAttribute("ZY_RaidNeed") or 0))
+			end
+		end
+		if e.raidJoin and inHQ and stage == nil and not curling() and os.clock() - (mst.lastJoin or 0) > 20 then
+			mst.lastJoin = os.clock()
+			local pick = nil
+			if e.raidPick == "Event" then
+				pcall(function()
+					local Rot = require(game:GetService("ReplicatedStorage").Shared.Rotation)
+					pick = Rot.eventRaids()[1]
+				end)
+			end
+			local diff = tonumber(e.raidDiff) or 1
+			fire("Raid", "Join", diff, pick)
+			mst.joins = (mst.joins or 0) + 1
+			push(mst.log, ("เข้าคิวเรด %s · %s"):format(tostring(pick or "ปกติ"), tostring(Difficulty.Levels[diff] and Difficulty.Levels[diff].Name or diff)))
+		end
+		if allOn("replayOn") and not e.raidLeave and inMission and os.clock() - mst.lastReplay > 4 and findButton("ZY_Mission", "Replay") then
 			mst.lastReplay = os.clock()
 			fire("Replay")
 			mst.replays += 1
@@ -1201,7 +1235,7 @@ task.spawn(function()
 				push(mst.log, "กด Continue")
 			end
 		end
-		if e.startOn and inHQ and os.clock() - mst.lastStart > 25 and not curling() then
+		if e.startOn and not e.raidJoin and inHQ and stage == nil and os.clock() - mst.lastStart > 25 and not curling() then
 			local m = Missions[e.startMission]
 			if type(m) == "table" then
 				mst.lastStart = os.clock()
@@ -1369,6 +1403,16 @@ preset(ML, "ความยาก", diffs, function(i) local d = Difficulty.Leve
 	e.startDiff, "ZDZDiff", function(v) e.startDiff = v end)
 preset(ML, "โหมด", {"Solo", "Queue"}, function(v) return v == "Solo" and "Solo (เล่นคนเดียว)" or "Queue (หาทีม)" end, e.startMode, "ZDZMode", function(v) e.startMode = v end)
 ML:Label({Text = "Wave Defense (DEADWELL / IRONGATE) ยืนเฝ้าจุดเดียว เหมาะเปิด Auto Shoot ทิ้งไว้\nภารกิจอื่นต้องเดินทำเป้าหมายเอง\nภารกิจอยู่อีกเซิร์ฟ ต้องให้ loader รันสคริปต์ตอนย้ายเซิร์ฟ"})
+ML:Header({Text = "เรด (Raid)"})
+ML:Toggle({Name = "Auto Start Raid (กด START ทันทีที่ห้องเปิดให้กด)", Default = e.raidStart, Callback = function(v) e.raidStart = v; sv() end}, "ZDZRaidStart")
+ML:Toggle({Name = "จบแล้ว Leave (ไม่กด Replay)", Default = e.raidLeave, Callback = function(v) e.raidLeave = v; sv() end}, "ZDZRaidLeave")
+ML:Toggle({Name = "Auto เข้าคิวเรดใหม่ (ตอนอยู่ HQ)", Default = e.raidJoin, Callback = function(v) e.raidJoin = v; sv() end}, "ZDZRaidJoin")
+preset(ML, "└ เรด", {"Event", "Normal"}, function(v) return v == "Event" and "เรดอีเวนต์ (ตอนนี้ NorthPole)" or "เรดปกติ (ตามรอบ)" end, e.raidPick, "ZDZRaidPick", function(v) e.raidPick = v end)
+local rdiffs = {}
+for i = 1, 8 do if Difficulty.Levels[i] then rdiffs[#rdiffs + 1] = i end end
+preset(ML, "└ ความยากเรด", rdiffs, function(i) local d = Difficulty.Levels[i]; return d.Name .. (d.MinLevel and (" (Lv " .. d.MinLevel .. ")") or "") end,
+	e.raidDiff, "ZDZRaidDiff", function(v) e.raidDiff = v end)
+ML:Label({Text = "วนเรด: จบ → Leave → กลับ HQ → เข้าคิวเรดใหม่ → ห้องเปิด → START\nห้องเรดรอคนครบ 10 ถึงเริ่มเอง ถ้าเปิด Auto Start จะกดเริ่มเลยเมื่อปุ่มกดได้"})
 local MR = Tabs.Mission:Section({Side = "Right"})
 MR:Header({Text = "สถานะ"})
 local missionLbl = MR:Label({Text = "-"})
@@ -1418,7 +1462,7 @@ local function missionText()
 		"ไล่ฝูง: " .. (hst.chase and ("ฝูง %d ตัว"):format(hst.pack or 0) or ((hst.coolUntil or 0) > os.clock() and "พัก กลับไปเป้าหมาย" or "-")),
 		("กด F ที่เป้าหมาย %d · เปิดกล่องอัปเกรด %d"):format(ost.prompts, ost.caches),
 		#ost.log > 0 and table.concat(ost.log, "\n", 1, math.min(#ost.log, 3)) or "",
-		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d"):format(mst.picks, mst.replays, mst.continues, mst.starts),
+		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d\nเรด: เข้าคิว %d · START %d · Leave %d"):format(mst.picks, mst.replays, mst.continues, mst.starts, mst.joins or 0, mst.raidStarts or 0, mst.leaves or 0),
 		("เก็บกล่อง %d (พลาด %d) · Supply %d · กล่องในแมพ %d"):format(pst.got, pst.fails, pst.supply,
 			(function() local f = workspace:FindFirstChild("ZY_Presents"); return f and #f:GetChildren() or 0 end)()),
 		#mst.log > 0 and table.concat(mst.log, "\n") or "-",
