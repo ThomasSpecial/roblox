@@ -321,6 +321,20 @@ task.spawn(function()
 	end
 end)
 
+-- the sky resets every 300 s (all wild pets are replaced); fog covers the last 15 s and whoever still carries a pet
+-- up there is at risk, so every trip has to be home before the fog
+local function skyClock()
+	local ok, phase = pcall(C.SkyPhase, workspace:GetServerTimeNow(), GW.Runtime:GetAttribute("SkyOffset") or 0)
+	phase = ok and tonumber(phase) or 0
+	return phase, C.SkyReset.Period - C.SkyReset.FogSeconds - phase -- seconds since reset, seconds until fog
+end
+-- Cosmic+ flights need 65 s without a warp, so warps stop late in the cycle and the first seconds after a reset
+local function warpAllowed()
+	if not e.flyOn then return true end
+	local phase = skyClock()
+	return phase > 8 and phase < 220
+end
+
 local function farmStep()
 	local st, mx = stamina()
 	if exhausted() or st < mx * 0.35 then
@@ -339,6 +353,11 @@ local function farmStep()
 	if full then
 		pst.status = ("กระเป๋าเต็ม %d/%d ขายหรือรวมเพ็ทก่อน"):format(petTotal(), bagCap())
 		return 2
+	end
+	if not warpAllowed() then
+		pst.status = "หยุดวาร์ปไว้ก่อน เตรียมบินรอบใหม่"
+		if carryCount() > 0 then bankHome() end
+		return 0.5
 	end
 	local inst = pickTarget(false) or (e.farmFallback and pickTarget(true) or nil)
 	if not inst then
@@ -380,8 +399,21 @@ end)
 
 -- riding the home current trains max stamina for good (measured +24M a minute): do it whenever nothing else moves
 local rst = {status = "ปิดอยู่", at = 0, base = nil}
+local flyTo
 local function ride()
 	local t0 = os.clock()
+	local h = hrp()
+	local r = (C.World.Current and C.World.Current.Radius) or 94
+	-- close by: glide over at wing speed so the no-warp timer for Cosmic+ flights keeps running
+	if e.flyOn and h and h.Position.Y < GROUND + 60 and h.Position.Magnitude < 300 then
+		local out = Vector3.new(h.Position.X, 0, h.Position.Z)
+		out = out.Magnitude > 1 and out.Unit or Vector3.xAxis
+		local spot = out * r + Vector3.new(0, GROUND + 20, 0)
+		flyTo(function() if attr("FlightState") == "Current" or os.clock() - t0 > 6 then return nil end return spot end, 0.5)
+		task.wait(0.6)
+		if attr("FlightState") == "Current" then return true end
+		t0 = os.clock()
+	end
 	repeat pin(Vector3.new((C.World.Current and C.World.Current.Radius) or 94, GROUND + 20, 0), 0.15)
 	until attr("FlightState") == "Current" or os.clock() - t0 > 2.5 or not alive()
 	return attr("FlightState") == "Current"
@@ -418,7 +450,7 @@ local function ability()
 	if not a or a.Passive then return nil end
 	return a, name
 end
-local function abilityLeft() -- seconds until ready
+local function abilityCooldown()
 	local a = ability()
 	if not a then return math.huge end
 	local cd = tonumber(a.Cooldown) or 60
@@ -426,8 +458,18 @@ local function abilityLeft() -- seconds until ready
 		local okB, buff = pcall(C.CooldownBuffMult, attr("CooldownBuffUntil"), serverNow())
 		cd *= math.max(0.3, 1 - (tonumber(attr("T_AbilityCD")) or 0)) * (okB and tonumber(buff) or 1)
 	end
-	return math.max(0, (tonumber(attr("AbilityUsedAt")) or 0) + cd + 0.5 - serverNow())
+	return cd
 end
+-- seconds until each charge is ready (Sky Tree "Echo" gives a second, separately recharging one)
+local function charges()
+	if not ability() then return math.huge, math.huge end
+	local now = serverNow()
+	local r1 = math.max(0, (tonumber(attr("AbilityR1")) or 0) - now)
+	local r2 = (tonumber(attr("T_Echo")) or 0) > 0 and math.max(0, (tonumber(attr("AbilityR2")) or 0) - now) or math.huge
+	return r1, r2
+end
+local function abilityLeft() return math.min(charges()) end
+local function chargesFull() local a, b = charges(); return a <= 0 and (b <= 0 or b == math.huge) end
 local function abilityActive()
 	local a = ability()
 	return a ~= nil and serverNow() - (tonumber(attr("AbilityUsedAt")) or 0) < (tonumber(a.Duration) or 0) - 0.5
@@ -467,57 +509,132 @@ local function islandList()
 	end
 	return islands
 end
--- one leg: on Sunburst the first ~14 s of climbing cost half (the last legs start with the ability ready)
-local function legCost(y0, y1, burst)
-	if not burst then return climbCost(y0, y1) end
-	local mid = math.min(y1, y0 + 14 * C.Flight.ClimbSpeed * (tonumber(wing().Climb) or 1) * 0.9)
-	return climbCost(y0, mid) * 0.5 + climbCost(mid, y1)
+local FlightMod = nil
+pcall(function() FlightMod = require(GW.Client.Flight) end)
+restoreCaps()
+local function speeds()
+	local w = wing()
+	local flat = C.Flight.Speed * (tonumber(w.Speed) or 1)
+	local down = C.Flight.DescendSpeed * (tonumber(w.Descend) or 1)
+	local okD, dive = pcall(function() return FlightMod.DiveSpeed(flat) end)
+	return flat * 0.9, C.Flight.ClimbSpeed * (tonumber(w.Climb) or 1) * 0.9, down * 0.9, math.max(down * 0.9, okD and (tonumber(dive) or 0) * 0.8 or 0)
 end
--- islands to rest on between y0 and y1 so that no leg uses more than 80% of a full bar; nil = out of reach
-local function route(y0, y1, bar)
-	local _, mx = stamina()
-	mx = bar or mx
-	local stops, y, sun = {}, y0, sunburst()
-	while climbCost(y, y1) > mx * 0.8 do
-		if sun and #stops > 0 and legCost(y, y1, true) <= mx * 0.8 then
-			stops[#stops].wait = true
-			break
+local function downTime(y) local _, _, down, dive = speeds(); return math.max(0, y - 120) / dive + 120 / down + 4 end
+local function tripTime(y0, y1, stops)
+	local _, up = speeds()
+	local t = math.max(0, y1 - y0) / up + downTime(y1) + 10 + (y0 > GROUND + 40 and 14 or 0)
+	for _, stop in ipairs(stops or {}) do t += 5 + stop.wait end
+	return t
+end
+-- Simulate one climb: press Sunburst from height h upward whenever a charge is ready. Up to the highest island ever
+-- landed on (BestY) an active Sunburst makes climbing free, above it half price. Returns cost, r1, r2 at the top.
+local SEG = 40
+local function simClimb(y0, y1, r1, r2, h, cap, up, cd)
+	local t, active, cost, y = 0, 0, 0, y0
+	while y < y1 do
+		local top = math.min(y + SEG, y1)
+		if active <= 0 and y >= h then
+			if r1 <= t then active, r1 = 14.5, t + cd elseif r2 <= t then active, r2 = 14.5, t + cd end
 		end
-		local best, wait
-		for _, isle in ipairs(islandList()) do
-			if isle.Y > y + 60 and isle.Y < y1 and (not best or isle.Y > best.Y) then
-				if climbCost(y, isle.Y) <= mx * 0.8 then
-					best, wait = isle, false
-				elseif sun and #stops > 0 and legCost(y, isle.Y, true) <= mx * 0.8 then
-					best, wait = isle, true
+		local c = climbCost(y, top)
+		if active > 0 then c *= top <= cap and 0 or 0.5 end
+		local dt = (top - y) / up
+		cost += c; t += dt; active -= dt; y = top
+	end
+	return cost, math.max(0, r1 - t), math.max(0, r2 - t)
+end
+-- cheapest moment to start pressing: try every 200 studs of the climb
+local legMemo, legKey = {}, nil
+local function bestLeg(y0, y1, r1, r2, lim)
+	y0, y1 = math.floor(y0 / SEG) * SEG, math.ceil(y1 / SEG) * SEG
+	if not sunburst() then return climbCost(y0, y1), r1, r2, nil end
+	local cap = tonumber(attr("BestY")) or 0
+	local _, up = speeds()
+	if y1 <= y0 then return 0, r1, r2, nil end
+	if lim then
+		local plain = climbCost(y0, y1)
+		local dt = (y1 - y0) / up
+		if plain <= lim * 0.6 then return plain, math.max(0, r1 - dt), math.max(0, r2 - dt), nil end -- cheap leg: keep the charges
+		local free = math.max(y0, math.min(cap, y1))
+		if climbCost(free, y1) * 0.5 > lim then return math.huge, r1, r2, nil end
+	end
+	local cd = abilityCooldown()
+	local key = ("%d|%.1f|%.1f|%s"):format(cap, up, cd, tostring(wing().CostMult))
+	if key ~= legKey then legKey, legMemo = key, {} end
+	local id = ("%d|%d|%d|%d"):format(y0, y1, math.ceil(math.min(r1, 99) / 5), math.ceil(math.min(r2, 99) / 5))
+	local m = legMemo[id]
+	if not m then
+		for h = y0, math.max(y0, y1 - SEG), 200 do
+			local c, a, b = simClimb(y0, y1, r1, r2, h, cap, up, cd)
+			if not m or c < m[1] then m = {c, a, b, h} end
+		end
+		legMemo[id] = m or {0, r1, r2, y0}
+		m = legMemo[id]
+	end
+	return m[1], m[2], m[3], m[4]
+end
+-- Legs from y0 to y1 (resting on islands) that never use more than 80% of a full bar; nil = out of reach.
+-- Each stop: pos, wait (seconds to let the charges refill there), burst (height to start Sunburst on the way to it).
+local function route(y0, y1, bar, at)
+	local _, mx = stamina()
+	mx = (bar or mx) * 0.8
+	local r1, r2 = charges()
+	local stops, y = {waits = 0}, y0
+	for _ = 1, 14 do
+		local cost, a, b, h = bestLeg(y, y1, r1, r2, mx)
+		if cost <= mx then stops.burst = h return stops end
+		local last = stops[#stops]
+		if last and last.wait == 0 and sunburst() and math.max(r1, r2 < 99 and r2 or 0) > 0 then
+			local w = math.max(r1, r2 < 99 and r2 or 0)
+			local z = r2 < 99 and 0 or r2
+			local cost2, _, _, h2 = bestLeg(y, y1, 0, z, mx)
+			if cost2 <= mx then
+				last.wait = w; stops.waits += w; stops.burst = h2
+				return stops
+			end
+		end
+		local best, bc
+		local function try(q1, q2)
+			for _, isle in ipairs(islandList()) do
+				if isle.Y > y + 60 and isle.Y < y1 and (not best or isle.Y > best.Y - 40) then
+					local c, ra, rb, hh = bestLeg(y, isle.Y, q1, q2, mx)
+					if c <= mx then
+						local near = at and best and math.abs(isle.Y - best.Y) <= 40
+							and Vector3.new(isle.X - at.X, 0, isle.Z - at.Z).Magnitude >= Vector3.new(best.X - at.X, 0, best.Z - at.Z).Magnitude
+						if not near then best, bc = isle, {ra, rb, hh} end
+					end
 				end
 			end
 		end
+		try(r1, r2)
+		if not best and last and last.wait == 0 and sunburst() then
+			local w = math.max(r1, r2 < 99 and r2 or 0)
+			if w > 0 then
+				last.wait = w; stops.waits += w
+				try(0, r2 < 99 and 0 or r2)
+			end
+		end
 		if not best then return nil end
-		if wait then stops[#stops].wait = true end
-		stops[#stops + 1] = {pos = best, wait = false}
-		y = best.Y
+		stops[#stops + 1] = {pos = best, wait = 0, burst = bc[3]}
+		y, r1, r2 = best.Y, bc[1], bc[2]
 	end
-	return stops
+	return nil
 end
 -- stamina needed before y1 becomes reachable (steps of 5%)
 local function needFor(y1)
 	local _, mx = stamina()
 	local bar = mx
 	for _ = 1, 120 do
-		if route(GROUND, y1, bar) then return bar end
+		if route(math.max(GROUND, C.World.TrampolineTopY + (tonumber(attr("LaunchHeight")) or 0) - 30), y1, bar) then return bar end
 		bar *= 1.05
 	end
 	return nil
 end
 -- move at (or under) the wing's own speed until within `near` of goal(); returns true on arrival
-local function flyTo(goal, near, step)
+function flyTo(goal, near, step, burst)
 	local h = hrp()
 	if not h then return false end
-	local w = wing()
-	local flat = C.Flight.Speed * (tonumber(w.Speed) or 1) * 0.9
-	local up = C.Flight.ClimbSpeed * (tonumber(w.Climb) or 1) * 0.9
-	local down = C.Flight.DescendSpeed * (tonumber(w.Descend) or 1) * 0.9
+	local flat, up, down, dive = speeds()
 	local pos = h.Position
 	while alive() and e.flyOn and h.Parent do
 		local dt = math.min(Run.Heartbeat:Wait(), 0.1)
@@ -526,14 +643,14 @@ local function flyTo(goal, near, step)
 		if (g - pos).Magnitude <= near then return true end
 		if exhausted() then return false end
 		local fv, dy = Vector3.new(g.X - pos.X, 0, g.Z - pos.Z), g.Y - pos.Y
-		if e.abilOn and math.abs(dy) + fv.Magnitude > 150 and (pos.Y > 4600 or dy < 0) then useAbility() end
+		if burst and pos.Y >= burst and dy > 20 and not abilityActive() then useAbility() end
 		local speed = flat
 		if sunburst() and abilityActive() then speed *= tonumber((ability()).SpeedMult) or 1 end
 		local cs = tonumber(attr("CarryScale")) or 0
 		if cs > 2 and carryCount() > 0 then local okC, m = pcall(C.CarrySpeedMult, cs); speed *= okC and tonumber(m) or 1 end
 		local mv = Vector3.zero
 		if fv.Magnitude > 0.01 then mv = fv.Unit * math.min(fv.Magnitude, speed * dt) end
-		local vy = math.clamp(dy, -down * dt, up * dt)
+		local vy = math.clamp(dy, -(dy < -120 and dive or down) * dt, up * dt)
 		pos += mv + Vector3.new(0, vy, 0)
 		h.CFrame = CFrame.new(pos)
 		h.AssemblyLinearVelocity = (mv + Vector3.new(0, vy, 0)) / math.max(dt, 1 / 240)
@@ -541,12 +658,12 @@ local function flyTo(goal, near, step)
 	end
 	return false
 end
-local function landOn(isle, waitAbility)
+local function landOn(isle, waitAbility, burst)
 	local rp = RaycastParams.new()
 	rp.FilterType = Enum.RaycastFilterType.Exclude
 	rp.FilterDescendantsInstances = {plr.Character}
 	local hit
-	if not flyTo(function() return isle + Vector3.new(0, 50, 0) end, 6) then return false end
+	if not flyTo(function() return isle + Vector3.new(0, 50, 0) end, 6, nil, burst) then return false end
 	hit = workspace:Raycast(isle + Vector3.new(0, 50, 0), Vector3.new(0, -140, 0), rp)
 	local top = (hit and hit.Position or isle) + Vector3.new(0, 3, 0)
 	if not flyTo(function() return top end, 1.5) then return false end
@@ -554,13 +671,21 @@ local function landOn(isle, waitAbility)
 	while alive() and e.flyOn and h and h.Parent and os.clock() - t0 < (waitAbility and 60 or 12) do
 		h.AssemblyLinearVelocity = Vector3.new(0, -4, 0)
 		local st, mx = stamina()
-		if st >= mx * 0.95 and os.clock() - t0 > 0.5 and (not waitAbility or abilityLeft() <= 0) then return true end
+		if st >= mx * 0.95 and os.clock() - t0 > 0.5 and (not waitAbility or chargesFull()) then return true end
 		Run.Heartbeat:Wait()
 	end
 	return false
 end
+local function startY()
+	if FlightMod and type(FlightMod.Launch) == "function" then
+		return math.max(GROUND, C.World.TrampolineTopY + (tonumber(attr("LaunchHeight")) or 0) - 30)
+	end
+	return GROUND
+end
 local function pickRare(fromY, bar)
 	local best, bestInc, bestStops
+	local phase, left = skyClock()
+	if phase < 4 or left < 20 then return nil end -- fresh pets are still spawning / fog is close
 	for _, inst in ipairs(PetsFolder:GetChildren()) do
 		local A = inst:GetAttributes()
 		if (RAR_ORDER[rarityOf(A)] or 0) >= GUARD_ORDER and A.State == "Wild" and (tonumber(A.CarrierUserId) or 0) == 0
@@ -569,7 +694,13 @@ local function pickRare(fromY, bar)
 			local p, inc = petPos(A), incomeOf(A)
 			if p and (not bestInc or inc > bestInc) then
 				local stops
-				if bar then stops = climbCost(fromY, p.Y) <= bar * 0.6 and {} or nil else stops = route(fromY, p.Y) end
+				if bar then 
+					local c, _, _, h = bestLeg(fromY, p.Y, charges())
+					stops = c <= bar * 0.6 and {burst = h} or nil
+				else
+					stops = route(fromY, p.Y, nil, p)
+				end
+				if stops and tripTime(fromY, p.Y, stops) + (bar and 0 or math.max(0, 65 - (os.clock() - lastWarp))) > left then stops = nil end
 				if stops then best, bestInc, bestStops = inst, inc, stops end
 			end
 		end
@@ -592,19 +723,46 @@ local function nextGoal()
 	if need then dream.text = ("เป้าถัดไป %s %s/วิ สูง %d ต้องมีแรง ~%s (มี %s)"):format(low.Species, short(incomeOf(low)), lowY, short(need), short(select(2, stamina()))) end
 	return dream.text
 end
+-- the home trampoline throws you LaunchHeight studs up for free (3,004 in ~9 s at level 8, flying takes ~58 s)
+local function launchUp(toY)
+	local h = hrp()
+	if not h or not FlightMod or type(FlightMod.Launch) ~= "function" then return false end
+	local top = C.World.TrampolineTopY
+	local t0 = os.clock()
+	if not flyTo(function() if os.clock() - t0 > 12 then return nil end return Vector3.new(0, top + 4, 0) end, 1) then return false end
+	local full = tonumber(attr("LaunchHeight")) or 0
+	local want = math.max(45, toY - top)
+	local y0 = h.Position.Y
+	local ok, res = pcall(FlightMod.Launch, 1, nil, want < full and want or nil)
+	restoreCaps()
+	if not ok or not res then return false end
+	local peak, t1 = y0, os.clock()
+	while alive() and e.flyOn and h.Parent and os.clock() - t1 < 20 do
+		Run.Heartbeat:Wait()
+		peak = math.max(peak, h.Position.Y)
+		if os.clock() - t1 > 1 and (h.AssemblyLinearVelocity.Y < 12 or h.Position.Y >= top + want) then break end
+	end
+	vst.launch = ("%d studs / %.1f วิ"):format(peak - y0, os.clock() - t1)
+	return peak - y0 > 40
+end
 local function rareTrip()
 	fire("Current", false)
 	local strikes0 = tonumber((snap().Stats or {}).Strikes) or 0
-	local inst, stops = pickRare(GROUND, nil)
+	local inst, stops = pickRare(startY(), nil)
 	if not inst then return end
 	vst.trips += 1
+	do
+		local p0 = petPos(inst:GetAttributes())
+		vst.status = "โดดแทรมโพลีนขึ้นไป"
+		if p0 then launchUp(stops[1] and stops[1].pos.Y + 40 or p0.Y - 20) end
+	end
 	while inst and alive() and e.flyOn do
 		local name = tostring(inst:GetAttribute("Species"))
 		local label = ("%s · %s · %s/วิ"):format(name, RAR_TH[rarityOf(inst:GetAttributes())] or "?", short(incomeOf(inst:GetAttributes())))
 		local ok = true
 		for i, stop in ipairs(stops) do
 			vst.status = ("บินไป %s · พักเกาะ %d/%d (สูง %d)"):format(label, i, #stops, stop.pos.Y)
-			ok = landOn(stop.pos, stop.wait)
+			ok = landOn(stop.pos, stop.wait > 0, stop.burst)
 			if not ok then break end
 		end
 		if ok then
@@ -620,13 +778,14 @@ local function rareTrip()
 				if side > 60 and p.Y - h.Position.Y > 80 then return Vector3.new(p.X, math.max(h.Position.Y, GROUND + 60), p.Z) end
 				return p
 			end
-			flyTo(function() if carryCount() > c0 or tries >= 3 then return nil end return goal() end, 0.5, function(pos)
+			local function late() local h = hrp(); local _, left = skyClock(); return h and left < downTime(h.Position.Y) + 4 end
+			flyTo(function() if carryCount() > c0 or tries >= 3 or late() then return nil end return goal() end, 0.5, function(pos)
 				local p = inst.Parent and petPos(inst:GetAttributes())
 				if p and (p - pos).Magnitude <= 6 and os.clock() - last > 0.8 then
 					last = os.clock(); tries += 1
 					fire("Catch", inst.Name)
 				end
-			end)
+			end, stops.burst)
 			task.wait(0.3)
 			if carryCount() > c0 then
 				vst.caught += 1
@@ -672,8 +831,9 @@ task.spawn(function()
 				if not e.farmOn then withBody("fly", bankHome) end
 			elseif petTotal() >= bagCap() then
 				vst.status = "กระเป๋าเต็ม"
-			elseif not pickRare(GROUND, nil) then
-				vst.status = nextGoal() or "ยังไม่มี Cosmic ขึ้นไปที่ดีกว่าในคอก"
+			elseif not pickRare(startY(), nil) then
+				local _, left = skyClock()
+				vst.status = ("ฟ้ารีเซ็ตใน %d วิ · "):format(math.max(0, left) + C.SkyReset.FogSeconds) .. (nextGoal() or "รอตัวดีกว่าในคอก")
 			else
 				withBody("fly", function()
 					local st, mx = stamina()
@@ -699,7 +859,7 @@ local kst = {status = "ปิดอยู่", got = 0}
 task.spawn(function()
 	while alive() do
 		local idleFarm = not e.farmOn or pst.status:find("รอตัวใหม่") ~= nil
-		if e.skyOn and idleFarm and hrp() and carryCount() == 0 then
+		if e.skyOn and warpAllowed() and idleFarm and hrp() and carryCount() == 0 then
 			withBody("sky", function()
 				local st, mx = stamina()
 				if exhausted() or st < mx * 0.35 then kst.status = "กลับบ้านเติมแรง"; bankHome(true) end
@@ -735,7 +895,7 @@ end)
 -- feathers on their own (farm off): sweep the pens, then go back to where the character stood
 task.spawn(function()
 	while alive() do
-		if e.featherOn and mover ~= "fly" and (not e.farmOn or carryCount() == 0) and hrp() then
+		if e.featherOn and mover ~= "fly" and warpAllowed() and (not e.farmOn or carryCount() == 0) and hrp() then
 			local n = 0
 			for _, p in pairs(featherPiles()) do if p.Kind == "Pen" then n += 1 end end
 			if n > 0 and os.clock() - fst.last >= (tonumber(e.featherEvery) or 20) then
@@ -1104,7 +1264,7 @@ FL:Toggle({Name = "└ ระดับที่เลือกหมด ให�
 FL:Toggle({Name = "└ จับเฉพาะตัวที่ทำเงินมากกว่าในคอก", Default = e.betterOnly, Callback = function(v) e.betterOnly = v; sv() end}, "GWSBetter")
 FL:Header({Text = "Cosmic ขึ้นไป (บินจริง ไม่วาร์ป)"})
 FL:Toggle({Name = "Auto บินไปจับ Cosmic+ ที่ทำเงินสุดที่บินถึง", Default = e.flyOn, Callback = function(v) e.flyOn = v; sv() end}, "GWSFly")
-FL:Toggle({Name = "└ ใช้สกิลปีกอัตโนมัติ (E)", Default = e.abilOn, Callback = function(v) e.abilOn = v; sv() end}, "GWSAbil")
+FL:Toggle({Name = "└ ใช้ Sunburst อัตโนมัติ (คำนวณจังหวะให้ ใช้ครบทุกชาร์จ)", Default = e.abilOn, Callback = function(v) e.abilOn = v; sv() end}, "GWSAbil")
 FL:Header({Text = "คอก"})
 FL:Toggle({Name = "Auto เอาตัวที่ดีสุดลงคอก (Equip Best)", Default = e.penBest, Callback = function(v) e.penBest = v; sv() end}, "GWSPenBest")
 FL:Label({Text = "ต่ำกว่า Cosmic: วาร์ปจับ\nCosmic ขึ้นไป: เซิร์ฟเวอร์เตะคนวาร์ป เลยบินด้วยความเร็วปีกและพักเติมแรงบนเกาะ"})
@@ -1233,7 +1393,7 @@ task.spawn(function()
 	end
 end)
 
-getgenv().__GWSd = {rst = rst, needFor = needFor, nextGoal = nextGoal, vst = vst, route = route, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
+getgenv().__GWSd = {rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
 restoreCaps()
 pcall(function() Tabs.Farm:Select() end)
 pcall(function()
