@@ -262,6 +262,12 @@ local function canShoot()
 end
 -- candidate points per zombie, preferred first: half-hidden zombies (head behind a rock, legs behind a wall)
 -- still get shot through whichever part is in sight
+-- radius of the real head part (0.72-0.88 on raid zombies; the old 0.55 guess sent a fifth of the shots to the chest)
+local function headRadius(r)
+	local hd = r.body and r.body.parts and r.body.parts.Head
+	if hd then return math.min(hd.Size.X, hd.Size.Y) * 0.5 end
+	return 0.55 * (tonumber(r.cfg and r.cfg.HeadScale) or 1) * (tonumber(r.cfg and r.cfg.Scale) or 1)
+end
 local function aimPoints(r, dist)
 	local parts = r.body and r.body.parts
 	local scale = r.cfg and r.cfg.Scale or 1
@@ -271,9 +277,9 @@ local function aimPoints(r, dist)
 	-- a headshot is only x1.3 (HeadMul) and a miss is x0, so go for the head only when the gun's current spread
 	-- fits inside this zombie's head at this range (radius from its HeadScale); otherwise center mass
 	r._headPt = head
-	local headR = 0.55 * (tonumber(r.cfg and r.cfg.HeadScale) or 1) * scale
+	local headR = headRadius(r)
 	local sp = math.rad(math.max(ast.spread or 0.3, 0.15))
-	if e.aimPart == "Head" and (dist or 0) <= 160 and math.tan(sp) * (dist or 0) <= headR * 1.3 then return {head, chest, low} end
+	if e.aimPart == "Head" and (dist or 0) <= 220 and math.tan(sp) * (dist or 0) <= headR * 1.3 then return {head, chest, low} end
 	return {chest, head, low}
 end
 -- a shot is fine if the first thing it meets is any hostile zombie (the one in front takes the round instead)
@@ -497,7 +503,7 @@ local function aimStep()
 	-- the angle the head / body covers at this range
 	local scale = best.cfg and tonumber(best.cfg.Scale) or 1
 	local headShot = ast.headShot
-	local hitR = headShot and (0.55 * (tonumber(best.cfg and best.cfg.HeadScale) or 1) * scale) or 1.5 * scale
+	local hitR = headShot and headRadius(best) * 0.85 or 1.5 * scale
 	local onTarget = ang <= math.max(math.atan(hitR / math.max(bestD, 1)), math.rad(0.3))
 	local fireOk = true
 	local sf = findSpreadFn()
@@ -630,12 +636,15 @@ local function pressAction(id)
 	VIM:SendKeyEvent(false, kc, false, game)
 	return true
 end
+local AbilCfg = (function() local ok, m = pcall(require, Config.Abilities) return ok and m or nil end)()
 local function abilityReady(id)
 	if id == "Ability" then
 		local r = tonumber(attr("AbilityQReady")) or 0
 		return r <= workspace:GetServerTimeNow()
 	elseif id == "Ultimate" then
-		return (tonumber(attr("AbilityCharge")) or 0) >= 100
+		-- each ultimate has its own price (Death Ray 110): pressing at 100 did nothing
+		local def = AbilCfg and AbilCfg[tostring(attr("AbilityE"))]
+		return (tonumber(attr("AbilityCharge")) or 0) >= (def and tonumber(def.Charge) or 100)
 	elseif id == "Gadget" then
 		return (tonumber(attr("GadgetCharges")) or 0) > 0
 	end
@@ -860,12 +869,17 @@ local function meleeThreats(me)
 	local out = {}
 	table.clear(mrecs)
 	if not pcall(ZR.targets, mrecs) then return out end
+	-- hurt: keep more room (a downed player fires nothing until someone revives them)
+	local hm = hum()
+	local hp = hm and hm.MaxHealth > 0 and hm.Health / hm.MaxHealth or 1
+	local room = hp < 0.5 and (0.5 - hp) * 28 or 0
 	for _, r in ipairs(mrecs) do
 		local c = r.cfg
 		if r.position and not r.thrall and type(c) == "table" then
 			local reach = (tonumber(c.AttackRange) or 5) + (tonumber(c.Radius) or 2) + 3
 			local fast = c.Sprinter or c.Ram or (tonumber(r.speed) or 0) >= 14
 			if fast then reach += 4 end
+			reach += room
 			if flatDist(me, r.position) <= reach + 6 and math.abs(me.Y - r.position.Y) <= 14 then
 				out[#out + 1] = {pos = r.position, r = reach, kind = "Melee:" .. tostring(c.Name), melee = true, fast = fast and true or false}
 			end
@@ -974,6 +988,34 @@ end)
 local ost = {status = "ปิดอยู่", prompts = 0, caches = 0, path = nil, wp = 0, goal = nil, lastCalc = 0, lastProg = 0,
 	bestD = math.huge, log = {}}
 getgenv().__ZDZDBG.ost = ost
+-- local note of big hits and the zombie events just before them (debug handle only, nothing leaves the game)
+local hitLog, evRing = {}, {}
+getgenv().__ZDZDBG.hitLog = hitLog
+do
+	local rem = game:GetService("ReplicatedStorage"):FindFirstChild("Remotes")
+	local ze = rem and rem:FindFirstChild("ZombieEvent")
+	if ze then
+		conns[#conns + 1] = ze.OnClientEvent:Connect(function(id, key, a, b)
+			local ok, z = pcall(ZR.find, id)
+			local me = char() and char():FindFirstChild("HumanoidRootPart")
+			local function where(v) return typeof(v) == "Vector3" and me and ("@" .. math.floor((v - me.Position).Magnitude)) or tostring(v):sub(1, 14) end
+			table.insert(evRing, 1, {t = os.clock(), s = ("%s %s %s %s %s"):format(tostring(key), ok and z and z.cfg and z.cfg.Name or "?", ok and z and where(z.position) or "?", where(a), where(b))})
+			evRing[31] = nil
+		end)
+	end
+	local lastHp
+	conns[#conns + 1] = game:GetService("RunService").Heartbeat:Connect(function()
+		local h = hum()
+		if not h then lastHp = nil return end
+		if lastHp and lastHp - h.Health >= 15 then
+			local near, now = {}, os.clock()
+			for _, x in ipairs(evRing) do if now - x.t < 3 and #near < 8 then near[#near + 1] = ("-%.1fs %s"):format(now - x.t, x.s) end end
+			table.insert(hitLog, 1, {dmg = math.floor(lastHp - h.Health), hp = math.floor(h.Health), dodge = dodge.active and dodge.kind or false, near = near})
+			hitLog[41] = nil
+		end
+		lastHp = h.Health
+	end)
+end
 local function holdPrompt(pp)
 	if not pp.Enabled then return false end
 	local okH = pcall(function()
@@ -1156,6 +1198,8 @@ local RAR_RANK = {}
 for k, v in pairs(UpgCfg.Rarities or {}) do RAR_RANK[k] = tonumber(type(v) == "table" and (v.Order or v.Rank) or nil) end
 for i, k in ipairs(UpgCfg.RarityOrder or {}) do RAR_RANK[k] = RAR_RANK[k] or i end
 local lastPickId
+-- between cards of the same rarity: ~80% of our rounds land on heads, so DEADSHOT beats plain damage; then staying up
+local CARD_PREF = {Headshot = 9, Damage = 8, FireRate = 8, Armor = 7, LastStand = 7, Vitality = 6, Leech = 6, Execute = 6, Reload = 5, Pierce = 5, Magazine = 4, Explosive = 4}
 task.spawn(function()
 	while alive() do
 		if allOn("pickOn") and Upg and Upg.choose then
@@ -1167,7 +1211,7 @@ task.spawn(function()
 				if key == nil then
 					local bestR = -1
 					for k, c in pairs(s.choices) do
-						local r = type(c) == "table" and (RAR_RANK[c[2]] or 0) or 0
+						local r = type(c) == "table" and (RAR_RANK[c[2]] or 0) + (CARD_PREF[c[1]] or 0) * 0.05 or 0
 						if r > bestR then bestR, key = r, k end
 					end
 				end
