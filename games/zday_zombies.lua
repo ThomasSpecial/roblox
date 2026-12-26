@@ -55,6 +55,15 @@ restoreCaps()
 
 local inHQ = game.PlaceId == HQ_PLACE
 local inMission = game.PlaceId == MISSION_PLACE
+-- raids muster AND play on the HQ place: once ZY_RaidStage leaves "Muster" this server is a mission
+local function refreshWhere()
+	local st = workspace:GetAttribute("ZY_RaidStage")
+	local raidLive = game.PlaceId == HQ_PLACE and st ~= nil and st ~= "Muster"
+	inMission = game.PlaceId == MISSION_PLACE or raidLive
+	inHQ = game.PlaceId == HQ_PLACE and not raidLive
+end
+refreshWhere()
+workspace:GetAttributeChangedSignal("ZY_RaidStage"):Connect(refreshWhere)
 
 -- ------------------------------------------------------------------ settings
 local SF = ("ZDayZombies/state_%d.json"):format(plr.UserId)
