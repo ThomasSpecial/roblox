@@ -148,6 +148,7 @@ local GAME_SCRIPTS = {
     [10701622575] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/steal_anime_pack.lua", -- [⏳] Steal an Anime Pack (lobby + every dungeon)
     [10774046818] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/zday_zombies.lua",     -- [🎅] Operation Z-Day: Zombies (HQ gym + every mission server)
     [10779741448] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/muay_thai_gym.lua",    -- [NEW] Build a Muay Thai Gym (Roll / Sign / Trees / Vault)
+    [10775233577] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/grow_wings.lua",       -- [NEW] Grow Wings! (Catch / Feathers / Upgrade / Free)
 }
 
 -- a game with no script: do nothing at all -- no waiting, no notification, nothing touched.
