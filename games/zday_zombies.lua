@@ -76,6 +76,7 @@ local DEFAULTS = {
 	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 300,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
 	raidStart = false, raidLeave = false, raidJoin = false, raidDiff = 4, raidPick = "Event",
+	raidHop = false, raidMin = 10, raidHopWait = 30,
 	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true, dodgeMelee = true, autoRelock = true,
 }
 local e = {}
@@ -1206,8 +1207,24 @@ task.spawn(function()
 			push(mst.log, "ออกจากภารกิจ (Leave) เพื่อเข้าเรดใหม่")
 		end
 		local stage = workspace:GetAttribute("ZY_RaidStage")
-		-- muster rooms show up on either place (HQ or the missions place)
-		if e.raidStart and stage == "Muster" and workspace:GetAttribute("ZY_RaidStarts") == nil then
+		-- room too empty: give it raidHopWait seconds to fill, then Leave (the re-queue finds another room)
+		local ops = workspace:GetAttribute("ZY_RaidOps") or #Players:GetPlayers()
+		local counting = workspace:GetAttribute("ZY_RaidStarts") ~= nil
+		if stage == "Muster" then
+			mst.musterAt = mst.musterAt or os.clock()
+		else
+			mst.musterAt = nil
+		end
+		local minOps = tonumber(e.raidMin) or 10
+		if e.raidHop and stage == "Muster" and not counting and ops < minOps and mst.musterAt
+			and os.clock() - mst.musterAt > (tonumber(e.raidHopWait) or 30) and os.clock() - (mst.lastHop or 0) > 8 then
+			mst.lastHop = os.clock()
+			fire("Leave")
+			mst.hops = (mst.hops or 0) + 1
+			push(mst.log, ("ห้องมี %d คน (ต่ำกว่า %d) ออกหาห้องใหม่"):format(ops, minOps))
+		end
+		-- muster rooms show up on either place (HQ or the missions place); with the room-hop on, start only a full-enough room
+		if e.raidStart and stage == "Muster" and not counting and not (e.raidHop and ops < minOps) then
 			local opens = workspace:GetAttribute("ZY_RaidOpens")
 			if opens and opens <= workspace:GetServerTimeNow() and os.clock() - (mst.lastRaidStart or 0) > 3 then
 				mst.lastRaidStart = os.clock()
@@ -1415,6 +1432,9 @@ preset(ML, "โหมด", {"Solo", "Queue"}, function(v) return v == "Solo" and
 ML:Label({Text = "Wave Defense (DEADWELL / IRONGATE) ยืนเฝ้าจุดเดียว เหมาะเปิด Auto Shoot ทิ้งไว้\nภารกิจอื่นต้องเดินทำเป้าหมายเอง\nภารกิจอยู่อีกเซิร์ฟ ต้องให้ loader รันสคริปต์ตอนย้ายเซิร์ฟ"})
 ML:Header({Text = "เรด (Raid)"})
 ML:Toggle({Name = "Auto Start Raid (กด START ทันทีที่ห้องเปิดให้กด)", Default = e.raidStart, Callback = function(v) e.raidStart = v; sv() end}, "ZDZRaidStart")
+ML:Toggle({Name = "ห้องคนน้อย → ออกหาห้องใหม่", Default = e.raidHop, Callback = function(v) e.raidHop = v; sv() end}, "ZDZRaidHop")
+preset(ML, "└ คนขั้นต่ำ", {4, 6, 8, 10}, function(v) return v .. " คน" end, tonumber(e.raidMin) or 10, "ZDZRaidMin", function(v) e.raidMin = v end)
+preset(ML, "└ รอให้คนเข้าก่อนออก", {15, 30, 60}, function(v) return v .. " วิ" end, tonumber(e.raidHopWait) or 30, "ZDZRaidHopWait", function(v) e.raidHopWait = v end)
 ML:Toggle({Name = "จบแล้ว Leave (ไม่กด Replay)", Default = e.raidLeave, Callback = function(v) e.raidLeave = v; sv() end}, "ZDZRaidLeave")
 ML:Toggle({Name = "Auto เข้าคิวเรดใหม่ (ตอนอยู่ HQ)", Default = e.raidJoin, Callback = function(v) e.raidJoin = v; sv() end}, "ZDZRaidJoin")
 preset(ML, "└ เรด", {"Event", "Normal"}, function(v) return v == "Event" and "เรดอีเวนต์ (ตอนนี้ NorthPole)" or "เรดปกติ (ตามรอบ)" end, e.raidPick, "ZDZRaidPick", function(v) e.raidPick = v end)
@@ -1472,7 +1492,7 @@ local function missionText()
 		"ไล่ฝูง: " .. (hst.chase and ("ฝูง %d ตัว"):format(hst.pack or 0) or ((hst.coolUntil or 0) > os.clock() and "พัก กลับไปเป้าหมาย" or "-")),
 		("กด F ที่เป้าหมาย %d · เปิดกล่องอัปเกรด %d"):format(ost.prompts, ost.caches),
 		#ost.log > 0 and table.concat(ost.log, "\n", 1, math.min(#ost.log, 3)) or "",
-		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d\nเรด: เข้าคิว %d · START %d · Leave %d"):format(mst.picks, mst.replays, mst.continues, mst.starts, mst.joins or 0, mst.raidStarts or 0, mst.leaves or 0),
+		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d\nเรด: เข้าคิว %d · START %d · Leave %d · เปลี่ยนห้อง %d"):format(mst.picks, mst.replays, mst.continues, mst.starts, mst.joins or 0, mst.raidStarts or 0, mst.leaves or 0, mst.hops or 0),
 		("เก็บกล่อง %d (พลาด %d) · Supply %d · กล่องในแมพ %d"):format(pst.got, pst.fails, pst.supply,
 			(function() local f = workspace:FindFirstChild("ZY_Presents"); return f and #f:GetChildren() or 0 end)()),
 		#mst.log > 0 and table.concat(mst.log, "\n") or "-",
