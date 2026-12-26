@@ -62,7 +62,7 @@ local UPG_TH = {Training = "ฝึก (Training)", Trampoline = "แทรมโ
 -- ------------------------------------------------------------------ settings
 local SF = ("GrowWings/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {
-	farmOn = false, farmRars = {"Legendary", "Mythic"}, farmPick = "income", farmMaxY = 0, farmFallback = false, penBest = false, betterOnly = true, flyOn = false, abilOn = false,
+	farmOn = false, farmRars = {"Legendary", "Mythic"}, farmPick = "income", farmMaxY = 0, farmFallback = false, penBest = false, betterOnly = true, flyOn = false, abilOn = false, rideOn = false,
 	featherOn = false, featherEvery = 20, skyOn = false,
 	claimOn = false, deerOn = false, deliverOn = false, treeOn = false, upgOn = false, upgList = {}, upgKeep = 0,
 	moltOn = false, ascOn = false, antiAfk = false,
@@ -378,6 +378,34 @@ task.spawn(function()
 	end
 end)
 
+-- riding the home current trains max stamina for good (measured +24M a minute): do it whenever nothing else moves
+local rst = {status = "ปิดอยู่", at = 0, base = nil}
+local function ride()
+	local t0 = os.clock()
+	repeat pin(Vector3.new((C.World.Current and C.World.Current.Radius) or 94, GROUND + 20, 0), 0.15)
+	until attr("FlightState") == "Current" or os.clock() - t0 > 2.5 or not alive()
+	return attr("FlightState") == "Current"
+end
+task.spawn(function()
+	while alive() do
+		if e.rideOn and hrp() then
+			local _, mx = stamina()
+			if not rst.base then rst.base, rst.at = mx, os.clock() end
+			if attr("FlightState") == "Current" then
+				rst.status = "กำลังฝึก"
+			elseif not mover and carryCount() == 0 then
+				rst.status = "กลับไปขี่กระแสลม"
+				withBody("ride", ride)
+			else
+				rst.status = "พักไว้ มีงานอื่นอยู่"
+			end
+		else
+			rst.status, rst.base = "ปิดอยู่", nil
+		end
+		task.wait(1.5)
+	end
+end)
+
 -- Cosmic and rarer: the server refuses (then kicks) characters that teleported there, so this mode really flies:
 -- wing speed only, no warp for 65 s before take-off or during the trip, landing on islands to refill stamina.
 local vst = {status = "ปิดอยู่", caught = 0, trips = 0, log = {}, skip = {}}
@@ -420,7 +448,7 @@ local function climbCost(y0, y1)
 		climbKey, climbSum = cm, {[0] = 0}
 		local acc = 0
 		for i = 1, 800 do
-			acc += C.ThinAirAt(i * 20) * 20 * C.Stamina.ClimbCostPerStud * cm
+			acc += C.ThinAirAt(i * 20) * 20 * C.Stamina.ClimbCostPerStud * cm * 0.87 -- measured 0.83 of the formula
 			climbSum[i] = acc
 		end
 	end
@@ -439,25 +467,48 @@ local function islandList()
 	end
 	return islands
 end
--- islands to rest on between y0 and y1 so that no leg uses more than 70% of a full bar; nil = out of reach
-local function route(y0, y1)
+-- one leg: on Sunburst the first ~14 s of climbing cost half (the last legs start with the ability ready)
+local function legCost(y0, y1, burst)
+	if not burst then return climbCost(y0, y1) end
+	local mid = math.min(y1, y0 + 14 * C.Flight.ClimbSpeed * (tonumber(wing().Climb) or 1) * 0.9)
+	return climbCost(y0, mid) * 0.5 + climbCost(mid, y1)
+end
+-- islands to rest on between y0 and y1 so that no leg uses more than 80% of a full bar; nil = out of reach
+local function route(y0, y1, bar)
 	local _, mx = stamina()
-	local stops, y = {}, y0
-	while climbCost(y, y1) > mx * 0.7 do
-		-- last leg on Sunburst: half price for ~15 s of climbing
-		if #stops > 0 and sunburst() and y1 - y < 14 * C.Flight.ClimbSpeed * (tonumber(wing().Climb) or 1) * 0.9 and climbCost(y, y1) * 0.5 <= mx * 0.65 then
-			stops.burst = true
+	mx = bar or mx
+	local stops, y, sun = {}, y0, sunburst()
+	while climbCost(y, y1) > mx * 0.8 do
+		if sun and #stops > 0 and legCost(y, y1, true) <= mx * 0.8 then
+			stops[#stops].wait = true
 			break
 		end
-		local best
-		for _, p in ipairs(islandList()) do
-			if p.Y > y + 60 and p.Y < y1 and climbCost(y, p.Y) <= mx * 0.7 and (not best or p.Y > best.Y) then best = p end
+		local best, wait
+		for _, isle in ipairs(islandList()) do
+			if isle.Y > y + 60 and isle.Y < y1 and (not best or isle.Y > best.Y) then
+				if climbCost(y, isle.Y) <= mx * 0.8 then
+					best, wait = isle, false
+				elseif sun and #stops > 0 and legCost(y, isle.Y, true) <= mx * 0.8 then
+					best, wait = isle, true
+				end
+			end
 		end
 		if not best then return nil end
-		stops[#stops + 1] = best
+		if wait then stops[#stops].wait = true end
+		stops[#stops + 1] = {pos = best, wait = false}
 		y = best.Y
 	end
 	return stops
+end
+-- stamina needed before y1 becomes reachable (steps of 5%)
+local function needFor(y1)
+	local _, mx = stamina()
+	local bar = mx
+	for _ = 1, 120 do
+		if route(GROUND, y1, bar) then return bar end
+		bar *= 1.05
+	end
+	return nil
 end
 -- move at (or under) the wing's own speed until within `near` of goal(); returns true on arrival
 local function flyTo(goal, near, step)
@@ -475,7 +526,7 @@ local function flyTo(goal, near, step)
 		if (g - pos).Magnitude <= near then return true end
 		if exhausted() then return false end
 		local fv, dy = Vector3.new(g.X - pos.X, 0, g.Z - pos.Z), g.Y - pos.Y
-		if e.abilOn and math.abs(dy) + fv.Magnitude > 150 and (pos.Y > 4600 or dy < 0 or g.Y < 4600) then useAbility() end
+		if e.abilOn and math.abs(dy) + fv.Magnitude > 150 and (pos.Y > 4600 or dy < 0) then useAbility() end
 		local speed = flat
 		if sunburst() and abilityActive() then speed *= tonumber((ability()).SpeedMult) or 1 end
 		local cs = tonumber(attr("CarryScale")) or 0
@@ -525,7 +576,24 @@ local function pickRare(fromY, bar)
 	end
 	return best, bestStops
 end
+local dream = {at = -99}
+local function nextGoal()
+	if os.clock() - dream.at < 15 then return dream.text end
+	dream.at, dream.text = os.clock(), nil
+	local low, lowY
+	for _, inst in ipairs(PetsFolder:GetChildren()) do
+		local A = inst:GetAttributes()
+		if A.State == "Wild" and (RAR_ORDER[rarityOf(A)] or 0) >= GUARD_ORDER and incomeOf(A) > weakestPen() then
+			local p = petPos(A)
+			if p and (not lowY or p.Y < lowY) then low, lowY = A, p.Y end
+		end
+	end
+	local need = low and needFor(lowY)
+	if need then dream.text = ("เป้าถัดไป %s %s/วิ สูง %d ต้องมีแรง ~%s (มี %s)"):format(low.Species, short(incomeOf(low)), lowY, short(need), short(select(2, stamina()))) end
+	return dream.text
+end
 local function rareTrip()
+	fire("Current", false)
 	local strikes0 = tonumber((snap().Stats or {}).Strikes) or 0
 	local inst, stops = pickRare(GROUND, nil)
 	if not inst then return end
@@ -534,9 +602,9 @@ local function rareTrip()
 		local name = tostring(inst:GetAttribute("Species"))
 		local label = ("%s · %s · %s/วิ"):format(name, RAR_TH[rarityOf(inst:GetAttributes())] or "?", short(incomeOf(inst:GetAttributes())))
 		local ok = true
-		for i, isle in ipairs(stops) do
-			vst.status = ("บินไป %s · พักเกาะ %d/%d (สูง %d)"):format(label, i, #stops, isle.Y)
-			ok = landOn(isle, stops.burst and i == #stops)
+		for i, stop in ipairs(stops) do
+			vst.status = ("บินไป %s · พักเกาะ %d/%d (สูง %d)"):format(label, i, #stops, stop.pos.Y)
+			ok = landOn(stop.pos, stop.wait)
 			if not ok then break end
 		end
 		if ok then
@@ -605,10 +673,12 @@ task.spawn(function()
 			elseif petTotal() >= bagCap() then
 				vst.status = "กระเป๋าเต็ม"
 			elseif not pickRare(GROUND, nil) then
-				vst.status = "ยังไม่มี Cosmic ขึ้นไปที่บินถึงและดีกว่าในคอก"
+				vst.status = nextGoal() or "ยังไม่มี Cosmic ขึ้นไปที่ดีกว่าในคอก"
 			else
 				withBody("fly", function()
-					bankHome(true)
+					local st, mx = stamina()
+					if st < mx * 0.9 then bankHome(true) end
+					if e.rideOn and attr("FlightState") ~= "Current" and os.clock() - lastWarp < 60 then ride() end
 					while alive() and e.flyOn and os.clock() - lastWarp < 65 do
 						vst.status = ("พักวาร์ปก่อนบิน %d วิ"):format(65 - (os.clock() - lastWarp))
 						task.wait(0.5)
@@ -665,7 +735,7 @@ end)
 -- feathers on their own (farm off): sweep the pens, then go back to where the character stood
 task.spawn(function()
 	while alive() do
-		if e.featherOn and (not e.farmOn or carryCount() == 0) and hrp() then
+		if e.featherOn and mover ~= "fly" and (not e.farmOn or carryCount() == 0) and hrp() then
 			local n = 0
 			for _, p in pairs(featherPiles()) do if p.Kind == "Pen" then n += 1 end end
 			if n > 0 and os.clock() - fst.last >= (tonumber(e.featherEvery) or 20) then
@@ -1038,6 +1108,8 @@ FL:Toggle({Name = "└ ใช้สกิลปีกอัตโนมัติ
 FL:Header({Text = "คอก"})
 FL:Toggle({Name = "Auto เอาตัวที่ดีสุดลงคอก (Equip Best)", Default = e.penBest, Callback = function(v) e.penBest = v; sv() end}, "GWSPenBest")
 FL:Label({Text = "ต่ำกว่า Cosmic: วาร์ปจับ\nCosmic ขึ้นไป: เซิร์ฟเวอร์เตะคนวาร์ป เลยบินด้วยความเร็วปีกและพักเติมแรงบนเกาะ"})
+FL:Header({Text = "ฝึกแรง"})
+FL:Toggle({Name = "Auto ขี่กระแสลมตอนว่าง (เพิ่มสตามิน่าถาวร)", Default = e.rideOn, Callback = function(v) e.rideOn = v; sv() end}, "GWSRide")
 local FR = Tabs.Farm:Section({Side = "Right"})
 FR:Header({Text = "สถานะ"})
 local farmLbl = FR:Label({Text = "-"})
@@ -1111,6 +1183,7 @@ local function farmText()
 		("บินจับ Cosmic+: %s · ได้ %d ตัว / %d เที่ยว · สกิล %d ครั้ง"):format(vst.status, vst.caught, vst.trips, vst.abil or 0),
 		("จับได้ %d · พาเข้าบ้าน %d · จับพลาด %d · ถืออยู่ %d/%d"):format(pst.caught, pst.banked, pst.fails, carryCount(), carryCap()),
 		("สตามิน่า %d%% · กลับเติม %d ครั้ง%s"):format(math.floor(stamina() / select(2, stamina()) * 100), pst.refills, pst.ceil < math.huge and (" · พักโซนสูงกว่า " .. math.floor(pst.ceil)) or ""),
+		("ฝึกแรง: %s · แรงสูงสุด %s%s"):format(rst.status, short(select(2, stamina())), rst.base and os.clock() - rst.at > 20 and (" · +%s/นาที"):format(short((select(2, stamina()) - rst.base) / (os.clock() - rst.at) * 60)) or ""),
 		("กระเป๋า %d/%s · จัดคอกไป %d ครั้ง"):format(petTotal(), tostring(snap().InventoryCap or "?"), penState.runs),
 		("เงิน $%s · รายได้ %s"):format(short(attr("Money")), tostring(plr:FindFirstChild("leaderstats") and plr.leaderstats:FindFirstChild("Income") and plr.leaderstats.Income.Value or "-")),
 	}, "\n")
@@ -1160,7 +1233,7 @@ task.spawn(function()
 	end
 end)
 
-getgenv().__GWSd = {vst = vst, route = route, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
+getgenv().__GWSd = {rst = rst, needFor = needFor, nextGoal = nextGoal, vst = vst, route = route, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
 restoreCaps()
 pcall(function() Tabs.Farm:Select() end)
 pcall(function()
