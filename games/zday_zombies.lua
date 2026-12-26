@@ -62,7 +62,8 @@ local DEFAULTS = {
 	gymClick = false, gymRebirth = false, gymShake = false,
 	shootOn = false, aimPart = "Head", shootRange = 300, shootBoss = true,
 	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
-	pickOn = false, replayOn = false, continueOn = false,
+	pickOn = false, replayOn = false, continueOn = false, presentOn = false, supplyOn = false,
+	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
 	claimOn = false, antiAfk = false,
 }
@@ -76,6 +77,9 @@ local function sv()
 	end)
 end
 
+local conns = {}
+-- master switch: "do everything in a mission" turns every mission feature on without touching the per-feature saves
+local function allOn(k) return e[k] or (e.allOn and inMission) end
 local function fire(name, ...)
 	local r = Remotes:FindFirstChild(name)
 	if r then r:FireServer(...) return true end
@@ -232,8 +236,8 @@ local function releaseFire()
 end
 
 local function aimStep()
-	if not e.shootOn or not canShoot() then
-		ast.status = e.shootOn and "รอ (ไม่อยู่ในภารกิจ / ถือปืนไม่ได้)" or "ปิดอยู่"
+	if not allOn("shootOn") or not canShoot() then
+		ast.status = allOn("shootOn") and "รอ (ไม่อยู่ในภารกิจ / ถือปืนไม่ได้)" or "ปิดอยู่"
 		releaseFire()
 		return
 	end
@@ -326,7 +330,7 @@ end
 
 task.spawn(function()
 	while alive() do
-		if e.reloadOn and canShoot() then
+		if allOn("reloadOn") and canShoot() then
 			pcall(function()
 				local slot, w = curAmmo()
 				if not slot then return end
@@ -343,7 +347,7 @@ task.spawn(function()
 		end
 		if ast.target and canShoot() then
 			for _, id in ipairs({"Ability", "Ultimate", "Gadget"}) do
-				local on = (id == "Ability" and e.useQ) or (id == "Ultimate" and e.useE) or (id == "Gadget" and e.useG)
+				local on = (id == "Ability" and allOn("useQ")) or (id == "Ultimate" and allOn("useE")) or (id == "Gadget" and allOn("useG"))
 				if on and abilityReady(id) and os.clock() - rlst.abil[id] > 2 then
 					rlst.abil[id] = os.clock()
 					if pressAction(id) then rlst.used[id] += 1 end
@@ -354,6 +358,196 @@ task.spawn(function()
 	end
 end)
 
+-- ------------------------------------------------------------------ map pickups
+-- presents (workspace.ZY_Presents) have no remote: the server marks them in attribute "Taken" (comma list of
+-- UserIds) once your character is within ~5 studs (measured 2026-12-26: 8 studs no, 5 studs yes; a hop onto it
+-- registers in ~0.3 s). Each player takes each present once. Supply crates (ZY_Supply) use a ProximityPrompt.
+local pst = {got = 0, supply = 0, fails = 0, log = {}}
+getgenv().__ZDZDBG.pst = pst
+local function takenByMe(m)
+	return string.find("," .. tostring(m:GetAttribute("Taken") or "") .. ",", "," .. plr.UserId .. ",", 1, true) ~= nil
+end
+local function hopTo(pos, done, timeout)
+	local c = char()
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	local h = hum()
+	if not root or not h or h.Health <= 0 then return false end
+	local home = root.CFrame
+	root.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
+	local t0, ok = os.clock(), false
+	while os.clock() - t0 < (timeout or 1.2) do
+		if done() then ok = true break end
+		task.wait()
+	end
+	if root.Parent then
+		root.CFrame = home
+		root.AssemblyLinearVelocity = Vector3.zero
+	end
+	return ok
+end
+task.spawn(function()
+	while alive() do
+		local h = hum()
+		if (allOn("presentOn") or allOn("supplyOn")) and h and h.Health > 0 and not (CC and (CC.lobby or CC.picking)) then
+			local now = workspace:GetServerTimeNow()
+			local f = allOn("presentOn") and workspace:FindFirstChild("ZY_Presents")
+			for _, m in ipairs(f and f:GetChildren() or {}) do
+				if not alive() or not allOn("presentOn") then break end
+				if m:IsA("Model") and not takenByMe(m) and (tonumber(m:GetAttribute("Land")) or 0) <= now then
+					local ok = hopTo(m:GetPivot().Position, function() return takenByMe(m) or not m.Parent end)
+					if ok then
+						pst.got += 1
+					else
+						pst.fails += 1
+					end
+					task.wait(0.15)
+				end
+			end
+			local s = allOn("supplyOn") and workspace:FindFirstChild("ZY_Supply")
+			for _, box in ipairs(s and s:GetChildren() or {}) do
+				if not alive() or not allOn("supplyOn") then break end
+				local pp = box:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if pp and pp.Enabled and not takenByMe(box) and fireproximityprompt then
+					local part = pp.Parent:IsA("BasePart") and pp.Parent or box:FindFirstChildWhichIsA("BasePart", true)
+					if part then
+						local ok = hopTo(part.Position, function()
+							pcall(fireproximityprompt, pp)
+							return takenByMe(box) or not pp.Enabled or not box.Parent
+						end, 2)
+						if ok then pst.supply += 1; push(pst.log, "เก็บ Supply") end
+						task.wait(0.15)
+					end
+				end
+			end
+		end
+		task.wait(0.4)
+	end
+end)
+
+-- ------------------------------------------------------------------ objective follower
+-- the server publishes the current objective on workspace attributes: ZY_Objective (text), ZY_ObjectivePos
+-- (Vector3), ZY_Phase. Plant / samples / console / upgrade caches are ProximityPrompts (hold 0.4-3 s).
+local PFS = game:GetService("PathfindingService")
+local ost = {status = "ปิดอยู่", prompts = 0, caches = 0, path = nil, wp = 0, goal = nil, lastCalc = 0, lastProg = 0,
+	bestD = math.huge, log = {}}
+getgenv().__ZDZDBG.ost = ost
+local function holdPrompt(pp)
+	if not pp.Enabled then return false end
+	local okH = pcall(function()
+		pp:InputHoldBegin()
+		task.wait((pp.HoldDuration or 0) + 0.12)
+		pp:InputHoldEnd()
+	end)
+	if not okH and fireproximityprompt then pcall(fireproximityprompt, pp) end
+	return true
+end
+local function promptPos(pp)
+	local p = pp.Parent
+	if p and p:IsA("BasePart") then return p.Position end
+	if p and p:IsA("Attachment") then return p.WorldPosition end
+	local m = pp:FindFirstAncestorWhichIsA("Model")
+	return m and m:GetPivot().Position
+end
+local SKIP_PROMPT = {UNLOCK = true, BUY = true, PURCHASE = true}
+local promptSet = {}
+for _, d in ipairs(workspace:GetDescendants()) do if d:IsA("ProximityPrompt") then promptSet[d] = true end end
+conns[#conns + 1] = workspace.DescendantAdded:Connect(function(d) if d:IsA("ProximityPrompt") then promptSet[d] = true end end)
+conns[#conns + 1] = workspace.DescendantRemoving:Connect(function(d) promptSet[d] = nil end)
+local function usePromptsNear(origin, radius, onlyCache)
+	local used = 0
+	for pp in pairs(promptSet) do
+		if pp.Parent and pp.Enabled and not SKIP_PROMPT[string.upper(pp.ActionText or "")] then
+			local isCache = tostring(pp.ObjectText):lower():find("cache") ~= nil
+			if not onlyCache or isCache then
+				local pos = promptPos(pp)
+				if pos and (pos - origin).Magnitude <= radius then
+					local root = char() and char():FindFirstChild("HumanoidRootPart")
+					if root and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 1 then
+						local h = hum()
+						if h then h:MoveTo(pos) end
+						local t0 = os.clock()
+						while os.clock() - t0 < 4 and root.Parent and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 2 do task.wait(0.1) end
+					end
+					if holdPrompt(pp) then
+						used += 1
+						if isCache then ost.caches += 1 else ost.prompts += 1 end
+						push(ost.log, ("กด %s · %s"):format(tostring(pp.ActionText), tostring(pp.ObjectText)))
+					end
+				end
+			end
+		end
+	end
+	return used
+end
+
+local function walkStep(goal)
+	local root = char() and char():FindFirstChild("HumanoidRootPart")
+	local h = hum()
+	if not root or not h or h.Health <= 0 then return end
+	local d = (goal - root.Position).Magnitude
+	if e.objMove == "Teleport" then
+		local step = math.min(d, 40)
+		root.CFrame = CFrame.new(root.Position + (goal - root.Position).Unit * step + Vector3.new(0, 1, 0))
+		root.AssemblyLinearVelocity = Vector3.zero
+		return
+	end
+	local now = os.clock()
+	if d < ost.bestD - 1.5 then ost.bestD, ost.lastProg = d, now end
+	local stuck = now - ost.lastProg > 2.5
+	if not ost.path or ost.goal ~= goal or now - ost.lastCalc > 4 or stuck then
+		ost.goal, ost.lastCalc = goal, now
+		if stuck then ost.lastProg, ost.bestD = now, d; h.Jump = true end
+		local path = PFS:CreatePath({AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6})
+		local ok = pcall(function() path:ComputeAsync(root.Position, goal) end)
+		if ok and path.Status == Enum.PathStatus.Success then
+			ost.path, ost.wp = path:GetWaypoints(), 2
+		else
+			ost.path, ost.wp = nil, 0
+		end
+	end
+	local w = ost.path and ost.path[ost.wp]
+	if not w then h:MoveTo(goal) return end
+	if (Vector3.new(w.Position.X, root.Position.Y, w.Position.Z) - root.Position).Magnitude < 3.5 then
+		ost.wp += 1
+		w = ost.path[ost.wp]
+		if not w then h:MoveTo(goal) return end
+	end
+	if w.Action == Enum.PathWaypointAction.Jump then h.Jump = true end
+	h:MoveTo(w.Position)
+end
+
+task.spawn(function()
+	while alive() do
+		local h = hum()
+		if inMission and h and h.Health > 0 and not (CC and CC.picking) then
+			if allOn("cacheOn") then
+				local root = char() and char():FindFirstChild("HumanoidRootPart")
+				if root then pcall(usePromptsNear, root.Position, 45, true) end
+			end
+			if allOn("objOn") then
+				local goal = workspace:GetAttribute("ZY_ObjectivePos")
+				local root = char() and char():FindFirstChild("HumanoidRootPart")
+				if typeof(goal) == "Vector3" and root then
+					local d = (goal - root.Position).Magnitude
+					ost.status = ("%s · %d m · %s"):format(tostring(workspace:GetAttribute("ZY_Objective") or "-"), math.floor(d),
+						tostring(workspace:GetAttribute("ZY_Phase") or "-"))
+					if d > 9 then
+						pcall(walkStep, goal)
+					else
+						ost.path = nil
+						pcall(usePromptsNear, goal, 18, false)
+					end
+				else
+					ost.status = "ไม่มีเป้าหมายตอนนี้"
+				end
+			else
+				ost.status = "ปิดอยู่"
+			end
+		end
+		task.wait(e.objMove == "Teleport" and 0.15 or 0.1)
+	end
+end)
+
 -- ------------------------------------------------------------------ upgrades
 local RAR_RANK = {}
 for k, v in pairs(UpgCfg.Rarities or {}) do RAR_RANK[k] = tonumber(type(v) == "table" and (v.Order or v.Rank) or nil) end
@@ -361,7 +555,7 @@ for i, k in ipairs(UpgCfg.RarityOrder or {}) do RAR_RANK[k] = RAR_RANK[k] or i e
 local lastPickId
 task.spawn(function()
 	while alive() do
-		if e.pickOn and Upg and Upg.choose then
+		if allOn("pickOn") and Upg and Upg.choose then
 			pcall(function()
 				local s = debug.getupvalue(Upg.choose, 1)
 				if type(s) ~= "table" or s.chosen or type(s.choices) ~= "table" then return end
@@ -400,13 +594,13 @@ local function findButton(guiName, btnName)
 end
 task.spawn(function()
 	while alive() do
-		if e.replayOn and inMission and os.clock() - mst.lastReplay > 4 and findButton("ZY_Mission", "Replay") then
+		if allOn("replayOn") and inMission and os.clock() - mst.lastReplay > 4 and findButton("ZY_Mission", "Replay") then
 			mst.lastReplay = os.clock()
 			fire("Replay")
 			mst.replays += 1
 			push(mst.log, "กด Replay")
 		end
-		if e.continueOn and os.clock() - mst.lastCont > 3 then
+		if allOn("continueOn") and os.clock() - mst.lastCont > 3 then
 			local b = findButton("ZY_Rest", "Continue")
 			if b then
 				mst.lastCont = os.clock()
@@ -460,7 +654,6 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------------ anti afk
-local conns = {}
 conns[#conns + 1] = plr.Idled:Connect(function()
 	if not e.antiAfk then return end
 	pcall(function()
@@ -546,10 +739,19 @@ local shootLbl = SR:Label({Text = "-"})
 
 -- mission
 local ML = Tabs.Mission:Section({Side = "Left"})
+ML:Header({Text = "โหมด AFK ภารกิจ"})
+ML:Toggle({Name = "⭐ ลงภารกิจแล้วทำทุกอย่างให้ (เปิดทุกอัน)", Default = e.allOn, Callback = function(v) e.allOn = v; sv() end}, "ZDZAll")
+ML:Label({Text = "เปิดอันนี้อันเดียว = ยิง + รีโหลด + Q/E/G + เดินไปเป้าหมาย + กด F ที่เป้าหมาย\n+ เปิดกล่องอัปเกรด + เลือกการ์ด + เก็บกล่อง/Supply + Replay\n(ทำงานเฉพาะในเซิร์ฟภารกิจ ปุ่มย่อยข้างล่างไม่ต้องเปิด)"})
+ML:Toggle({Name = "Auto เดินไปเป้าหมาย + กด F ที่เป้าหมาย", Default = e.objOn, Callback = function(v) e.objOn = v; sv() end}, "ZDZObj")
+preset(ML, "วิธีไปเป้าหมาย", {"Walk", "Teleport"}, function(v) return v == "Walk" and "เดิน (หาทางเอง)" or "วาร์ปทีละ 40 studs" end, e.objMove, "ZDZObjMove", function(v) e.objMove = v end)
+ML:Toggle({Name = "Auto เปิดกล่องอัปเกรด (Upgrade cache) ใกล้ตัว", Default = e.cacheOn, Callback = function(v) e.cacheOn = v; sv() end}, "ZDZCache")
 ML:Header({Text = "ในภารกิจ"})
 ML:Toggle({Name = "Auto เลือกการ์ดอัปเกรด (แรร์สุด)", Default = e.pickOn, Callback = function(v) e.pickOn = v; sv() end}, "ZDZPick")
 ML:Toggle({Name = "Auto Replay เมื่อจบภารกิจ", Default = e.replayOn, Callback = function(v) e.replayOn = v; sv() end}, "ZDZReplay")
 ML:Toggle({Name = "Auto Continue (ช่วงพักระหว่างชั้น)", Default = e.continueOn, Callback = function(v) e.continueOn = v; sv() end}, "ZDZCont")
+ML:Toggle({Name = "Auto เก็บกล่องของขวัญทั้งแมพ (วาร์ปไป-กลับ)", Default = e.presentOn, Callback = function(v) e.presentOn = v; sv() end}, "ZDZPresent")
+ML:Toggle({Name = "Auto เก็บ Supply (วาร์ปไป-กลับ)", Default = e.supplyOn, Callback = function(v) e.supplyOn = v; sv() end}, "ZDZSupply")
+ML:Label({Text = "กล่องไม่มีปุ่มเก็บ เซิร์ฟเวอร์เช็คว่าตัวอยู่ใกล้ไม่เกิน ~5 studs\nเลยวาร์ปไปแตะ ~0.3 วิ แล้ววาร์ปกลับที่เดิม"})
 ML:Header({Text = "เริ่มภารกิจจาก HQ"})
 ML:Toggle({Name = "Auto เริ่มภารกิจ (ตอนอยู่ HQ)", Default = e.startOn, Callback = function(v) e.startOn = v; sv() end}, "ZDZStart")
 local mKeys = {}
@@ -610,8 +812,13 @@ local function shootText()
 end
 local function missionText()
 	return table.concat({
-		"อยู่ที่: " .. (inHQ and "HQ (ล็อบบี้)" or inMission and "ภารกิจ" or tostring(game.PlaceId)),
+		"อยู่ที่: " .. (inHQ and "HQ (ล็อบบี้)" or inMission and "ภารกิจ" or tostring(game.PlaceId)) .. (e.allOn and " · โหมด AFK เปิด" or ""),
+		"เป้าหมาย: " .. ost.status,
+		("กด F ที่เป้าหมาย %d · เปิดกล่องอัปเกรด %d"):format(ost.prompts, ost.caches),
+		#ost.log > 0 and table.concat(ost.log, "\n", 1, math.min(#ost.log, 3)) or "",
 		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d"):format(mst.picks, mst.replays, mst.continues, mst.starts),
+		("เก็บกล่อง %d (พลาด %d) · Supply %d · กล่องในแมพ %d"):format(pst.got, pst.fails, pst.supply,
+			(function() local f = workspace:FindFirstChild("ZY_Presents"); return f and #f:GetChildren() or 0 end)()),
 		#mst.log > 0 and table.concat(mst.log, "\n") or "-",
 	}, "\n")
 end
