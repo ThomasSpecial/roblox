@@ -216,18 +216,23 @@ local function canShoot()
 	local h = hum()
 	return h and h.Health > 0
 end
-local function aimPoint(r)
+-- candidate points per zombie, preferred first: half-hidden zombies (head behind a rock, legs behind a wall)
+-- still get shot through whichever part is in sight
+local function aimPoints(r)
 	local parts = r.body and r.body.parts
-	if e.aimPart == "Head" and parts and parts.Head then return parts.Head.Position end
 	local scale = r.cfg and r.cfg.Scale or 1
-	if e.aimPart ~= "Head" then return r.position + Vector3.new(0, 2 * scale, 0) end
-	return r.position + Vector3.new(0, 3.2 * scale, 0)
+	local head = parts and parts.Head and parts.Head.Position or (r.position + Vector3.new(0, 3.2 * scale, 0))
+	local chest = r.position + Vector3.new(0, 2 * scale, 0)
+	local low = r.position + Vector3.new(0, 0.8 * scale, 0)
+	if e.aimPart == "Head" then return {head, chest, low} end
+	return {chest, head, low}
 end
-local function clearShot(from, point, r)
+-- a shot is fine if the first thing it meets is any hostile zombie (the one in front takes the round instead)
+local function clearShot(from, point)
 	local hit = workspace:Raycast(from, point - from, rayParams)
 	if not hit then return true end
 	local ok, rec = pcall(ZR.identify, hit.Instance)
-	return ok and rec == r
+	return ok and rec ~= nil and not rec.thrall
 end
 
 local function releaseFire()
@@ -250,18 +255,28 @@ local function aimStep()
 	rayParams.FilterDescendantsInstances = {workspace.CurrentCamera, fx, char()}
 	local okT = pcall(ZR.targets, recs)
 	if not okT then releaseFire() return end
-	local best, bestD, bestP
+	local cands = {}
 	for _, r in ipairs(recs) do
 		if r.position and not r.thrall and (e.shootBoss or not (r.cfg and r.cfg.Boss)) then
-			local p = aimPoint(r)
-			local d = (p - from).Magnitude
-			if d > 1 and d <= range and (not bestD or d < bestD) and clearShot(from, p, r) then
-				best, bestD, bestP = r, d, p
-			end
+			local d = (r.position - from).Magnitude
+			if d > 1 and d <= range + 4 then cands[#cands + 1] = {r = r, d = d} end
 		end
 	end
+	table.sort(cands, function(a, b) return a.d < b.d end)
+	local best, bestD, bestP
+	for i = 1, math.min(#cands, 25) do
+		local c = cands[i]
+		for _, p in ipairs(aimPoints(c.r)) do
+			if (p - from).Magnitude <= range and clearShot(from, p) then
+				best, bestD, bestP = c.r, c.d, p
+				break
+			end
+		end
+		if best then break end
+	end
+	ast.inRange, ast.hidden = #cands, best and 0 or #cands
 	if not best then
-		ast.status = ("ไม่มีซอมบี้ในระยะ %d"):format(range)
+		ast.status = #cands > 0 and ("ซอมบี้ในระยะ %d ตัว แต่ถูกบัง (หิน/กำแพง)"):format(#cands) or ("ไม่มีซอมบี้ในระยะ %d"):format(range)
 		releaseFire()
 		return
 	end
