@@ -63,6 +63,7 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	autoSkip = false, fastReplay = false,
 	raidAttack = false, raidSkills = false, raidUlt = false, raidChests = false, raidClash = false,
 	potOn = false, potTypes = {}, potRefill = 30,
+	ushOn = false, ushRars = {}, ushPay = "Seal", ushPer = 1,
 	alertOn = false, alertLuck = 1000000, alertRars = {}, alertNames = {}, alertSound = true, alertEsp = true,
 	batOn = false, batWhere = "any", batSkipFriends = true,
 	luckOn = false, luckKeepPct = 50, luckMaxLevel = 0}
@@ -72,6 +73,7 @@ for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
 e.on = false   -- spends gems: never resume on load
 e.sumOn = false   -- spends shards: never resume on load
 e.potOn = false   -- uses up potions: never resume on load
+e.ushOn = false   -- spends Golden Seals / Essence: never resume on load
 e.luckOn = false  -- spends cash: never resume on load
 local function sv()
 	pcall(function()
@@ -916,6 +918,129 @@ task.spawn(function()
 	end
 end)
 
+-- ================================================================== Auto Buy Unit (DungeonShop rotation)
+-- The 6-slot unit rotation (DungeonShopConfig.Rotation, Period 43200 s) shares one stock across ALL servers:
+-- sold count = ServerData "ExclusiveStock"[RotationStockKey(name, cycle)], total = RotationStock(name).
+-- The shop's own Pay module can pay without Robux: Monetization.BuyWithSeal(ProductId) = 1 Golden Seal a unit,
+-- Monetization.BuyWithEssence({ProductId, Expected = cost}) = ceil(RobuxPrice / Essence.Robux) Essence, Essence.Count
+-- buys a day. This never prompts a Robux purchase.
+local ust = {log = {}, bought = 0, done = {}, wait = {}, price = {}, cost = {}, payWait = {}}
+getgenv().__SAPDBG.ust = ust
+pcall(function()
+	ust.DS = require(Shared.Configs.DungeonShopConfig)
+	ust.SD = require(Shared.Modules.DataReceiver.ServerData)
+end)
+restoreCaps()
+ust.rars = {"???", "Absolute", "Immortal", "Supreme", "Divinity", "Above All"}
+function ust.add(line)
+	table.insert(ust.log, 1, os.date("%H:%M:%S ") .. line)
+	while #ust.log > 8 do table.remove(ust.log) end
+end
+function ust.slots(cycleOffset)
+	local DS = ust.DS
+	if not DS then return {}, 0, 0 end
+	local now = workspace:GetServerTimeNow()
+	local cyc = DS.RotationCycle(now) + (cycleOffset or 0)
+	local sold = ust.SD and ust.SD.Get(DS.ExclusiveStock.DataKey)
+	local out = {}
+	for i, name in ipairs(DS.GetRotation(cyc) or {}) do
+		local key = DS.RotationStockKey(name, cyc)
+		local total = tonumber(DS.RotationStock(name)) or 0
+		local soldN = type(sold) == "table" and tonumber(sold[key])
+		local okR, rar = pcall(DS.RotationRarity, name)
+		local offer = DS.Offers[name]
+		out[i] = {name = name, rar = okR and tostring(rar) or "?", key = key, total = total,
+			left = soldN and math.max(0, total - soldN) or nil, pid = offer and offer.ProductId}
+	end
+	return out, cyc, DS.RotationEndsAt(cyc) - now
+end
+function ust.essenceCost(pid)
+	if ust.cost[pid] then return ust.cost[pid] end
+	local DS = ust.DS
+	local spin = DS.SpinEssence and DS.SpinEssence[pid]
+	if spin then return spin end
+	local price = ust.price[pid]
+	return price and math.max(1, math.ceil(price / DS.Essence.Robux)) or nil
+end
+function ust.fetchPrices(list)
+	for _, u in ipairs(list) do
+		if u.pid and ust.price[u.pid] == nil then
+			ust.price[u.pid] = false
+			task.spawn(function()
+				local ok, info = pcall(function()
+					return game:GetService("MarketplaceService"):GetProductInfo(u.pid, Enum.InfoType.Product)
+				end)
+				ust.price[u.pid] = ok and info and tonumber(info.PriceInRobux) or nil
+			end)
+		end
+	end
+end
+function ust.buy(u)
+	local pay = e.ushPay
+	local res
+	if pay == "Essence" then
+		local cost = ust.essenceCost(u.pid)
+		if not cost then return end
+		if (tonumber(plr:GetAttribute("EssenceCount")) or 0) < cost then
+			ust.payWait[pay] = os.clock() + 30
+			ust.add(("Essence ไม่พอซื้อ %s (ต้องใช้ %d)"):format(u.name, cost))
+			return
+		end
+		local ok, r = pcall(function()
+			return Remotes.Get("Monetization", "BuyWithEssence"):Invoke({ProductId = u.pid, Expected = cost})
+		end)
+		res = ok and type(r) == "table" and r or {}
+	else
+		if (tonumber(plr:GetAttribute("GoldenSealCount")) or 0) < 1 then
+			ust.payWait[pay] = os.clock() + 30
+			ust.add("Golden Seal หมด (ดรอปจากดันชั้น 80 ขึ้นไป)")
+			return
+		end
+		local ok, r = pcall(function() return Remotes.Get("Monetization", "BuyWithSeal"):Invoke(u.pid) end)
+		res = ok and type(r) == "table" and r or {}
+	end
+	restoreCaps()
+	if res.Success then
+		ust.done[u.key] = (ust.done[u.key] or 0) + 1
+		ust.bought += 1
+		ust.add(("ซื้อได้ %s (%s) ด้วย %s"):format(u.name, u.rar, pay == "Essence" and "Essence" or "Golden Seal"))
+		return
+	end
+	local why, left = res.Reason, tonumber(res.Left) or 0
+	if why == "Price" and type(res.Cost) == "number" then
+		ust.cost[u.pid] = res.Cost   -- server's real price: retry at once
+	elseif why == "NotEnough" then
+		ust.payWait[pay] = os.clock() + 30
+		ust.add(("%s ไม่พอซื้อ %s"):format(pay == "Essence" and "Essence" or "Golden Seal", u.name))
+	elseif why == "DailyLimit" or why == "Cooldown" then
+		ust.payWait[pay] = os.clock() + math.max(30, left)
+		ust.add(("Essence ซื้อครบโควต้าแล้ว รออีก %d นาที"):format(math.ceil(left / 60)))
+	elseif why ~= "Busy" then
+		ust.wait[u.key] = os.clock() + 3
+		ust.add(("ซื้อ %s ไม่ผ่าน: %s"):format(u.name, tostring(why or "ไม่มีคำตอบ")))
+	end
+end
+task.spawn(function()
+	while alive() do
+		local nap = 0.25
+		pcall(function()
+			if not (e.ushOn and ust.DS) then return end
+			local list, _, endsIn = ust.slots()
+			ust.fetchPrices(list)
+			if endsIn < 5 then nap = 0.05 end   -- a new rotation: be first on the fresh stock
+			if os.clock() < (ust.payWait[e.ushPay] or 0) then return end
+			for _, u in ipairs(list) do
+				if u.pid and table.find(e.ushRars, u.rar) and (u.left == nil or u.left > 0)
+					and (ust.done[u.key] or 0) < e.ushPer and os.clock() >= (ust.wait[u.key] or 0) then
+					ust.buy(u)
+					if os.clock() < (ust.payWait[e.ushPay] or 0) then break end
+				end
+			end
+		end)
+		task.wait(nap)
+	end
+end)
+
 -- ================================================================== Auto Use Potion
 -- A potion is an item with ItemConfig.Potion = boost type (Luck/Cash/Speed/Mutation/GradesLuck/DungeonGems/
 -- DungeonDrops/DungeonSpeed), Multiplier, Minutes. Active boost = player attrs <Type>PotionEndsAt (server time) +
@@ -1625,6 +1750,7 @@ local Tabs = {
 	Dungeon = TG:Tab({Name = "ดัน / Rebirth / Luck", Image = "rbxassetid://10723407389"}),
 	Raid = TG:Tab({Name = "Raid", Image = "rbxassetid://10734975486"}),
 	Potion = TG:Tab({Name = "Potion", Image = "rbxassetid://10709769841"}),
+	ShopUnit = TG:Tab({Name = "Shop Unit", Image = "rbxassetid://10734952273"}),
 	Alerts = TG:Tab({Name = "แจ้งการ์ด", Image = "rbxassetid://10723356507"}),
 	Bat = TG:Tab({Name = "Auto ตี", Image = "rbxassetid://10734975486"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
@@ -2043,6 +2169,43 @@ function pst.text()
 end
 getgenv().__SAPDBG.potText = pst.text
 
+-- ------------------------------------------------------------ shop unit tab
+local UL = Tabs.ShopUnit:Section({Side = "Left"})
+UL:Header({Text = "Auto Buy Unit (ตู้ Unit ของในเกม)"})
+ust.toggle = UL:Toggle({Name = "Auto Buy Unit", Default = false, Callback = function(v) e.ushOn = v; sv() end}, "SAPUshOn")
+UL:Dropdown({Name = "1. Rarity ที่จะซื้อ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = ust.rars,
+	Default = e.ushRars, Callback = function(v) e.ushRars = picked(v); sv() end}, "SAPUshRars")
+sectionPreset(UL, "2. จ่ายด้วย", {"Seal", "Essence"},
+	function(v) return v == "Seal" and "Golden Seal (1 อัน/ตัว)" or "Essence (วันละ 2 ครั้ง)" end, e.ushPay, "SAPUshPay",
+	function(v) e.ushPay = v end)
+sectionPreset(UL, "3. ซื้อตัวละกี่ครั้งต่อรอบตู้", {1, 2, 3, 5, 10}, function(n) return n .. " ครั้ง" end, e.ushPer, "SAPUshPer",
+	function(v) e.ushPer = v end)
+UL:Label({Text = "ไม่ใช้ Robux เด็ดขาด จ่ายด้วย Golden Seal หรือ Essence เหมือนปุ่มสลับในตู้\nสต็อกใช้ร่วมกันทุกเซิร์ฟ ตู้เปลี่ยนทุก 12 ชม. ช่วงใกล้เปลี่ยนเช็คถี่ 0.05 วิ\nเปิดใหม่ทุกครั้งที่รันสคริปต์ (ไม่เปิดเองตอนโหลด)"})
+local UR = Tabs.ShopUnit:Section({Side = "Right"})
+UR:Header({Text = "ตู้รอบนี้"})
+ust.lbl = UR:Label({Text = "-"})
+UR:Header({Text = "ล่าสุด"})
+ust.logLbl = UR:Label({Text = "-"})
+function ust.text()
+	if not ust.DS then return "โหลดข้อมูลตู้ไม่ได้" end
+	local list, _, endsIn = ust.slots()
+	ust.fetchPrices(list)
+	local nxt = ust.slots(1)
+	local lines = {("เปลี่ยนตู้ในอีก %d ชม. %d นาที · Golden Seal %s · Essence %s"):format(endsIn // 3600, endsIn % 3600 // 60,
+		comma(tonumber(plr:GetAttribute("GoldenSealCount")) or 0), comma(tonumber(plr:GetAttribute("EssenceCount")) or 0))}
+	for i, u in ipairs(list) do
+		local cost = u.pid and ust.essenceCost(u.pid)
+		lines[#lines + 1] = ("%s%d. %s · %s · %s%s"):format(table.find(e.ushRars, u.rar) and "● " or "○ ", i, u.name, u.rar,
+			u.left == nil and "สต็อก ?" or u.left == 0 and "หมดแล้ว" or ("เหลือ %s/%s"):format(comma(u.left), comma(u.total)),
+			cost and (" · Essence " .. cost) or "")
+	end
+	local names = {}
+	for _, u in ipairs(nxt) do names[#names + 1] = u.name .. " (" .. u.rar .. ")" end
+	lines[#lines + 1] = "รอบหน้า: " .. table.concat(names, ", ")
+	lines[#lines + 1] = ("Auto Buy Unit: %s · ซื้อไป %d ตัว"):format(e.ushOn and "เปิด" or "ปิด", ust.bought)
+	return table.concat(lines, "\n")
+end
+
 
 local alertLbl, alertText, batLbl, batText
 local uiOk, uiErr = pcall(function()
@@ -2459,6 +2622,8 @@ task.spawn(function()
 		pcall(function() setText(rdst.logLbl, #rdst.log > 0 and table.concat(rdst.log, "\n") or "-") end)
 		pcall(function() setText(pst.lbl, pst.text()) end)
 		pcall(function() setText(pst.logLbl, #pst.log > 0 and table.concat(pst.log, "\n") or "-") end)
+		pcall(function() setText(ust.lbl, ust.text()) end)
+		pcall(function() setText(ust.logLbl, #ust.log > 0 and table.concat(ust.log, "\n") or "-") end)
 		pcall(function() setText(alertLbl, alertText()) end)
 		pcall(function() setText(batLbl, batText()) end)
 		task.wait(0.5)
