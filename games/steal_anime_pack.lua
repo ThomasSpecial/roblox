@@ -61,6 +61,8 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
 	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false,
 	autoSkip = false, fastReplay = false,
+	raidAttack = false, raidSkills = false, raidUlt = false, raidChests = false,
+	potOn = false, potTypes = {}, potRefill = 30,
 	alertOn = false, alertLuck = 1000000, alertRars = {}, alertNames = {}, alertSound = true, alertEsp = true,
 	batOn = false, batWhere = "any", batSkipFriends = true,
 	luckOn = false, luckKeepPct = 50, luckMaxLevel = 0}
@@ -69,6 +71,7 @@ pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
 e.on = false   -- spends gems: never resume on load
 e.sumOn = false   -- spends shards: never resume on load
+e.potOn = false   -- uses up potions: never resume on load
 e.luckOn = false  -- spends cash: never resume on load
 local function sv()
 	pcall(function()
@@ -656,6 +659,10 @@ end
 local function isSkipBtn(d)
 	if not (d:IsA("GuiButton") and d.Name == "Skip") then return false end
 	if d.Parent and d.Parent.Name == "BarBottom" then return true end
+	-- raid (Infinite Train): films play in MugenCinematic, the dungeon/raid intro in DungeonIntro; Skip = a vote
+	-- (Towers SkipFilm), guarded by the game so repeat presses do nothing
+	local sg = d:FindFirstAncestorWhichIsA("LayerCollector")
+	if sg and (sg.Name == "MugenCinematic" or sg.Name == "DungeonIntro") then return true end
 	local l = d.Parent and d.Parent.Parent
 	return d.Parent and d.Parent.Name == "Loading" and l and l.Name == "GameLoadingScreen"
 end
@@ -696,12 +703,15 @@ task.spawn(function()
 						qst.skips += 1
 						dLog("กด SKIP ให้ (" .. (b.Parent and b.Parent.Name or "?") .. ")")
 					end
-				elseif st.kind == "replay" and e.fastReplay and now - qst.lastReplay > 2 and shown(b) then
-					if fireBtn(b) > 0 then
-						qst.lastReplay = now
+				elseif st.kind == "replay" and e.fastReplay and shown(b)
+					and now - (st.at or 0) > (b:FindFirstAncestor("RaidEnd") and 0.25 or 1.5) then
+					-- RaidEnd ignores presses until its panel is Ready and once Voted, so keep pressing until it closes
+					st.at = now
+					if fireBtn(b) > 0 and now - qst.lastReplay > 3 then
 						qst.replays += 1
-						dLog("กด REPLAY ให้ทันที")
+						dLog("กด REPLAY ให้ทันที (" .. (b:FindFirstAncestorWhichIsA("LayerCollector") or b).Name .. ")")
 					end
+					qst.lastReplay = now
 				end
 			end
 		end
@@ -722,6 +732,205 @@ task.spawn(function()
 			pcall(function() Remotes.Get("Settings", "Update"):Invoke({Id = "CameraShake", Value = false}) end)
 			pcall(function() SettingsUtils.SetCache("CameraShake", false) end)
 			dLog("Camera Shake ของเกม → ปิด")
+		end
+		task.wait(1)
+	end
+end)
+
+-- The raid's own "Skip Cinematics" (setting RaidSkipFilms): with it on the game votes skip by itself the moment a
+-- film starts. Auto Skip turns it on and gives it back when switched off (only if it was ours).
+task.spawn(function()
+	local mine = false
+	while alive() do
+		if SettingsUtils then
+			local cur = SettingsUtils.Get("RaidSkipFilms")
+			local want = e.autoSkip and true or (mine and false or nil)
+			if want ~= nil and cur ~= nil and cur ~= want then
+				pcall(function() Remotes.Get("Settings", "Update"):Invoke({Id = "RaidSkipFilms", Value = want}) end)
+				pcall(function() SettingsUtils.SetCache("RaidSkipFilms", want) end)
+				mine = want
+				dLog("Skip Cinematics ของ Raid → " .. (want and "เปิด" or "ปิด"))
+			elseif not e.autoSkip then
+				mine = false
+			end
+		end
+		task.wait(1)
+	end
+end)
+
+-- ================================================================== raid (Infinite Train) weapon + chests
+-- Weapon: Controllers.RaidWeapon.Use(slot) is what the panel buttons / Z X C keys call - 0 = basic hit (game cooldown
+-- Basic.Cooldown, lunges at the nearest enemy), 1/2 = skills (own cooldowns; RaidHud.Weapon.SkillN.Time label is
+-- visible while cooling down), 3 = weapon ULT (needs player attribute RaidUlt >= 100). Only while
+-- RaidHud.WeaponPanel.Shown() (hidden during films). Chests: workspace.RaidChestsFolder parts carry a ProximityPrompt
+-- "RaidChestPrompt" (attr RaidChest = index, Hold 0); its Triggered fires Towers.RaidChest(index). The server checks
+-- reach (RaidChestConfig.Reach 17 + ReachSlack 8), so only chests already within reach are opened - no walking.
+local rdst = {log = {}, uses = {[0] = 0, 0, 0, 0}, chests = 0, last = {}, asked = setmetatable({}, {__mode = "k"}),
+	tries = setmetatable({}, {__mode = "k"}), farSaid = setmetatable({}, {__mode = "k"})}
+pcall(function() rdst.chestCfg = require(Shared.Configs.RaidChestConfig) end)
+function rdst.chestInfo(pr)
+	local name = tostring(pr.ObjectText):gsub(" Chest$", "")
+	for _, c in pairs(rdst.chestCfg and rdst.chestCfg.Chests or {}) do
+		if c.Name == name then return c end
+	end
+	return nil
+end
+getgenv().__SAPDBG.rdst = rdst
+function rdst.add(line)
+	table.insert(rdst.log, 1, os.date("%H:%M:%S ") .. line)
+	while #rdst.log > 8 do table.remove(rdst.log) end
+end
+function rdst.mods()
+	if rdst.RW and rdst.WP then return true end
+	local C = plr:FindFirstChild("PlayerScripts") and plr.PlayerScripts:FindFirstChild("Client")
+		and plr.PlayerScripts.Client:FindFirstChild("Controllers")
+	local rw = C and C:FindFirstChild("RaidWeapon")
+	local wp = C and C:FindFirstChild("RaidHud") and C.RaidHud:FindFirstChild("WeaponPanel")
+	if rw and wp then pcall(function() rdst.RW = require(rw); rdst.WP = require(wp) end) end
+	restoreCaps()
+	return rdst.RW ~= nil and rdst.WP ~= nil
+end
+function rdst.skillReady(i)
+	local hud = plr.PlayerGui:FindFirstChild("RaidHud")
+	local w = hud and hud.Enabled and hud:FindFirstChild("Weapon")
+	local b = w and w:FindFirstChild("Skill" .. i)
+	if not (b and b.Visible) then return false end
+	local t = b:FindFirstChild("Time")
+	return not (t and t.Visible)
+end
+function rdst.use(slot)
+	local ok = pcall(rdst.RW.Use, slot)
+	restoreCaps()
+	if ok then rdst.uses[slot] += 1 end
+	return ok
+end
+task.spawn(function()
+	local reach
+	pcall(function() reach = require(Shared.Configs.RaidChestConfig).Reach end)
+	reach = (tonumber(reach) or 17) + 5
+	while alive() do
+		pcall(function()
+			local now = os.clock()
+			if (e.raidAttack or e.raidSkills or e.raidUlt) and rdst.mods() and rdst.WP.Shown() then
+				if e.raidUlt and (tonumber(plr:GetAttribute("RaidUlt")) or 0) >= 100 and now - (rdst.last[3] or 0) > 1 then
+					rdst.last[3] = now
+					if rdst.use(3) then rdst.add("ULT อาวุธ (C)") end
+				end
+				if e.raidSkills then
+					for i = 1, 2 do
+						if rdst.skillReady(i) and now - (rdst.last[i] or 0) > 0.5 then
+							rdst.last[i] = now
+							rdst.use(i)
+						end
+					end
+				end
+				if e.raidAttack then rdst.use(0) end
+			end
+			-- ONE PICK PER ROW: opening a chest closes the whole row (seen 2026-12-26: the old "first chest in reach"
+			-- opened Blood Moon r7 while Oni Sovereign r8 + Sun Seraph r9 were in the same row). Only ever open the
+			-- highest-rank chest of the row; if the server refuses it (out of reach) leave the row to the player.
+			if e.raidChests then
+				local folder = workspace:FindFirstChild("RaidChestsFolder")
+				local best, bestRank, bestLuck, n = nil, -1, -1, 0
+				if folder then
+					for _, pr in ipairs(folder:GetDescendants()) do
+						if pr:IsA("ProximityPrompt") and pr.Name == "RaidChestPrompt" and pr.Enabled and pr:GetAttribute("RaidChest") then
+							n += 1
+							local info = rdst.chestInfo(pr)
+							local rank, luck = info and info.Rank or 0, info and info.ShownLuck or 0
+							if rank > bestRank or rank == bestRank and luck > bestLuck then
+								best, bestRank, bestLuck = pr, rank, luck
+							end
+						end
+					end
+				end
+				if best then
+					local idx = best:GetAttribute("RaidChest")
+					local key = best   -- the prompt instance: every chest prompt shares one name
+					local tries = rdst.tries[key] or 0
+					if tries < 3 and now - (rdst.asked[key] or 0) > 2.5 then
+						rdst.asked[key] = now
+						rdst.tries[key] = tries + 1
+						pcall(function() Remotes.Get("Towers", "RaidChest"):Fire(idx) end)
+						rdst.chests += 1
+						rdst.add(("เปิดกล่องดีสุดในแถว: %s (rank %d จาก %d กล่อง)"):format(tostring(best.ObjectText), bestRank, n))
+					elseif tries >= 3 and not rdst.farSaid[key] then
+						rdst.farSaid[key] = true
+						rdst.add("กล่องดีสุด " .. tostring(best.ObjectText) .. " เปิดไม่ได้ (น่าจะไกลเกิน) เดินไปกดเอง")
+					end
+				end
+			end
+		end)
+		task.wait(0.1)
+	end
+end)
+
+-- ================================================================== Auto Use Potion
+-- A potion is an item with ItemConfig.Potion = boost type (Luck/Cash/Speed/Mutation/GradesLuck/DungeonGems/
+-- DungeonDrops/DungeonSpeed), Multiplier, Minutes. Active boost = player attrs <Type>PotionEndsAt (server time) +
+-- <Type>PotionMultiplier; owned = player attr <ItemId>Count. Backpack uses one through Items.UseAmount {Id, Amount}.
+-- Refill a picked type when its time left drops under the threshold, best multiplier first, never one weaker than
+-- the boost still running.
+local pst = {log = {}, used = 0, next = {}, list = {}, types = {}}
+getgenv().__SAPDBG.pst = pst
+pst.names = {Luck = "Luck", Cash = "Cash (เงิน)", Speed = "Speed", Mutation = "Mutation", GradesLuck = "Grade Spell (เกรด)",
+	DungeonGems = "Gems ในดัน", DungeonDrops = "Drops ในดัน", DungeonSpeed = "Speed ในดัน"}
+pcall(function()
+	local IC = require(Shared.Configs.ItemConfig)
+	local seen = {}
+	for _, cfg in pairs(IC.Items or IC) do
+		if type(cfg) == "table" and type(cfg.Potion) == "string" and cfg.Id then
+			pst.list[#pst.list + 1] = cfg
+			if not seen[cfg.Potion] then seen[cfg.Potion] = true; pst.types[#pst.types + 1] = cfg.Potion end
+		end
+	end
+	table.sort(pst.types)
+end)
+function pst.add(line)
+	table.insert(pst.log, 1, os.date("%H:%M:%S ") .. line)
+	while #pst.log > 8 do table.remove(pst.log) end
+end
+function pst.left(t)
+	local ends = plr:GetAttribute(t .. "PotionEndsAt")
+	return type(ends) == "number" and math.max(0, ends - workspace:GetServerTimeNow()) or 0
+end
+function pst.pick(t)
+	local cur = pst.left(t) > 0 and (tonumber(plr:GetAttribute(t .. "PotionMultiplier")) or 1) or 0
+	local best, own = nil, 0
+	for _, cfg in ipairs(pst.list) do
+		if cfg.Potion == t then
+			local n = tonumber(plr:GetAttribute(cfg.Id .. "Count")) or 0
+			own += n
+			local m = tonumber(cfg.Multiplier) or 1
+			if n > 0 and m >= cur and (not best or m > (tonumber(best.Multiplier) or 1)
+				or m == (tonumber(best.Multiplier) or 1) and (tonumber(cfg.Minutes) or 0) > (tonumber(best.Minutes) or 0)) then
+				best = cfg
+			end
+		end
+	end
+	return best, own
+end
+task.spawn(function()
+	while alive() do
+		if e.potOn then
+			for _, t in ipairs(e.potTypes) do
+				if pst.left(t) <= (tonumber(e.potRefill) or 30) and os.clock() >= (pst.next[t] or 0) then
+					local cfg = pst.pick(t)
+					if cfg then
+						pst.next[t] = os.clock() + 5
+						local ok, res = pcall(function() return Remotes.Get("Items", "UseAmount"):Invoke({Id = cfg.Id, Amount = 1}) end)
+						restoreCaps()
+						if ok and type(res) == "table" and res.Success then
+							pst.used += 1
+							pst.add(("ใช้ %s x%s %s นาที"):format(pst.names[t] or t, tostring(cfg.Multiplier), tostring(cfg.Minutes)))
+						else
+							pst.next[t] = os.clock() + 30
+							pst.add(("ใช้ %s ไม่ได้: %s"):format(pst.names[t] or t,
+								tostring(ok and type(res) == "table" and (res.Message or res.Reason or res.Error) or res)))
+						end
+					end
+				end
+			end
 		end
 		task.wait(1)
 	end
@@ -1363,6 +1572,8 @@ local Tabs = {
 	Grade = TG:Tab({Name = "Auto Grade", Image = "rbxassetid://10723346959"}),
 	Summon = TG:Tab({Name = "Auto Summon", Image = "rbxassetid://10709769841"}),
 	Dungeon = TG:Tab({Name = "ดัน / Rebirth / Luck", Image = "rbxassetid://10723407389"}),
+	Raid = TG:Tab({Name = "Raid", Image = "rbxassetid://10734975486"}),
+	Potion = TG:Tab({Name = "Potion", Image = "rbxassetid://10709769841"}),
 	Alerts = TG:Tab({Name = "แจ้งการ์ด", Image = "rbxassetid://10723356507"}),
 	Bat = TG:Tab({Name = "Auto ตี", Image = "rbxassetid://10734975486"}),
 	Settings = TG:Tab({Name = "Settings", Image = "rbxassetid://10734950309"}),
@@ -1650,11 +1861,7 @@ DL:Toggle({Name = "AUTO REPLAY", Default = e.keepReplay, Callback = function(v) 
 DL:Toggle({Name = "AFK", Default = e.keepAfk, Callback = function(v) e.keepAfk = v; sv() end}, "SAPKeepAfk")
 DL:Toggle({Name = "AUTO ULT", Default = e.keepUlt, Callback = function(v) e.keepUlt = v; sv() end}, "SAPKeepUlt")
 DL:Label({Text = "เช็กทุก 1 วิ เจออันไหน OFF กดเปิดให้แบบเดียวกับกดปุ่มเอง\nใช้ในดัน (ปุ่ม AUTO อยู่ในหน้าดันเท่านั้น)"})
-DL:Header({Text = "ทันที"})
-DL:Toggle({Name = "Auto Skip (คัตซีน + หน้าโหลดเกม)", Default = e.autoSkip, Callback = function(v) e.autoSkip = v; sv() end}, "SAPAutoSkip")
-DL:Toggle({Name = "Auto Replay ทันที (กด Replay ตอนจบดันไม่รอนับถอยหลัง)", Default = e.fastReplay,
-	Callback = function(v) e.fastReplay = v; sv() end}, "SAPFastReplay")
-DL:Label({Text = "Skip: กดปุ่ม SKIP ของคัตซีนเกมให้ทันทีที่มันโผล่ (ไม่ต้องรอ 5 วิ)\nไม่แตะปุ่ม Skip ที่เป็นของซื้อ (Robux / ไอเทม)\nReplay: เช็กทุก 0.05 วิ หน้าจบดันขึ้นปุ๊บกด Replay ปั๊บ"})
+DL:Label({Text = "Auto Skip / Auto Replay ทันที ย้ายไปแท็บ Raid (ใช้ได้ทั้งดันและ Raid)"})
 DL:Header({Text = "จอนิ่ง"})
 DL:Toggle({Name = "ปิดจอสั่น (Camera Shake ของเกม)", Default = e.noShake, Callback = function(v)
 	e.noShake = v
@@ -1700,6 +1907,7 @@ local function dunText()
 			SettingsUtils and (SettingsUtils.Get("DungeonNoCutscenes") == true and "เปิด" or "ปิด") or "-"),
 		("Auto Skip: %s (กดไป %d) · Auto Replay ทันที: %s (กดไป %d)"):format(e.autoSkip and "เปิด" or "ปิด", qst.skips,
 			e.fastReplay and "เปิด" or "ปิด", qst.replays),
+		"Skip Cinematics ของ Raid: " .. (SettingsUtils and tostring(SettingsUtils.Get("RaidSkipFilms")) or "-"),
 		dst.rebirthStatus,
 		("Auto Rebirth: %s · Rebirth ไป %d ครั้งรอบนี้"):format(e.autoRebirth and "เปิด" or "ปิด", dst.rebirths),
 		luckText(),
@@ -1707,6 +1915,79 @@ local function dunText()
 end
 
 getgenv().__SAPDBG.dunText = dunText
+-- ------------------------------------------------------------ raid tab
+local RL = Tabs.Raid:Section({Side = "Left"})
+RL:Header({Text = "ทันที (ดัน + Raid)"})
+RL:Toggle({Name = "Auto Skip (คัตซีน Raid / ดัน / หน้าโหลด)", Default = e.autoSkip, Callback = function(v) e.autoSkip = v; sv() end}, "SAPAutoSkip")
+RL:Toggle({Name = "Auto Replay ทันที", Default = e.fastReplay, Callback = function(v) e.fastReplay = v; sv() end}, "SAPFastReplay")
+RL:Label({Text = "Skip: เปิด Skip Cinematics ของเกมให้ + กดโหวต SKIP ทันทีที่คัตซีนโผล่\nReplay: หน้าจบขึ้นปุ๊บกด Replay ปั๊บ ไม่รอ AUTO REPLAY IN\nไม่แตะปุ่ม Skip ที่เป็นของซื้อ (Robux / ไอเทม)"})
+RL:Header({Text = "อาวุธ Raid (ปุ่ม Z / X / C)"})
+RL:Toggle({Name = "Auto ULT อาวุธ (C) เต็ม 100% ใช้ทันที", Default = e.raidUlt, Callback = function(v) e.raidUlt = v; sv() end}, "SAPRaidUlt")
+RL:Toggle({Name = "Auto สกิล Z + X (คูลดาวน์หมดใช้ทันที)", Default = e.raidSkills, Callback = function(v) e.raidSkills = v; sv() end}, "SAPRaidSkills")
+RL:Toggle({Name = "Auto ตีปกติ (เหมือนกดค้าง)", Default = e.raidAttack, Callback = function(v) e.raidAttack = v; sv() end}, "SAPRaidAttack")
+RL:Label({Text = "กดผ่านปุ่มอาวุธของเกมเอง คูลดาวน์ตามเกม\nตีปกติจะพุ่งเข้าหาศัตรูตัวใกล้สุดเหมือนกดเอง\nทำงานเฉพาะตอนแผงอาวุธขึ้น (ไม่กดระหว่างคัตซีน)"})
+RL:Header({Text = "กล่อง Raid"})
+RL:Toggle({Name = "Auto เปิดกล่อง (เลือกกล่องดีสุดในแถว)", Default = e.raidChests, Callback = function(v) e.raidChests = v; sv() end}, "SAPRaidChests")
+RL:Label({Text = "เปิดได้แถวละกล่องเดียว สคริปต์กดแค่กล่อง rank สูงสุด (Sun Seraph > Oni > Blood Moon > ...)\nไม่เดินไปหากล่อง ถ้ากล่องดีสุดไกลเกิน จะไม่เปิดกล่องอื่นแทน (ขึ้นในล่าสุด)"})
+local RR = Tabs.Raid:Section({Side = "Right"})
+RR:Header({Text = "สถานะ"})
+rdst.lbl = RR:Label({Text = "-"})
+RR:Header({Text = "ล่าสุด"})
+rdst.logLbl = RR:Label({Text = "-"})
+function rdst.text()
+	local inRaid = plr.PlayerGui:FindFirstChild("RaidHud") ~= nil
+	return table.concat({
+		inRaid and ("ULT อาวุธ: %d%% · แผงอาวุธ: %s"):format(tonumber(plr:GetAttribute("RaidUlt")) or 0,
+			(rdst.WP and select(2, pcall(rdst.WP.Shown))) and "ขึ้น" or "ไม่ขึ้น") or "ไม่ได้อยู่ใน Raid",
+		("กดไป: ตี %d · Z %d · X %d · C %d · กล่อง %d"):format(rdst.uses[0], rdst.uses[1], rdst.uses[2], rdst.uses[3], rdst.chests),
+		("Skip กดไป %d · Replay กดไป %d · Skip Cinematics ของ Raid: %s"):format(qst.skips, qst.replays,
+			SettingsUtils and tostring(SettingsUtils.Get("RaidSkipFilms")) or "-"),
+	}, "\n")
+end
+
+-- ------------------------------------------------------------ potion tab
+local PL = Tabs.Potion:Section({Side = "Left"})
+PL:Header({Text = "Auto Use Potion"})
+pst.toggle = PL:Toggle({Name = "Auto Use Potion (ใช้ไอเทม)", Default = false, Callback = function(v) e.potOn = v; sv() end}, "SAPPotOn")
+pst.opts, pst.optType = {}, {}
+for _, t in ipairs(pst.types) do
+	local lbl = pst.names[t] or t
+	pst.opts[#pst.opts + 1] = lbl
+	pst.optType[lbl] = t
+end
+PL:Dropdown({Name = "1. ชนิดที่จะใช้ (เลือกได้หลายอัน)", Multi = true, Required = false, Options = pst.opts,
+	Default = (function() local o = {} for _, t in ipairs(e.potTypes) do o[#o + 1] = pst.names[t] or t end return o end)(),
+	Callback = function(v)
+		local out = {}
+		for _, lbl in ipairs(picked(v)) do if pst.optType[lbl] then out[#out + 1] = pst.optType[lbl] end end
+		e.potTypes = out
+		sv()
+	end}, "SAPPotTypes")
+sectionPreset(PL, "2. ใช้ตอนเวลาเหลือไม่ถึง", {0, 10, 30, 60, 300},
+	function(v) return v == 0 and "หมดแล้วค่อยใช้" or (v .. " วิ") end, e.potRefill, "SAPPotRefill",
+	function(v) e.potRefill = v end)
+PL:Label({Text = "ใช้ทีละขวด ตัวที่คูณสูงสุดก่อน (เท่ากันเอาตัวที่นานกว่า)\nไม่ใช้ขวดที่คูณน้อยกว่าตัวที่ยังทำงานอยู่\nPotion ในดัน (Gems / Drops / Speed ในดัน) เกมอาจให้ใช้แค่ในดัน\nเปิดใหม่ทุกครั้งที่รันสคริปต์ (ไม่เปิดเองตอนโหลด)"})
+local PR = Tabs.Potion:Section({Side = "Right"})
+PR:Header({Text = "สถานะ"})
+pst.lbl = PR:Label({Text = "-"})
+PR:Header({Text = "ล่าสุด"})
+pst.logLbl = PR:Label({Text = "-"})
+function pst.text()
+	local lines = {("Auto Use Potion: %s · ใช้ไป %d ขวด"):format(e.potOn and "เปิด" or "ปิด", pst.used)}
+	for _, t in ipairs(pst.types) do
+		local left = pst.left(t)
+		local best, own = pst.pick(t)
+		local mark = table.find(e.potTypes, t) and "● " or "○ "
+		local timeTxt = left <= 0 and "หมด" or left >= 86400 and ("%.1f วัน"):format(left / 86400)
+			or left >= 3600 and ("%.1f ชม."):format(left / 3600) or ("%d นาที"):format(math.floor(left / 60))
+		lines[#lines + 1] = ("%s%s: %s x%s · มี %s ขวด%s"):format(mark, pst.names[t] or t, timeTxt,
+			left > 0 and tostring(plr:GetAttribute(t .. "PotionMultiplier") or 1) or "-", comma(own),
+			best and (" · ต่อไป x" .. tostring(best.Multiplier) .. " " .. tostring(best.Minutes) .. "น.") or "")
+	end
+	return table.concat(lines, "\n")
+end
+getgenv().__SAPDBG.potText = pst.text
+
 
 local alertLbl, alertText, batLbl, batText
 local uiOk, uiErr = pcall(function()
@@ -2119,6 +2400,10 @@ task.spawn(function()
 		pcall(function() setText(sumLogLbl, #sst.log > 0 and table.concat(sst.log, "\n") or "-") end)
 		pcall(function() setText(dunLbl, dunText()) end)
 		pcall(function() setText(dunLogLbl, #dst.log > 0 and table.concat(dst.log, "\n") or "-") end)
+		pcall(function() setText(rdst.lbl, rdst.text()) end)
+		pcall(function() setText(rdst.logLbl, #rdst.log > 0 and table.concat(rdst.log, "\n") or "-") end)
+		pcall(function() setText(pst.lbl, pst.text()) end)
+		pcall(function() setText(pst.logLbl, #pst.log > 0 and table.concat(pst.log, "\n") or "-") end)
 		pcall(function() setText(alertLbl, alertText()) end)
 		pcall(function() setText(batLbl, batText()) end)
 		task.wait(0.5)
