@@ -66,7 +66,7 @@ local DEFAULTS = {
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
 	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 300,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
-	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true, dodgeMelee = true,
+	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true, dodgeMelee = true, autoRelock = true,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -82,9 +82,12 @@ local conns = {}
 -- Alt is the game's FREE MOUSE key, so Alt+Tab (or alt-tabbing back) leaves CameraController.unlocked on, and the
 -- WeaponController refuses to fire and drops ADS while the mouse is free. Track window focus so the shooter can
 -- re-lock it when the toggle came from leaving / returning to the window (a deliberate Alt inside the game stays).
-local winFocus = {lost = false, backAt = 0}
+local winFocus = {lost = false, backAt = 0, moved = os.clock()}
 pcall(function()
 	local UIS0 = game:GetService("UserInputService")
+	conns[#conns + 1] = UIS0.InputChanged:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseMovement then winFocus.moved = os.clock() end
+	end)
 	conns[#conns + 1] = UIS0.WindowFocusReleased:Connect(function() winFocus.lost = true end)
 	conns[#conns + 1] = UIS0.WindowFocused:Connect(function() winFocus.lost = false; winFocus.backAt = os.clock() end)
 end)
@@ -233,8 +236,12 @@ local function aimPoints(r, dist)
 	local head = parts and parts.Head and parts.Head.Position or (r.position + Vector3.new(0, 3.2 * scale, 0))
 	local chest = r.position + Vector3.new(0, 2 * scale, 0)
 	local low = r.position + Vector3.new(0, 0.8 * scale, 0)
-	-- a head is ~1 stud: past 50 studs aim center mass, it lands far more often
-	if e.aimPart == "Head" and (dist or 0) <= 50 then return {head, chest, low} end
+	-- a headshot is only x1.3 (HeadMul) and a miss is x0, so go for the head only when the gun's current spread
+	-- fits inside this zombie's head at this range (radius from its HeadScale); otherwise center mass
+	r._headPt = head
+	local headR = 0.55 * (tonumber(r.cfg and r.cfg.HeadScale) or 1) * scale
+	local sp = math.rad(math.max(ast.spread or 0.3, 0.15))
+	if e.aimPart == "Head" and (dist or 0) <= 160 and math.tan(sp) * (dist or 0) <= headR * 1.3 then return {head, chest, low} end
 	return {chest, head, low}
 end
 -- a shot is fine if the first thing it meets is any hostile zombie (the one in front takes the round instead)
@@ -408,12 +415,13 @@ local function aimStep()
 		ast.off, ast.offNext, ast.prevTY = nil, 0, nil
 	end
 	ast.target, ast.dist = best.id, bestD
+	ast.headShot = e.aimPart == "Head" and best._headPt ~= nil and (bestP - best._headPt).Magnitude < 0.05
 	bestP = leadPoint(best, bestP, from)
 	local now0 = os.clock()
 	if now0 >= (ast.offNext or 0) then
 		local sc = best.cfg and tonumber(best.cfg.Scale) or 1
 		local function g() return (math.random() + math.random() + math.random() - 1.5) * 0.25 end
-		ast.offGoal = Vector3.new(g(), g() * 0.8, g()) * sc
+		ast.offGoal = Vector3.new(g(), g() * 0.8, g()) * sc * (ast.headShot and 0.35 or 1)
 		ast.offNext = now0 + 0.4 + math.random() * 0.5
 	end
 	ast.off = (ast.off or Vector3.zero):Lerp(ast.offGoal or Vector3.zero, math.clamp((ast.dt or 1 / 60) * 6, 0, 1))
@@ -456,8 +464,8 @@ local function aimStep()
 	-- fire only when the gun's real direction (last frame's aimCFrame) sits on the target: the allowed error is
 	-- the angle the head / body covers at this range
 	local scale = best.cfg and tonumber(best.cfg.Scale) or 1
-	local headShot = e.aimPart == "Head" and bestD <= 50
-	local hitR = (headShot and 0.9 or 1.5) * scale
+	local headShot = ast.headShot
+	local hitR = headShot and (0.55 * (tonumber(best.cfg and best.cfg.HeadScale) or 1) * scale) or 1.5 * scale
 	local onTarget = ang <= math.max(math.atan(hitR / math.max(bestD, 1)), math.rad(0.3))
 	local fireOk = true
 	local sf = findSpreadFn()
@@ -501,7 +509,9 @@ local function aimStep()
 	if (ast.pauseUntil or 0) > nowF then fireOk = false end
 	local aimedOn = onTarget
 	if not reacted then onTarget = false end
-	if CC.unlocked and not CC.picking and not CC.free and (winFocus.lost or os.clock() - winFocus.backAt < 1) then
+	-- also a deliberate Alt: once the mouse has sat still for 4 s (menu closed / player away) lock it again
+	if CC.unlocked and not CC.picking and not CC.free and (winFocus.lost or os.clock() - winFocus.backAt < 1
+		or (e.autoRelock ~= false and os.clock() - winFocus.moved > 4)) then
 		CC.unlocked = false
 		ast.relocks = (ast.relocks or 0) + 1
 	end
@@ -523,7 +533,7 @@ local function aimStep()
 	end
 	ast.setFire = true
 	ast.status = ("ยิง %s ห่าง %d studs · เล็งคลาด %.1f° · กระจาย %.1f°"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD), ast.aimErr or 0, ast.spread or 0)
-	if CC.unlocked then ast.status = "⚠ เมาส์ว่างอยู่ (กด Alt แล้ว) เกมไม่ยอมให้ยิง · กด Alt อีกครั้งเพื่อล็อกเมาส์\n" .. ast.status end
+	if CC.unlocked then ast.status = "⚠ เมาส์ว่าง (Alt) เกมไม่ให้ยิง · ปล่อยเมาส์นิ่ง 4 วิจะล็อกกลับเอง หรือกด Alt\n" .. ast.status end
 end
 pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
 RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2, function(dt)
@@ -1285,6 +1295,7 @@ SL:Header({Text = "Auto Shoot"})
 SL:Toggle({Name = "Auto Shoot (หันเล็งซอมบี้ใกล้สุด + ยิงเอง)", Default = e.shootOn, Callback = function(v) e.shootOn = v; sv() end}, "ZDZShoot")
 preset(SL, "เล็งที่", {"Head", "Body"}, function(v) return v == "Head" and "หัว (Headshot)" or "ลำตัว" end, e.aimPart, "ZDZAimPart", function(v) e.aimPart = v end)
 preset(SL, "ความเร็วหันเล็ง (ช้า = เหมือนคน ปลอดภัยกว่า)", {200, 300, 360}, function(v) return v .. "°/วิ" end, math.clamp(tonumber(e.aimTurn) or 300, 200, 360), "ZDZAimTurn", function(v) e.aimTurn = v end)
+SL:Toggle({Name = "ล็อกเมาส์กลับเองเมื่อเมาส์นิ่ง 4 วิ (เกมห้ามยิงตอน FREE MOUSE/Alt)", Default = e.autoRelock ~= false, Callback = function(v) e.autoRelock = v; sv() end}, "ZDZAutoRelock")
 SL:Toggle({Name = "ยิงบอสด้วย", Default = e.shootBoss, Callback = function(v) e.shootBoss = v; sv() end}, "ZDZBoss")
 SL:Header({Text = "กระสุน & สกิล"})
 SL:Toggle({Name = "Auto Reload (แม็กหมดรีโหลดเอง)", Default = e.reloadOn, Callback = function(v) e.reloadOn = v; sv() end}, "ZDZReload")
