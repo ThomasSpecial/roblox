@@ -483,6 +483,13 @@ local function useAbility()
 	end
 end
 local function sunburst() local _, n = ability(); return e.abilOn and n == "Sunburst" end
+-- wings whose ability refills part of the bar (Borealis Stag: Aurora Surge, +40%)
+local function surge()
+	local a = ability()
+	local refill = e.abilOn and a and tonumber(a.Refill)
+	return refill and refill > 0 and refill < 1 and not a.NeedsCarry and refill or nil
+end
+local function charged() return sunburst() or surge() ~= nil end
 local climbSum, climbKey = nil, nil
 local function climbCost(y0, y1)
 	local cm = tonumber(wing().CostMult) or 1
@@ -547,7 +554,23 @@ end
 local legMemo, legKey = {}, nil
 local function bestLeg(y0, y1, r1, r2, lim)
 	y0, y1 = math.floor(y0 / SEG) * SEG, math.ceil(y1 / SEG) * SEG
-	if not sunburst() then return climbCost(y0, y1), r1, r2, nil end
+	local refill = surge()
+	if refill then
+		if y1 <= y0 then return 0, r1, r2, nil end
+		local _, mx = stamina()
+		local full = lim and lim / 0.8 or mx
+		local _, up = speeds()
+		local cd, T, cost = abilityCooldown(), (y1 - y0) / up, climbCost(y0, y1)
+		for _ = 1, 8 do
+			if cost <= (lim or 0) then break end
+			if math.min(r1, r2) > T * 0.8 then break end
+			cost -= full * refill
+			if r1 <= r2 then r1 += cd else r2 += cd end
+		end
+		return math.max(0, cost), math.max(0, r1 - T), math.max(0, r2 - T), nil
+	elseif not sunburst() then
+		return climbCost(y0, y1), r1, r2, nil
+	end
 	local cap = tonumber(attr("BestY")) or 0
 	local _, up = speeds()
 	if y1 <= y0 then return 0, r1, r2, nil end
@@ -584,7 +607,7 @@ local function route(y0, y1, bar, at)
 		local cost, a, b, h = bestLeg(y, y1, r1, r2, mx)
 		if cost <= mx then stops.burst = h return stops end
 		local last = stops[#stops]
-		if last and last.wait == 0 and sunburst() and math.max(r1, r2 < 99 and r2 or 0) > 0 then
+		if last and last.wait == 0 and charged() and math.max(r1, r2 < 99 and r2 or 0) > 0 then
 			local w = math.max(r1, r2 < 99 and r2 or 0)
 			local z = r2 < 99 and 0 or r2
 			local cost2, _, _, h2 = bestLeg(y, y1, 0, z, mx)
@@ -607,7 +630,7 @@ local function route(y0, y1, bar, at)
 			end
 		end
 		try(r1, r2)
-		if not best and last and last.wait == 0 and sunburst() then
+		if not best and last and last.wait == 0 and charged() then
 			local w = math.max(r1, r2 < 99 and r2 or 0)
 			if w > 0 then
 				last.wait = w; stops.waits += w
@@ -643,6 +666,10 @@ function flyTo(goal, near, step, burst)
 		if (g - pos).Magnitude <= near then return true end
 		if exhausted() then return false end
 		local fv, dy = Vector3.new(g.X - pos.X, 0, g.Z - pos.Z), g.Y - pos.Y
+		if dy > 20 and surge() then
+			local st, mx = stamina()
+			if st <= mx * (1 - surge() - 0.05) then useAbility() end
+		end
 		if burst and pos.Y >= burst and dy > 20 and not abilityActive() then useAbility() end
 		local speed = flat
 		if sunburst() and abilityActive() then speed *= tonumber((ability()).SpeedMult) or 1 end
@@ -779,20 +806,24 @@ local function rareTrip()
 				return p
 			end
 			local function late() local h = hrp(); local _, left = skyClock(); return h and left < downTime(h.Position.Y) + 4 end
-			flyTo(function() if carryCount() > c0 or tries >= 3 or late() then return nil end return goal() end, 0.5, function(pos)
+			flyTo(function() if (tries > 0 and carryCount() > c0) or tries >= 3 or late() then return nil end return goal() end, 0.5, function(pos)
 				local p = inst.Parent and petPos(inst:GetAttributes())
 				if p and (p - pos).Magnitude <= 6 and os.clock() - last > 0.8 then
 					last = os.clock(); tries += 1
 					fire("Catch", inst.Name)
 				end
 			end, stops.burst)
-			task.wait(0.3)
-			if carryCount() > c0 then
+			-- the game also catches by itself inside CatchRadius, so a catch can land with tries == 0
+			local tw = os.clock()
+			repeat task.wait(0.1) until carryCount() > c0 or os.clock() - tw > 1.5
+			local gone = not inst.Parent or inst:GetAttribute("State") ~= "Wild"
+			if carryCount() > c0 and (tries > 0 or gone) then
+				vst.skip[inst.Name] = os.clock() + 120 -- its State attribute lags behind, never pick it twice
 				vst.caught += 1
 				push(vst.log, "จับได้ " .. label)
 			else
 				vst.skip[inst.Name] = os.clock() + 120
-				push(vst.log, (tries > 0 and "เซิร์ฟเวอร์ไม่ให้จับ " or "ไปไม่ถึง/มีคนเอาไปก่อน ") .. label)
+				push(vst.log, (tries > 0 and "เซิร์ฟเวอร์ไม่ให้จับ " or (not inst.Parent or inst:GetAttribute("State") ~= "Wild") and "มีคนเอาไปก่อน " or late() and "เวลาไม่พอก่อนหมอกลง ถอยก่อน " or exhausted() and "แรงหมดกลางทาง " or "ไปไม่ถึง ") .. label)
 				if tries >= 3 then vst.blocked = os.clock() + 180 end
 			end
 		else
@@ -1264,7 +1295,7 @@ FL:Toggle({Name = "└ ระดับที่เลือกหมด ให�
 FL:Toggle({Name = "└ จับเฉพาะตัวที่ทำเงินมากกว่าในคอก", Default = e.betterOnly, Callback = function(v) e.betterOnly = v; sv() end}, "GWSBetter")
 FL:Header({Text = "Cosmic ขึ้นไป (บินจริง ไม่วาร์ป)"})
 FL:Toggle({Name = "Auto บินไปจับ Cosmic+ ที่ทำเงินสุดที่บินถึง", Default = e.flyOn, Callback = function(v) e.flyOn = v; sv() end}, "GWSFly")
-FL:Toggle({Name = "└ ใช้ Sunburst อัตโนมัติ (คำนวณจังหวะให้ ใช้ครบทุกชาร์จ)", Default = e.abilOn, Callback = function(v) e.abilOn = v; sv() end}, "GWSAbil")
+FL:Toggle({Name = "└ ใช้สกิลปีกอัตโนมัติ (คำนวณจังหวะ Sunburst / Aurora Surge ให้)", Default = e.abilOn, Callback = function(v) e.abilOn = v; sv() end}, "GWSAbil")
 FL:Header({Text = "คอก"})
 FL:Toggle({Name = "Auto เอาตัวที่ดีสุดลงคอก (Equip Best)", Default = e.penBest, Callback = function(v) e.penBest = v; sv() end}, "GWSPenBest")
 FL:Label({Text = "ต่ำกว่า Cosmic: วาร์ปจับ\nCosmic ขึ้นไป: เซิร์ฟเวอร์เตะคนวาร์ป เลยบินด้วยความเร็วปีกและพักเติมแรงบนเกาะ"})
