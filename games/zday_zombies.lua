@@ -64,7 +64,7 @@ local DEFAULTS = {
 	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
 	pickOn = false, replayOn = false, continueOn = false, presentOn = false, supplyOn = false,
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
-	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 720,
+	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 260,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
 	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true,
 }
@@ -372,22 +372,42 @@ local function aimStep()
 		releaseFire()
 		return
 	end
-	if ast.target ~= best.id then ast.locks += 1 end
+	if ast.target ~= best.id then
+		ast.locks += 1
+		-- human pacing (the server logs AIM): a reaction delay before the first shot on a new target, and a
+		-- small personal offset inside the body instead of the exact same point every time
+		ast.lockAt = os.clock()
+		ast.react = 0.22 + math.random() * 0.2
+		ast.off, ast.offNext = nil, 0
+	end
 	ast.target, ast.dist = best.id, bestD
 	bestP = leadPoint(best, bestP, from)
+	local now0 = os.clock()
+	if now0 >= (ast.offNext or 0) then
+		local sc = best.cfg and tonumber(best.cfg.Scale) or 1
+		local function g() return (math.random() + math.random() + math.random() - 1.5) * 0.55 end
+		ast.offGoal = Vector3.new(g(), g() * 0.8, g()) * sc
+		ast.offNext = now0 + 0.4 + math.random() * 0.5
+	end
+	ast.off = (ast.off or Vector3.zero):Lerp(ast.offGoal or Vector3.zero, math.clamp((ast.dt or 1 / 60) * 6, 0, 1))
+	bestP = bestP + ast.off
 	local dir = (bestP - from).Unit
 	-- CC.face sets the over-the-shoulder CAMERA angle, but bullets leave along CC.aimCFrame (from the character), so
 	-- the two differ by ~1 degree of parallax. Closed loop: read where the gun really points (aimCFrame, updated by
 	-- the camera each frame), add the yaw/pitch error onto the camera angles. Turn speed is capped (server logs AIM).
 	local look = CC.aimCFrame.LookVector
 	local ang = math.acos(math.clamp(look:Dot(dir), -1, 1))
-	local maxA = math.rad(math.max(tonumber(e.aimTurn) or 720, 720)) * math.clamp(ast.dt or 1 / 60, 0, 0.1)
+	local dtA = math.clamp(ast.dt or 1 / 60, 0, 0.1)
+	local maxA = math.rad(math.clamp(tonumber(e.aimTurn) or 260, 120, 360)) * dtA
 	local function yawOf(v) return math.atan2(-v.X, -v.Z) end
 	local function pitchOf(v) return math.asin(math.clamp(v.Y, -1, 1)) end
 	local dy = yawOf(dir) - yawOf(look)
 	dy = (dy + math.pi) % (2 * math.pi) - math.pi
 	local dp = pitchOf(dir) - pitchOf(look)
-	local k = (ang > maxA and ang > 1e-4) and (maxA / ang) or 1
+	-- ease out like a hand: close ~11x the remaining error per second, never faster than the turn cap
+	local stepA = math.min(maxA, ang * math.clamp(11 * dtA, 0, 1))
+	if ang < math.rad(0.15) then stepA = ang end
+	local k = ang > 1e-4 and (stepA / ang) or 1
 	local okA, cy, cp = pcall(CC.angles)
 	if not okA or type(cy) ~= "number" then cy, cp = yawOf(look), pitchOf(look) end
 	local ny = cy + dy * k
@@ -430,11 +450,25 @@ local function aimStep()
 			end
 		end
 	end
+	local nowF = os.clock()
+	local reacted = nowF - (ast.lockAt or 0) >= (ast.react or 0.25)
+	if WC.autoFire and onTarget and fireOk and reacted then
+		ast.burstStart = ast.burstStart or nowF
+		if nowF - ast.burstStart > (ast.burstLen or 1.6) then
+			ast.pauseUntil = nowF + 0.12 + math.random() * 0.25
+			ast.burstStart, ast.burstLen = nil, 1.2 + math.random() * 1.6
+		end
+	elseif not WC.autoFire then
+		ast.burstStart = nil
+	end
+	if (ast.pauseUntil or 0) > nowF then fireOk = false end
+	local aimedOn = onTarget
+	if not reacted then onTarget = false end
 	WC.autoFire = onTarget and fireOk
 	ast.why = not onTarget and "aim" or (not fireOk and "spread" or "fire")
 	-- the gun can't come onto this one (camera line blocked next to the shoulder, target behind a ledge): if the
 	-- error stops shrinking for 0.35 s, skip it for 2 s and take the next zombie
-	if not onTarget then
+	if not aimedOn then
 		local now = os.clock()
 		if ast.stallId ~= best.id or ang < (ast.stallBest or math.huge) - math.rad(0.15) then
 			ast.stallId, ast.stallBest, ast.stallAt = best.id, ang, now
@@ -1183,6 +1217,7 @@ local SL = Tabs.Shoot:Section({Side = "Left"})
 SL:Header({Text = "Auto Shoot"})
 SL:Toggle({Name = "Auto Shoot (หันเล็งซอมบี้ใกล้สุด + ยิงเอง)", Default = e.shootOn, Callback = function(v) e.shootOn = v; sv() end}, "ZDZShoot")
 preset(SL, "เล็งที่", {"Head", "Body"}, function(v) return v == "Head" and "หัว (Headshot)" or "ลำตัว" end, e.aimPart, "ZDZAimPart", function(v) e.aimPart = v end)
+preset(SL, "ความเร็วหันเล็ง (ช้า = เหมือนคน ปลอดภัยกว่า)", {180, 260, 360}, function(v) return v .. "°/วิ" end, math.clamp(tonumber(e.aimTurn) or 260, 180, 360), "ZDZAimTurn", function(v) e.aimTurn = v end)
 SL:Toggle({Name = "ยิงบอสด้วย", Default = e.shootBoss, Callback = function(v) e.shootBoss = v; sv() end}, "ZDZBoss")
 SL:Header({Text = "กระสุน & สกิล"})
 SL:Toggle({Name = "Auto Reload (แม็กหมดรีโหลดเอง)", Default = e.reloadOn, Callback = function(v) e.reloadOn = v; sv() end}, "ZDZReload")
@@ -1191,7 +1226,7 @@ SL:Toggle({Name = "Auto ใช้สกิล Q เมื่อพร้อม",
 SL:Toggle({Name = "Auto ใช้ Ultimate E เมื่อเต็ม", Default = e.useE, Callback = function(v) e.useE = v; sv() end}, "ZDZUseE")
 SL:Toggle({Name = "Auto ใช้ Gadget G เมื่อมีชาร์จ", Default = e.useG, Callback = function(v) e.useG = v; sv() end}, "ZDZUseG")
 SL:Label({Text = "สกิลกดเฉพาะตอนล็อกเป้าอยู่ จะพุ่งไปทางซอมบี้ที่เล็ง"})
-SL:Label({Text = "ยิงตามจังหวะปืนของเกม ไม่ยิงรัว\nยิงเฉพาะตัวที่มองเห็น (ไม่ทะลุกำแพง) และอยู่ในระยะปืน\nเดิน/ทำภารกิจเองได้ปกติ กล้องจะหันตามเป้า"})
+SL:Label({Text = "ยิงตามจังหวะปืนของเกม ไม่ยิงรัว · ยิงเฉพาะตัวที่มองเห็นและอยู่ในระยะปืน\nเล็งแบบคน: หน่วง 0.2-0.4 วิก่อนยิงตัวใหม่ หันแบบค่อยๆ ช้าลง เล็งคลาดนิดๆ ในตัว\nยิงเป็นชุดแล้วพักสั้นๆ (เกมมี anti-cheat ตรวจ AIM เคยโดนแบน 1 ชม.)"})
 local SR = Tabs.Shoot:Section({Side = "Right"})
 SR:Header({Text = "สถานะ"})
 local shootLbl = SR:Label({Text = "-"})
