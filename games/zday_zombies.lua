@@ -64,6 +64,7 @@ local DEFAULTS = {
 	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
 	pickOn = false, replayOn = false, continueOn = false, presentOn = false, supplyOn = false,
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
+	hoverOn = false, hoverHeight = 15, hoverMode = "Route",
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
 	claimOn = false, antiAfk = false,
 }
@@ -363,6 +364,7 @@ end)
 -- UserIds) once your character is within ~5 studs (measured 2026-12-26: 8 studs no, 5 studs yes; a hop onto it
 -- registers in ~0.3 s). Each player takes each present once. Supply crates (ZY_Supply) use a ProximityPrompt.
 local pst = {got = 0, supply = 0, fails = 0, log = {}}
+local groundBusy = 0   -- >0 while a hop / prompt press needs the character on the ground (hover pauses)
 getgenv().__ZDZDBG.pst = pst
 local function takenByMe(m)
 	return string.find("," .. tostring(m:GetAttribute("Taken") or "") .. ",", "," .. plr.UserId .. ",", 1, true) ~= nil
@@ -373,6 +375,7 @@ local function hopTo(pos, done, timeout)
 	local h = hum()
 	if not root or not h or h.Health <= 0 then return false end
 	local home = root.CFrame
+	groundBusy += 1
 	root.CFrame = CFrame.new(pos + Vector3.new(0, 2.5, 0))
 	local t0, ok = os.clock(), false
 	while os.clock() - t0 < (timeout or 1.2) do
@@ -383,6 +386,7 @@ local function hopTo(pos, done, timeout)
 		root.CFrame = home
 		root.AssemblyLinearVelocity = Vector3.zero
 	end
+	groundBusy -= 1
 	return ok
 end
 task.spawn(function()
@@ -462,13 +466,20 @@ local function usePromptsNear(origin, radius, onlyCache)
 				local pos = promptPos(pp)
 				if pos and (pos - origin).Magnitude <= radius then
 					local root = char() and char():FindFirstChild("HumanoidRootPart")
-					if root and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 1 then
+					groundBusy += 1
+					if root and e.hoverOn then
+						root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+						root.AssemblyLinearVelocity = Vector3.zero
+						task.wait(0.1)
+					elseif root and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 1 then
 						local h = hum()
 						if h then h:MoveTo(pos) end
 						local t0 = os.clock()
 						while os.clock() - t0 < 4 and root.Parent and (pos - root.Position).Magnitude > (pp.MaxActivationDistance or 10) - 2 do task.wait(0.1) end
 					end
-					if holdPrompt(pp) then
+					local okHold = holdPrompt(pp)
+					groundBusy -= 1
+					if okHold then
 						used += 1
 						if isCache then ost.caches += 1 else ost.prompts += 1 end
 						push(ost.log, ("กด %s · %s"):format(tostring(pp.ActionText), tostring(pp.ObjectText)))
@@ -485,6 +496,14 @@ local function walkStep(goal)
 	local h = hum()
 	if not root or not h or h.Health <= 0 then return end
 	local d = (goal - root.Position).Magnitude
+	if e.hoverOn then
+		local flat = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
+		if flat.Magnitude > 0.5 then
+			root.CFrame = root.CFrame + flat.Unit * math.min(flat.Magnitude, 25)
+			root.AssemblyLinearVelocity = Vector3.zero
+		end
+		return
+	end
 	if e.objMove == "Teleport" then
 		local step = math.min(d, 40)
 		root.CFrame = CFrame.new(root.Position + (goal - root.Position).Unit * step + Vector3.new(0, 1, 0))
@@ -529,6 +548,7 @@ task.spawn(function()
 				local root = char() and char():FindFirstChild("HumanoidRootPart")
 				if typeof(goal) == "Vector3" and root then
 					local d = (goal - root.Position).Magnitude
+					if e.hoverOn then d = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z).Magnitude end
 					ost.status = ("%s · %d m · %s"):format(tostring(workspace:GetAttribute("ZY_Objective") or "-"), math.floor(d),
 						tostring(workspace:GetAttribute("ZY_Phase") or "-"))
 					if d > 9 then
@@ -547,6 +567,60 @@ task.spawn(function()
 		task.wait(e.objMove == "Teleport" and 0.15 or 0.1)
 	end
 end)
+
+-- ------------------------------------------------------------------ hover above the horde
+-- keeps the character a fixed height above the ground under it (or above the nearest zombie), so walkers and
+-- runners can't reach. Spitters' acid, jumpers and bosses still land hits. Pauses while a hop / prompt needs the ground.
+local hst = {status = "ปิดอยู่"}
+getgenv().__ZDZDBG.hst = hst
+local downParams = RaycastParams.new()
+downParams.FilterType = Enum.RaycastFilterType.Exclude
+-- floor under the character (cast from the character, not from the sky, so indoors it finds the floor, not the
+-- roof) and the room left above it, so the hover never pushes into a ceiling
+local function groundBelow(x, y, z)
+	local zf = workspace:FindFirstChild("ZY_Zombies")
+	downParams.FilterDescendantsInstances = {char(), workspace.CurrentCamera, workspace:FindFirstChild("ZY_Effects"), zf}
+	local hit = workspace:Raycast(Vector3.new(x, y + 1, z), Vector3.new(0, -400, 0), downParams)
+	if not hit then return nil, nil end
+	local gy = hit.Position.Y
+	local up = workspace:Raycast(Vector3.new(x, gy + 3, z), Vector3.new(0, 60, 0), downParams)
+	return gy, up and (up.Position.Y - gy) or math.huge
+end
+local hoverConn = RunService.Heartbeat:Connect(function()
+	if not alive() then return end
+	if not (e.hoverOn and inMission) then hst.status = "ปิดอยู่" return end
+	if groundBusy > 0 or (CC and CC.picking) then hst.status = "ลงพื้นชั่วคราว" return end
+	local c = char()
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	local h = hum()
+	if not root or not h or h.Health <= 0 then return end
+	local x, z = root.Position.X, root.Position.Z
+	if e.hoverMode == "Zombie" and not allOn("objOn") then
+		local best, bd
+		pcall(ZR.targets, recs)
+		for _, r in ipairs(recs) do
+			if r.position and not r.thrall then
+				local dd = (Vector3.new(r.position.X, 0, r.position.Z) - Vector3.new(x, 0, z)).Magnitude
+				if dd < 120 and (not bd or dd < bd) then best, bd = r, dd end
+			end
+		end
+		if best then
+			local step = math.min(bd, 3)
+			local dir = Vector3.new(best.position.X - x, 0, best.position.Z - z)
+			if dir.Magnitude > 0.1 then x, z = x + dir.Unit.X * step, z + dir.Unit.Z * step end
+		end
+	end
+	local want = tonumber(e.hoverHeight) or 15
+	local gy, room = groundBelow(x, root.Position.Y, z)
+	if not gy then return end
+	local lift = math.min(want, (room or math.huge) - 4)
+	if lift < 5 then hst.status = "เพดานต่ำ เดินบนพื้น" return end
+	local ty = gy + lift
+	root.CFrame = CFrame.new(x, ty, z) * (root.CFrame - root.CFrame.Position)
+	root.AssemblyLinearVelocity = Vector3.zero
+	hst.status = ("ลอยสูง %d studs เหนือพื้น"):format(math.floor(ty - gy))
+end)
+conns[#conns + 1] = hoverConn
 
 -- ------------------------------------------------------------------ upgrades
 local RAR_RANK = {}
@@ -744,6 +818,11 @@ ML:Toggle({Name = "⭐ ลงภารกิจแล้วทำทุกอย
 ML:Label({Text = "เปิดอันนี้อันเดียว = ยิง + รีโหลด + Q/E/G + เดินไปเป้าหมาย + กด F ที่เป้าหมาย\n+ เปิดกล่องอัปเกรด + เลือกการ์ด + เก็บกล่อง/Supply + Replay\n(ทำงานเฉพาะในเซิร์ฟภารกิจ ปุ่มย่อยข้างล่างไม่ต้องเปิด)"})
 ML:Toggle({Name = "Auto เดินไปเป้าหมาย + กด F ที่เป้าหมาย", Default = e.objOn, Callback = function(v) e.objOn = v; sv() end}, "ZDZObj")
 preset(ML, "วิธีไปเป้าหมาย", {"Walk", "Teleport"}, function(v) return v == "Walk" and "เดิน (หาทางเอง)" or "วาร์ปทีละ 40 studs" end, e.objMove, "ZDZObjMove", function(v) e.objMove = v end)
+ML:Toggle({Name = "ลอยเหนือฝูงซอมบี้ (มือตีไม่ถึง)", Default = e.hoverOn, Callback = function(v) e.hoverOn = v; sv() end}, "ZDZHover")
+preset(ML, "└ ความสูง", {8, 12, 15, 20, 30}, function(v) return v .. " studs" end, e.hoverHeight, "ZDZHoverH", function(v) e.hoverHeight = v end)
+preset(ML, "└ ลอยตรงไหน", {"Route", "Zombie"}, function(v) return v == "Route" and "ตามทางไปเป้าหมาย" or "บนหัวซอมบี้ใกล้สุด (ตอนปิดเดินไปเป้าหมาย)" end,
+	e.hoverMode, "ZDZHoverMode", function(v) e.hoverMode = v end)
+ML:Label({Text = "ตัวที่พ่นกรด/กระโดด/บอส ยังโดนได้ · ลงพื้นเองตอนกด F / เก็บกล่อง\nเกมมี CheatLog: ลอยนานๆ เสี่ยงกว่าเดิน"})
 ML:Toggle({Name = "Auto เปิดกล่องอัปเกรด (Upgrade cache) ใกล้ตัว", Default = e.cacheOn, Callback = function(v) e.cacheOn = v; sv() end}, "ZDZCache")
 ML:Header({Text = "ในภารกิจ"})
 ML:Toggle({Name = "Auto เลือกการ์ดอัปเกรด (แรร์สุด)", Default = e.pickOn, Callback = function(v) e.pickOn = v; sv() end}, "ZDZPick")
@@ -814,6 +893,7 @@ local function missionText()
 	return table.concat({
 		"อยู่ที่: " .. (inHQ and "HQ (ล็อบบี้)" or inMission and "ภารกิจ" or tostring(game.PlaceId)) .. (e.allOn and " · โหมด AFK เปิด" or ""),
 		"เป้าหมาย: " .. ost.status,
+		"ลอย: " .. hst.status,
 		("กด F ที่เป้าหมาย %d · เปิดกล่องอัปเกรด %d"):format(ost.prompts, ost.caches),
 		#ost.log > 0 and table.concat(ost.log, "\n", 1, math.min(#ost.log, 3)) or "",
 		("เลือกอัปเกรด %d · Replay %d · Continue %d · เริ่มภารกิจ %d"):format(mst.picks, mst.replays, mst.continues, mst.starts),
