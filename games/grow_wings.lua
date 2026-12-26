@@ -492,12 +492,13 @@ end
 local function charged() return sunburst() or surge() ~= nil end
 local climbSum, climbKey = nil, nil
 local function climbCost(y0, y1)
-	local cm = tonumber(wing().CostMult) or 1
+	-- the Sky Tree cost nodes count too; 1.04 = safety margin (measured 0.80 of the raw formula at 0.79 from the nodes)
+	local cm = (tonumber(wing().CostMult) or 1) * (1 - (tonumber(attr("T_CostClimb")) or 0)) * (1 - (tonumber(attr("T_CostAll")) or 0)) * 1.04
 	if climbKey ~= cm then
 		climbKey, climbSum = cm, {[0] = 0}
 		local acc = 0
 		for i = 1, 800 do
-			acc += C.ThinAirAt(i * 20) * 20 * C.Stamina.ClimbCostPerStud * cm * 0.87 -- measured 0.83 of the formula
+			acc += C.ThinAirAt(i * 20) * 20 * C.Stamina.ClimbCostPerStud * cm
 			climbSum[i] = acc
 		end
 	end
@@ -582,7 +583,7 @@ local function bestLeg(y0, y1, r1, r2, lim)
 		if climbCost(free, y1) * 0.5 > lim then return math.huge, r1, r2, nil end
 	end
 	local cd = abilityCooldown()
-	local key = ("%d|%.1f|%.1f|%s"):format(cap, up, cd, tostring(wing().CostMult))
+	local key = ("%d|%.1f|%.1f|%s"):format(cap, up, cd, ("%s|%s|%s"):format(tostring(wing().CostMult), tostring(attr("T_CostClimb")), tostring(attr("T_CostAll"))))
 	if key ~= legKey then legKey, legMemo = key, {} end
 	local id = ("%d|%d|%d|%d"):format(y0, y1, math.ceil(math.min(r1, 99) / 5), math.ceil(math.min(r2, 99) / 5))
 	local m = legMemo[id]
