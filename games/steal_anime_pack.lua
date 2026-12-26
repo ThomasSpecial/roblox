@@ -804,6 +804,36 @@ function rdst.use(slot)
 	if ok then rdst.uses[slot] += 1 end
 	return ok
 end
+pcall(function()
+	local evConn
+	evConn = Remotes.Get("Towers", "Event"):Connect(function(a)
+		if not alive() then pcall(function() evConn:Disconnect() end) return end
+		if type(a) ~= "table" then return end
+		if a.Kind == "RaidChests" and type(a.Chests) == "table" then
+			local best, bestRank, bestLuck = nil, -1, -1
+			for i, c in ipairs(a.Chests) do
+				local info
+				for _, x in pairs(rdst.chestCfg and rdst.chestCfg.Chests or {}) do if x.Name == c.Name then info = x end end
+				local rank, luck = info and info.Rank or 0, info and info.ShownLuck or 0
+				if rank > bestRank or rank == bestRank and luck > bestLuck then best, bestRank, bestLuck = i, rank, luck end
+			end
+			if best then
+				rdst.row = {index = best, name = tostring(a.Chests[best].Name), rank = bestRank, count = #a.Chests,
+					at = os.clock(), nextTry = 0, tries = 0}
+			end
+		elseif a.Kind == "RaidChestOpened" and rdst.row and not rdst.row.opened then
+			local row = rdst.row
+			row.opened = true
+			if e.raidChests and row.tries > 0 then
+				rdst.chests += 1
+				rdst.add(("เปิด %s (rank %d จาก %d กล่อง) ใน %.1f วิ%s"):format(tostring(a.Name or row.name), row.rank, row.count,
+					os.clock() - row.at, a.Index == row.index and "" or (" · เกมเปิดกล่อง #" .. tostring(a.Index))))
+			end
+		elseif a.Kind == "RaidChestsEnd" then
+			rdst.row = nil
+		end
+	end)
+end)
 task.spawn(function()
 	local reach
 	pcall(function() reach = require(Shared.Configs.RaidChestConfig).Reach end)
@@ -826,39 +856,16 @@ task.spawn(function()
 				end
 				if e.raidAttack then rdst.use(0) end
 			end
-			-- ONE PICK PER ROW: opening a chest closes the whole row (seen 2026-12-26: the old "first chest in reach"
-			-- opened Blood Moon r7 while Oni Sovereign r8 + Sun Seraph r9 were in the same row). Only ever open the
-			-- highest-rank chest of the row; if the server refuses it (out of reach) leave the row to the player.
-			if e.raidChests then
-				local folder = workspace:FindFirstChild("RaidChestsFolder")
-				local best, bestRank, bestLuck, n = nil, -1, -1, 0
-				if folder then
-					for _, pr in ipairs(folder:GetDescendants()) do
-						if pr:IsA("ProximityPrompt") and pr.Name == "RaidChestPrompt" and pr.Enabled and pr:GetAttribute("RaidChest") then
-							n += 1
-							local info = rdst.chestInfo(pr)
-							local rank, luck = info and info.Rank or 0, info and info.ShownLuck or 0
-							if rank > bestRank or rank == bestRank and luck > bestLuck then
-								best, bestRank, bestLuck = pr, rank, luck
-							end
-						end
-					end
-				end
-				if best then
-					local idx = best:GetAttribute("RaidChest")
-					local key = best   -- the prompt instance: every chest prompt shares one name
-					local tries = rdst.tries[key] or 0
-					if tries < 3 and now - (rdst.asked[key] or 0) > 2.5 then
-						rdst.asked[key] = now
-						rdst.tries[key] = tries + 1
-						pcall(function() Remotes.Get("Towers", "RaidChest"):Fire(idx) end)
-						rdst.chests += 1
-						rdst.add(("เปิดกล่องดีสุดในแถว: %s (rank %d จาก %d กล่อง)"):format(tostring(best.ObjectText), bestRank, n))
-					elseif tries >= 3 and not rdst.farSaid[key] then
-						rdst.farSaid[key] = true
-						rdst.add("กล่องดีสุด " .. tostring(best.ObjectText) .. " เปิดไม่ได้ (น่าจะไกลเกิน) เดินไปกดเอง")
-					end
-				end
+			-- The row arrives whole in the Towers Event "RaidChests" (Chests[i] = {Name, X, Z}). Measured 2026-12-26: asking
+			-- for ANY chest makes the server open the whole row in order #1, #2, #3 (~1.5 s apart, first ~3.5 s after the
+			-- row lands - asking earlier does not make it sooner). Ask for the top rank anyway, every 0.3 s until
+			-- "RaidChestOpened".
+			local row = rdst.row
+			if e.raidChests and row and not row.opened and now >= row.nextTry and row.tries < 30 then
+				row.nextTry = now + 0.3
+				row.tries += 1
+				pcall(function() Remotes.Get("Towers", "RaidChest"):Fire(row.index) end)
+				if row.tries == 30 then rdst.add("กล่อง " .. row.name .. " เปิดไม่ได้ (น่าจะไกลเกิน) เดินไปกดเอง") end
 			end
 		end)
 		task.wait(0.1)
@@ -1927,8 +1934,8 @@ RL:Toggle({Name = "Auto สกิล Z + X (คูลดาวน์หมดใ
 RL:Toggle({Name = "Auto ตีปกติ (เหมือนกดค้าง)", Default = e.raidAttack, Callback = function(v) e.raidAttack = v; sv() end}, "SAPRaidAttack")
 RL:Label({Text = "กดผ่านปุ่มอาวุธของเกมเอง คูลดาวน์ตามเกม\nตีปกติจะพุ่งเข้าหาศัตรูตัวใกล้สุดเหมือนกดเอง\nทำงานเฉพาะตอนแผงอาวุธขึ้น (ไม่กดระหว่างคัตซีน)"})
 RL:Header({Text = "กล่อง Raid"})
-RL:Toggle({Name = "Auto เปิดกล่อง (เลือกกล่องดีสุดในแถว)", Default = e.raidChests, Callback = function(v) e.raidChests = v; sv() end}, "SAPRaidChests")
-RL:Label({Text = "เปิดได้แถวละกล่องเดียว สคริปต์กดแค่กล่อง rank สูงสุด (Sun Seraph > Oni > Blood Moon > ...)\nไม่เดินไปหากล่อง ถ้ากล่องดีสุดไกลเกิน จะไม่เปิดกล่องอื่นแทน (ขึ้นในล่าสุด)"})
+RL:Toggle({Name = "Auto เปิดกล่อง Raid", Default = e.raidChests, Callback = function(v) e.raidChests = v; sv() end}, "SAPRaidChests")
+RL:Label({Text = "กดเปิดให้ทันทีที่แถวกล่องโผล่ แล้วเกมจะเปิดครบทุกกล่องในแถวไล่ทีละใบ\nไม่เดินไปหากล่อง"})
 local RR = Tabs.Raid:Section({Side = "Right"})
 RR:Header({Text = "สถานะ"})
 rdst.lbl = RR:Label({Text = "-"})
