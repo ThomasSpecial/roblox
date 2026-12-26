@@ -64,7 +64,7 @@ local DEFAULTS = {
 	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
 	pickOn = false, replayOn = false, continueOn = false, presentOn = false, supplyOn = false,
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
-	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 540,
+	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 720,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
 	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true,
 }
@@ -104,7 +104,7 @@ local function shown(gui)
 end
 
 local gst = {clicks = 0, rebirths = 0, lastReb = 0, status = "ปิดอยู่", log = {}}
-local ast = {status = "ปิดอยู่", target = nil, dist = 0, setFire = false, locks = 0}
+local ast = {status = "ปิดอยู่", target = nil, dist = 0, setFire = false, locks = 0, skip = {}}
 local mst = {picks = 0, replays = 0, continues = 0, starts = 0, lastStart = 0, lastReplay = 0, lastCont = 0, log = {}}
 local rst = {claims = 0, tried = {}, log = {}}
 getgenv().__ZDZDBG = {e = e, gst = gst, ast = ast, mst = mst, rst = rst}
@@ -330,10 +330,18 @@ local function aimStep()
 	for _, r in ipairs(recs) do
 		if r.position and not r.thrall and (e.shootBoss or not (r.cfg and r.cfg.Boss)) then
 			local d = (r.position - from).Magnitude
-			if d > 1 and d <= range + 4 then cands[#cands + 1] = {r = r, d = d} end
+			if d > 1 and d <= range + 4 and (ast.skip[r.id] or 0) < os.clock() then cands[#cands + 1] = {r = r, d = d} end
 		end
 	end
-	table.sort(cands, function(a, b) return a.d < b.d end)
+	-- a sniper lasering us goes first
+	if ast.lanceTips then
+		for _, c in ipairs(cands) do
+			for _, l in ipairs(ast.lanceTips) do
+				if (c.r.position - l.pos).Magnitude <= 9 then c.p = c.d * 0.05 break end
+			end
+		end
+	end
+	table.sort(cands, function(a, b) return (a.p or a.d) < (b.p or b.d) end)
 	local best, bestD, bestP
 	if ast.target then
 		for _, c in ipairs(cands) do
@@ -346,7 +354,7 @@ local function aimStep()
 		end
 		-- switch only for a zombie that is much closer (or about to reach melee range)
 		local first = cands[1]
-		if best and first and first.r.id ~= best.id and (first.d < 15 or first.d < bestD * 0.55) then best = nil end
+		if best and first and first.r.id ~= best.id and (first.p or first.d < 15 or first.d < bestD * 0.55) then best = nil end
 	end
 	for i = 1, best and 0 or math.min(#cands, 25) do
 		local c = cands[i]
@@ -373,7 +381,7 @@ local function aimStep()
 	-- the camera each frame), add the yaw/pitch error onto the camera angles. Turn speed is capped (server logs AIM).
 	local look = CC.aimCFrame.LookVector
 	local ang = math.acos(math.clamp(look:Dot(dir), -1, 1))
-	local maxA = math.rad(tonumber(e.aimTurn) or 540) * math.clamp(ast.dt or 1 / 60, 0, 0.1)
+	local maxA = math.rad(math.max(tonumber(e.aimTurn) or 720, 720)) * math.clamp(ast.dt or 1 / 60, 0, 0.1)
 	local function yawOf(v) return math.atan2(-v.X, -v.Z) end
 	local function pitchOf(v) return math.asin(math.clamp(v.Y, -1, 1)) end
 	local dy = yawOf(dir) - yawOf(look)
@@ -423,6 +431,21 @@ local function aimStep()
 		end
 	end
 	WC.autoFire = onTarget and fireOk
+	ast.why = not onTarget and "aim" or (not fireOk and "spread" or "fire")
+	-- the gun can't come onto this one (camera line blocked next to the shoulder, target behind a ledge): if the
+	-- error stops shrinking for 0.35 s, skip it for 2 s and take the next zombie
+	if not onTarget then
+		local now = os.clock()
+		if ast.stallId ~= best.id or ang < (ast.stallBest or math.huge) - math.rad(0.15) then
+			ast.stallId, ast.stallBest, ast.stallAt = best.id, ang, now
+		elseif now - ast.stallAt > 0.35 then
+			ast.skip[best.id] = now + 2
+			ast.stallId = nil
+			ast.target = nil
+		end
+	else
+		ast.stallId = nil
+	end
 	ast.setFire = true
 	ast.status = ("ยิง %s ห่าง %d studs · เล็งคลาด %.1f° · กระจาย %.1f°"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD), ast.aimErr or 0, ast.spread or 0)
 end
@@ -433,6 +456,7 @@ RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2
 	if (ast.gcAt or 0) < os.clock() then
 		ast.gcAt = os.clock() + 5
 		for id, v in pairs(lastPos) do if os.clock() - v.t > 3 then lastPos[id] = nil end end
+		for id, t in pairs(ast.skip) do if t < os.clock() then ast.skip[id] = nil end end
 	end
 	local ok, err = pcall(aimStep)
 	if not ok then ast.status = "error: " .. tostring(err); releaseFire() end
@@ -662,14 +686,22 @@ local function flatDist(a, b) return Vector3.new(a.X - b.X, 0, a.Z - b.Z).Magnit
 local function activeDangers()
 	local list = getDangerList()
 	local out, now = {}, os.clock()
+	local lances = {}
 	for _, it in ipairs(list or {}) do
 		local pos = it.position
 		if typeof(pos) == "Instance" then pos = pos:IsA("Attachment") and pos.WorldPosition or (pos:IsA("BasePart") and pos.Position) end
-		if typeof(pos) == "Vector3" and tonumber(it.radius) and (it.ends or 0) > now then
-			out[#out + 1] = {pos = pos, r = it.radius, due = it.due, kind = it.kind}
+		-- Lance = a sniper zombie lasering this player: position is its tip, radius is just the distance to us
+		if it.kind == "Lance" and typeof(pos) == "Vector3" and (it.ends or 0) > now then
+			lances[#lances + 1] = {pos = pos, due = it.due, kind = "Lance"}
+		end
+		-- circles wider than 45 studs (Lance charges register 120-150) can't be walked out of and would drag the
+		-- character across the map; skip them
+		if typeof(pos) == "Vector3" and tonumber(it.radius) and it.radius <= 45 and (it.ends or 0) > now then
+			if it.kind ~= "Lance" then out[#out + 1] = {pos = pos, r = it.radius, due = it.due, kind = it.kind} end
 		end
 	end
-	return out
+	ast.lanceTips = #lances > 0 and lances or nil
+	return out, lances
 end
 local function safeSpot(p, ds, margin)
 	for _, d in ipairs(ds) do
@@ -684,7 +716,7 @@ local function pickEscape(root, ds, toward)
 		local best, bestScore
 		for _, dir in ipairs(DIRS) do
 			local cand = me + dir * dist
-			if safeSpot(cand, ds, 3) then
+			if safeSpot(cand, ds, 5) then
 				local wall = workspace:Raycast(me + Vector3.new(0, 1, 0), dir * dist, dodgeParams)
 				local floor = not wall and workspace:Raycast(cand + Vector3.new(0, 4, 0), Vector3.new(0, -14, 0), dodgeParams)
 				if floor then
@@ -706,19 +738,32 @@ end
 local function dodgeTick()
 	local h = hum()
 	local root = char() and char():FindFirstChild("HumanoidRootPart")
+	local cur = dodge.cur
+	if cur and root and (not cur.d.due or os.clock() >= cur.d.due) then
+		cur.rec.out = flatDist(root.Position, cur.d.pos) > cur.d.r
+		cur.rec.dist = math.floor(flatDist(root.Position, cur.d.pos))
+		dodge.cur = nil
+	end
 	local was = dodge.active
 	dodge.active = false
 	if allOn("dodgeOn") and h and root and h.Health > 0 then
-		local ds = activeDangers()
+		local ds, lances = activeDangers()
 		local inside
 		for _, d in ipairs(ds) do
-			if flatDist(root.Position, d.pos) <= d.r + 2 and math.abs(root.Position.Y - d.pos.Y) <= d.r + 6 then inside = d break end
+			if flatDist(root.Position, d.pos) <= d.r + 4 and math.abs(root.Position.Y - d.pos.Y) <= d.r + 6 then inside = d break end
 		end
 		if inside then
 			dodge.active = true
-			if not was then dodge.n += 1; dodge.kind = tostring(inside.kind) end
+			if not was then
+				dodge.n += 1; dodge.kind = tostring(inside.kind)
+				local rec = {kind = dodge.kind, r = inside.r, left = inside.due and (inside.due - os.clock()) or -1}
+				dodge.log = dodge.log or {}
+				table.insert(dodge.log, 1, rec)
+				if #dodge.log > 20 then table.remove(dodge.log) end
+				dodge.cur = {rec = rec, d = inside}
+			end
 			local goal = workspace:GetAttribute("ZY_ObjectivePos")
-			local spot = (dodge.spot and safeSpot(dodge.spot, ds, 2)) and dodge.spot or pickEscape(root, ds, typeof(goal) == "Vector3" and goal or nil)
+			local spot = (dodge.spot and safeSpot(dodge.spot, ds, 4)) and dodge.spot or pickEscape(root, ds, typeof(goal) == "Vector3" and goal or nil)
 			dodge.spot = spot
 			if spot then
 				h:MoveTo(spot)
@@ -728,6 +773,39 @@ local function dodgeTick()
 			end
 			if e.dodgeSprint then setSprint(true) end
 			ast.noADS = e.dodgeSprint and true or nil
+		end
+		-- sniper lance about to fire (it locks the spot just before the shot): sidestep 10 studs across the line
+		if not inside then
+			local now = os.clock()
+			for _, l in ipairs(lances) do
+				if l.due and l.due - now <= 0.9 and l.due - now > -0.15 then
+					local me = root.Position
+					local line = Vector3.new(me.X - l.pos.X, 0, me.Z - l.pos.Z)
+					if line.Magnitude > 1 then
+						if not dodge.sideDir or dodge.sideFor ~= l.due then
+							local perp = Vector3.new(-line.Z, 0, line.X).Unit
+							dodgeParams.FilterDescendantsInstances = {char(), workspace.CurrentCamera, workspace:FindFirstChild("ZY_Effects"), workspace:FindFirstChild("ZY_Zombies")}
+							local pick
+							for _, sgn in ipairs({1, -1}) do
+								local dir = perp * sgn
+								local wall = workspace:Raycast(me + Vector3.new(0, 1, 0), dir * 10, dodgeParams)
+								local floor = not wall and workspace:Raycast(me + dir * 10 + Vector3.new(0, 4, 0), Vector3.new(0, -14, 0), dodgeParams)
+								if floor and safeSpot(me + dir * 10, ds, 3) then pick = dir break end
+							end
+							dodge.sideDir, dodge.sideFor = pick or perp, l.due
+							dodge.n += 1; dodge.kind = "Lance"
+							dodge.log = dodge.log or {}
+							table.insert(dodge.log, 1, {kind = "Lance", r = 0, left = l.due - now})
+							if #dodge.log > 20 then table.remove(dodge.log) end
+						end
+						dodge.active = true
+						h:MoveTo(me + dodge.sideDir * 10)
+						if e.dodgeSprint then setSprint(true) end
+						ast.noADS = e.dodgeSprint and true or nil
+					end
+					break
+				end
+			end
 		end
 	end
 	if not dodge.active then
