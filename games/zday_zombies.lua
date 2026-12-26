@@ -66,7 +66,7 @@ local DEFAULTS = {
 	allOn = false, objOn = false, cacheOn = false, objMove = "Walk",
 	chaseOn = false, chaseRadius = 90, pickMove = "Walk", aimTurn = 300,
 	startOn = false, startMission = "Oilfield", startDiff = 1, startMode = "Solo",
-	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true,
+	claimOn = false, antiAfk = false, dodgeOn = false, dodgeSprint = true, dodgeMelee = true,
 }
 local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
@@ -79,6 +79,15 @@ local function sv()
 end
 
 local conns = {}
+-- Alt is the game's FREE MOUSE key, so Alt+Tab (or alt-tabbing back) leaves CameraController.unlocked on, and the
+-- WeaponController refuses to fire and drops ADS while the mouse is free. Track window focus so the shooter can
+-- re-lock it when the toggle came from leaving / returning to the window (a deliberate Alt inside the game stays).
+local winFocus = {lost = false, backAt = 0}
+pcall(function()
+	local UIS0 = game:GetService("UserInputService")
+	conns[#conns + 1] = UIS0.WindowFocusReleased:Connect(function() winFocus.lost = true end)
+	conns[#conns + 1] = UIS0.WindowFocused:Connect(function() winFocus.lost = false; winFocus.backAt = os.clock() end)
+end)
 -- master switch: "do everything in a mission" turns every mission feature on without touching the per-feature saves
 local function allOn(k) return e[k] or (e.allOn and inMission) end
 local function fire(name, ...)
@@ -492,6 +501,10 @@ local function aimStep()
 	if (ast.pauseUntil or 0) > nowF then fireOk = false end
 	local aimedOn = onTarget
 	if not reacted then onTarget = false end
+	if CC.unlocked and not CC.picking and not CC.free and (winFocus.lost or os.clock() - winFocus.backAt < 1) then
+		CC.unlocked = false
+		ast.relocks = (ast.relocks or 0) + 1
+	end
 	WC.autoFire = onTarget and fireOk
 	ast.why = not onTarget and "aim" or (not fireOk and "spread" or "fire")
 	-- the gun can't come onto this one (camera line blocked next to the shoulder, target behind a ledge): if the
@@ -510,6 +523,7 @@ local function aimStep()
 	end
 	ast.setFire = true
 	ast.status = ("ยิง %s ห่าง %d studs · เล็งคลาด %.1f° · กระจาย %.1f°"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD), ast.aimErr or 0, ast.spread or 0)
+	if CC.unlocked then ast.status = "⚠ เมาส์ว่างอยู่ (กด Alt แล้ว) เกมไม่ยอมให้ยิง · กด Alt อีกครั้งเพื่อล็อกเมาส์\n" .. ast.status end
 end
 pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
 RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2, function(dt)
@@ -797,6 +811,26 @@ local function setSprint(on)
 	local kc = keyFor("Sprint", Enum.KeyCode.LeftShift)
 	if kc then pcall(VIM.SendKeyEvent, VIM, on, kc, false, game) end
 end
+-- melee zombies: every zombie's config carries its swing reach (AttackRange) and body Radius; a zombie inside
+-- that reach is a circle to step out of, the same as a skill warning (chargers / sprinters get extra room)
+local mrecs = {}
+local function meleeThreats(me)
+	local out = {}
+	table.clear(mrecs)
+	if not pcall(ZR.targets, mrecs) then return out end
+	for _, r in ipairs(mrecs) do
+		local c = r.cfg
+		if r.position and not r.thrall and type(c) == "table" then
+			local reach = (tonumber(c.AttackRange) or 5) + (tonumber(c.Radius) or 2) + 3
+			local fast = c.Sprinter or c.Ram or (tonumber(r.speed) or 0) >= 14
+			if fast then reach += 4 end
+			if flatDist(me, r.position) <= reach + 6 and math.abs(me.Y - r.position.Y) <= 14 then
+				out[#out + 1] = {pos = r.position, r = reach, kind = "Melee:" .. tostring(c.Name), melee = true, fast = fast and true or false}
+			end
+		end
+	end
+	return out
+end
 local function dodgeTick()
 	local h = hum()
 	local root = char() and char():FindFirstChild("HumanoidRootPart")
@@ -810,6 +844,9 @@ local function dodgeTick()
 	dodge.active = false
 	if allOn("dodgeOn") and h and root and h.Health > 0 then
 		local ds, lances = activeDangers()
+		if e.dodgeMelee ~= false then
+			for _, m in ipairs(meleeThreats(root.Position)) do ds[#ds + 1] = m end
+		end
 		local inside
 		for _, d in ipairs(ds) do
 			if flatDist(root.Position, d.pos) <= d.r + 4 and math.abs(root.Position.Y - d.pos.Y) <= d.r + 6 then inside = d break end
@@ -833,8 +870,10 @@ local function dodgeTick()
 				local away = Vector3.new(root.Position.X - inside.pos.X, 0, root.Position.Z - inside.pos.Z)
 				h:MoveTo(root.Position + (away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)) * 20)
 			end
-			if e.dodgeSprint then setSprint(true) end
-			ast.noADS = e.dodgeSprint and true or nil
+			-- a walker can be out-walked while still aiming down sights; sprint only for skills and fast zombies
+			local wantSprint = e.dodgeSprint and (not inside.melee or inside.fast)
+			if wantSprint then setSprint(true) elseif dodge.sprint then setSprint(false) end
+			ast.noADS = wantSprint and true or nil
 		end
 		-- sniper lance about to fire (it locks the spot just before the shot): sidestep 10 studs across the line
 		if not inside then
@@ -1266,6 +1305,7 @@ ML:Toggle({Name = "⭐ ลงภารกิจแล้วทำทุกอย
 ML:Label({Text = "เปิดอันนี้อันเดียว = ยิง + รีโหลด + Q/E/G + เดินไปเป้าหมาย + กด F ที่เป้าหมาย\n+ หลบสกิลบอส + เปิดกล่องอัปเกรด + เลือกการ์ด + เก็บกล่อง/Supply + Replay\n(ทำงานเฉพาะในเซิร์ฟภารกิจ ปุ่มย่อยข้างล่างไม่ต้องเปิด)"})
 ML:Toggle({Name = "Auto เดินไปเป้าหมาย + กด F ที่เป้าหมาย", Default = e.objOn, Callback = function(v) e.objOn = v; sv() end}, "ZDZObj")
 ML:Toggle({Name = "Auto หลบสกิลบอส / กรด / วงระเบิด", Default = e.dodgeOn, Callback = function(v) e.dodgeOn = v; sv() end}, "ZDZDodge")
+ML:Toggle({Name = "└ ถอยหนีซอมบี้ที่เข้ามาตีระยะประชิด", Default = e.dodgeMelee ~= false, Callback = function(v) e.dodgeMelee = v; sv() end}, "ZDZDodgeMelee")
 ML:Toggle({Name = "└ วิ่ง (Sprint) ตอนหลบ", Default = e.dodgeSprint, Callback = function(v) e.dodgeSprint = v; sv() end}, "ZDZDodgeSprint")
 ML:Label({Text = "อ่านวงเตือนของเกมเอง (กระทืบ, คลื่นกระแทก, ลำแสง, บ่อกรด, ก้อนที่ตัวพ่นปามา)\nยืนอยู่ในวงเมื่อไหร่ เดินออกไปจุดที่ใกล้สุดที่ปลอดภัยและไม่มีกำแพงขวาง"})
 ML:Toggle({Name = "Auto เดินไล่ฝูงซอมบี้ (หมดแล้วกลับไปเป้าหมาย)", Default = e.chaseOn, Callback = function(v) e.chaseOn = v; sv() end}, "ZDZChase")
