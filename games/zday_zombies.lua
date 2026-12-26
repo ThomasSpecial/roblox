@@ -205,7 +205,7 @@ local recs = {}
 local function weaponRange()
 	local ok, w = pcall(WC.weapon)
 	if not ok or type(w) ~= "table" then return nil, nil end
-	return math.min(tonumber(w.Range) or 300, 300), w
+	return tonumber(w.Range) or 300, w
 end
 local function canShoot()
 	if not (CC and WC and ZR) then return false end
@@ -258,8 +258,30 @@ local function findSpreadFn()
 	pcall(scan, WC.update, 0)
 	return spreadFn
 end
-local function setADS(on)
-	if ast.ads == on then return end
+-- ADS = WeaponController's onInputBegan upvalue 10 (u119, set by the Aim bind). Set it directly: a simulated right
+-- click lands on whatever UI covers the screen center (this window) and the game ignores gameProcessed input.
+local adsFn
+local function findADS()
+	if adsFn then return adsFn end
+	for _, c in ipairs(getconnections and getconnections(game:GetService("UserInputService").InputBegan) or {}) do
+		local f = c.Function
+		if f and islclosure(f) and debug.info(f, "n") == "onInputBegan" then
+			local ok, v = pcall(debug.getupvalue, f, 10)
+			local ok3, b = pcall(debug.getupvalue, f, 3)
+			if ok and type(v) == "boolean" and ok3 and type(b) == "table" and b.word then adsFn = f break end
+		end
+	end
+	return adsFn
+end
+local function setADS(on, force)
+	if not on and not ast.ads then return end
+	local f = findADS()
+	if f then
+		if force or ast.ads ~= on or debug.getupvalue(f, 10) ~= on then pcall(debug.setupvalue, f, 10, on) end
+		ast.ads = on
+		return
+	end
+	if ast.ads == on and not force then return end
 	ast.ads = on
 	local vp = workspace.CurrentCamera.ViewportSize
 	pcall(AimVIM.SendMouseButtonEvent, AimVIM, vp.X * 0.5, vp.Y * 0.5, 1, on, game, 0)
@@ -299,7 +321,6 @@ local function aimStep()
 	end
 	local range = weaponRange()
 	if not range then releaseFire() return end
-	range = math.min(range, tonumber(e.shootRange) or 300)
 	local from = CC.aimCFrame.Position
 	local fx = workspace:FindFirstChild("ZY_Effects")
 	rayParams.FilterDescendantsInstances = {workspace.CurrentCamera, fx, char()}
@@ -347,21 +368,32 @@ local function aimStep()
 	ast.target, ast.dist = best.id, bestD
 	bestP = leadPoint(best, bestP, from)
 	local dir = (bestP - from).Unit
-	-- the server logs AIM: turn toward the target at a capped rate instead of snapping, and only pull the
-	-- trigger once the sights are within 5 degrees
+	-- CC.face sets the over-the-shoulder CAMERA angle, but bullets leave along CC.aimCFrame (from the character), so
+	-- the two differ by ~1 degree of parallax. Closed loop: read where the gun really points (aimCFrame, updated by
+	-- the camera each frame), add the yaw/pitch error onto the camera angles. Turn speed is capped (server logs AIM).
 	local look = CC.aimCFrame.LookVector
 	local ang = math.acos(math.clamp(look:Dot(dir), -1, 1))
 	local maxA = math.rad(tonumber(e.aimTurn) or 540) * math.clamp(ast.dt or 1 / 60, 0, 0.1)
-	if ang > maxA and ang > 1e-3 then dir = look:Lerp(dir, maxA / ang).Unit end
-	pcall(CC.face, dir, math.asin(math.clamp(dir.Y, -1, 1)))
+	local function yawOf(v) return math.atan2(-v.X, -v.Z) end
+	local function pitchOf(v) return math.asin(math.clamp(v.Y, -1, 1)) end
+	local dy = yawOf(dir) - yawOf(look)
+	dy = (dy + math.pi) % (2 * math.pi) - math.pi
+	local dp = pitchOf(dir) - pitchOf(look)
+	local k = (ang > maxA and ang > 1e-4) and (maxA / ang) or 1
+	local okA, cy, cp = pcall(CC.angles)
+	if not okA or type(cy) ~= "number" then cy, cp = yawOf(look), pitchOf(look) end
+	local ny = cy + dy * k
+	local np = math.clamp((cp or 0) + dp * k, -1.45, 1.45)
+	local camDir = Vector3.new(-math.sin(ny) * math.cos(np), math.sin(np), -math.cos(ny) * math.cos(np))
+	pcall(CC.face, camDir, np)
+	ast.aimErr = math.deg(ang)
 	setADS(not ast.noADS)
-	-- fire only when the sights sit on the target: the allowed error is the angle the head / body covers at this range
-	-- on target = this frame's turn reaches the aim point (face() sets it exactly), or the leftover error is smaller
-	-- than the angle the head / body covers at this range
+	-- fire only when the gun's real direction (last frame's aimCFrame) sits on the target: the allowed error is
+	-- the angle the head / body covers at this range
 	local scale = best.cfg and tonumber(best.cfg.Scale) or 1
 	local headShot = e.aimPart == "Head" and bestD <= 50
-	local hitR = (headShot and 1.0 or 1.6) * scale
-	local onTarget = ang <= maxA or ang <= math.max(math.atan(hitR / math.max(bestD, 1)), math.rad(0.6))
+	local hitR = (headShot and 0.9 or 1.5) * scale
+	local onTarget = ang <= math.max(math.atan(hitR / math.max(bestD, 1)), math.rad(0.3))
 	local fireOk = true
 	local sf = findSpreadFn()
 	if sf then
@@ -373,13 +405,12 @@ local function aimStep()
 				ast.wideSince = ast.wideSince or now
 				if now - ast.wideSince > 0.5 and (ast.adsRetry or 0) < now and not ast.noADS then
 					ast.adsRetry = now + 0.8
-					setADS(false)
-					setADS(true)
+					setADS(true, true)
 				end
 			else
 				ast.wideSince = nil
 			end
-			local tol = (headShot and 1.5 or 2.2) * scale
+			local tol = hitR
 			local scatter = math.tan(math.rad(sp)) * bestD
 			local now = os.clock()
 			if scatter <= tol or (ast.burstUntil or 0) > now then
@@ -393,7 +424,7 @@ local function aimStep()
 	end
 	WC.autoFire = onTarget and fireOk
 	ast.setFire = true
-	ast.status = ("ยิง %s ห่าง %d studs · กระจาย %.1f°"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD), ast.spread or 0)
+	ast.status = ("ยิง %s ห่าง %d studs · เล็งคลาด %.1f° · กระจาย %.1f°"):format(tostring(best.cfg and best.cfg.Name or best.kind or "ซอมบี้"), math.floor(bestD), ast.aimErr or 0, ast.spread or 0)
 end
 pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
 RunService:BindToRenderStep("ZDZ_Aim" .. G, Enum.RenderPriority.Camera.Value - 2, function(dt)
@@ -435,9 +466,22 @@ getgenv().__ZDZDBG.rlst = rlst
 
 local VIM = game:GetService("VirtualInputManager")
 local BindsC = req("Binds")
-local function pressAction(id)
+-- Binds.word gives display names ("SHIFT", "CTRL", "Q"); Enum.KeyCode["SHIFT"] throws, so map + pcall
+local WORD_KEY = {SHIFT = "LeftShift", ["LEFT SHIFT"] = "LeftShift", CTRL = "LeftControl", CONTROL = "LeftControl",
+	ALT = "LeftAlt", SPACE = "Space", TAB = "Tab", ENTER = "Return", CAPS = "CapsLock", ["CAPS LOCK"] = "CapsLock"}
+local function keyFor(id, fallback)
 	local word = BindsC and select(2, pcall(BindsC.word, id))
-	local kc = type(word) == "string" and Enum.KeyCode[word]
+	if type(word) == "string" then
+		local name = WORD_KEY[string.upper(word)] or word
+		local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+		if ok and kc then return kc end
+		ok, kc = pcall(function() return Enum.KeyCode[name:sub(1, 1) .. name:sub(2):lower()] end)
+		if ok and kc then return kc end
+	end
+	return fallback
+end
+local function pressAction(id)
+	local kc = keyFor(id)
 	if not kc then return false end
 	VIM:SendKeyEvent(true, kc, false, game)
 	task.wait(0.05)
@@ -656,46 +700,54 @@ end
 local function setSprint(on)
 	if dodge.sprint == on then return end
 	dodge.sprint = on
-	local word = BindsC and select(2, pcall(BindsC.word, "Sprint"))
-	local kc = type(word) == "string" and Enum.KeyCode[word]
+	local kc = keyFor("Sprint", Enum.KeyCode.LeftShift)
 	if kc then pcall(VIM.SendKeyEvent, VIM, on, kc, false, game) end
+end
+local function dodgeTick()
+	local h = hum()
+	local root = char() and char():FindFirstChild("HumanoidRootPart")
+	local was = dodge.active
+	dodge.active = false
+	if allOn("dodgeOn") and h and root and h.Health > 0 then
+		local ds = activeDangers()
+		local inside
+		for _, d in ipairs(ds) do
+			if flatDist(root.Position, d.pos) <= d.r + 2 and math.abs(root.Position.Y - d.pos.Y) <= d.r + 6 then inside = d break end
+		end
+		if inside then
+			dodge.active = true
+			if not was then dodge.n += 1; dodge.kind = tostring(inside.kind) end
+			local goal = workspace:GetAttribute("ZY_ObjectivePos")
+			local spot = (dodge.spot and safeSpot(dodge.spot, ds, 2)) and dodge.spot or pickEscape(root, ds, typeof(goal) == "Vector3" and goal or nil)
+			dodge.spot = spot
+			if spot then
+				h:MoveTo(spot)
+			else
+				local away = Vector3.new(root.Position.X - inside.pos.X, 0, root.Position.Z - inside.pos.Z)
+				h:MoveTo(root.Position + (away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)) * 20)
+			end
+			if e.dodgeSprint then setSprint(true) end
+			ast.noADS = e.dodgeSprint and true or nil
+		end
+	end
+	if not dodge.active then
+		ast.noADS = nil
+		dodge.spot = nil
+		if dodge.sprint then setSprint(false) end
+		if was then dodge.justEnded = true end
+	end
 end
 task.spawn(function()
 	while alive() do
-		local h = hum()
-		local root = char() and char():FindFirstChild("HumanoidRootPart")
-		local was = dodge.active
-		dodge.active = false
-		if allOn("dodgeOn") and h and root and h.Health > 0 then
-			local ds = activeDangers()
-			local inside
-			for _, d in ipairs(ds) do
-				if flatDist(root.Position, d.pos) <= d.r + 2 and math.abs(root.Position.Y - d.pos.Y) <= d.r + 6 then inside = d break end
-			end
-			if inside then
-				dodge.active = true
-				if not was then dodge.n += 1; dodge.kind = tostring(inside.kind) end
-				local goal = workspace:GetAttribute("ZY_ObjectivePos")
-				local spot = (dodge.spot and safeSpot(dodge.spot, ds, 2)) and dodge.spot or pickEscape(root, ds, typeof(goal) == "Vector3" and goal or nil)
-				dodge.spot = spot
-				if spot then
-					h:MoveTo(spot)
-				else
-					local away = Vector3.new(root.Position.X - inside.pos.X, 0, root.Position.Z - inside.pos.Z)
-					h:MoveTo(root.Position + (away.Magnitude > 0.1 and away.Unit or Vector3.new(1, 0, 0)) * 20)
-				end
-				if e.dodgeSprint then setSprint(true) end
-				ast.noADS = e.dodgeSprint and true or nil
-			end
-		end
-		if not dodge.active then
+		local ok, err = pcall(dodgeTick)
+		if not ok then
+			dodge.active, dodge.err = false, tostring(err)
 			ast.noADS = nil
-			dodge.spot = nil
-			if dodge.sprint then setSprint(false) end
-			if was then dodge.justEnded = true end
 		end
 		task.wait(0.05)
 	end
+	dodge.active = false
+	pcall(setSprint, false)
 end)
 
 local ost = {status = "ปิดอยู่", prompts = 0, caches = 0, path = nil, wp = 0, goal = nil, lastCalc = 0, lastProg = 0,
@@ -1053,7 +1105,6 @@ local SL = Tabs.Shoot:Section({Side = "Left"})
 SL:Header({Text = "Auto Shoot"})
 SL:Toggle({Name = "Auto Shoot (หันเล็งซอมบี้ใกล้สุด + ยิงเอง)", Default = e.shootOn, Callback = function(v) e.shootOn = v; sv() end}, "ZDZShoot")
 preset(SL, "เล็งที่", {"Head", "Body"}, function(v) return v == "Head" and "หัว (Headshot)" or "ลำตัว" end, e.aimPart, "ZDZAimPart", function(v) e.aimPart = v end)
-preset(SL, "ระยะสูงสุด (ไม่เกินระยะปืน)", {60, 100, 150, 200, 300}, function(v) return v .. " studs" end, e.shootRange, "ZDZRange", function(v) e.shootRange = v end)
 SL:Toggle({Name = "ยิงบอสด้วย", Default = e.shootBoss, Callback = function(v) e.shootBoss = v; sv() end}, "ZDZBoss")
 SL:Header({Text = "กระสุน & สกิล"})
 SL:Toggle({Name = "Auto Reload (แม็กหมดรีโหลดเอง)", Default = e.reloadOn, Callback = function(v) e.reloadOn = v; sv() end}, "ZDZReload")
@@ -1179,6 +1230,7 @@ pcall(function() (inMission and Tabs.Shoot or Tabs.Gym):Select() end)
 local function cleanup()
 	pcall(function() RunService:UnbindFromRenderStep("ZDZ_Aim" .. G) end)
 	releaseFire()
+	pcall(setSprint, false)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 end
 pcall(function()
