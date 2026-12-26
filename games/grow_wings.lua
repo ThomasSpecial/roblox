@@ -772,6 +772,59 @@ local function launchUp(toY)
 	vst.launch = ("%d studs / %.1f วิ"):format(peak - y0, os.clock() - t1)
 	return peak - y0 > 40
 end
+local ust = {status = "ปิดอยู่", buys = 0, molts = 0, ascends = 0, log = {}}
+-- Ascend = pay stamina + cash at the altar (7,700 studs); pets and bonuses stay. Pay only with 3.2B stamina to spare,
+-- so the high islands stay in reach, and only while no pet is worth a flight.
+local ASC_KEEP = 3.2e9
+local function ascendCost()
+	local lvl = math.floor(tonumber(attr("AscLevel")) or 0)
+	local nx = C.AscendNext(lvl)
+	if not nx then return nil, lvl, false end
+	local ready = (tonumber(attr("StaminaStat")) or 0) >= nx.Stamina + math.max(ASC_KEEP, C.Ascension.StaminaFloor or 0)
+		and (tonumber(attr("Money")) or 0) >= nx.Cash
+	return nx, lvl, ready
+end
+local function ascendTrip(onlyLevel)
+	local nx, lvl, ready = ascendCost()
+	if not nx or not ready or carryCount() > 0 or (onlyLevel and lvl + 1 ~= onlyLevel) then return false, "not ready" end
+	local altar = C.Ascension.AltarPos
+	local spot = Vector3.new(altar.X, altar.Y + 8, altar.Z)
+	local stops = route(startY(), spot.Y, nil, spot)
+	local _, left = skyClock()
+	if not stops or tripTime(startY(), spot.Y, stops) + 10 > left then return false, "no time" end
+	fire("Current", false)
+	ust.status = "บินไปแท่นบูชา"
+	vst.status = ust.status
+	launchUp(stops[1] and stops[1].pos.Y + 40 or spot.Y - 20)
+	local ok = true
+	for _, stop in ipairs(stops) do
+		ok = landOn(stop.pos, stop.wait > 0, stop.burst)
+		if not ok then break end
+	end
+	local done, why = false, "ไปไม่ถึงแท่น"
+	ok = ok and flyTo(function() return Vector3.new(spot.X, math.max(spot.Y, hrp().Position.Y), spot.Z) end, 4, nil, stops.burst)
+	if ok then
+		local h, t0 = hrp(), os.clock()
+		while h and h.Parent and os.clock() - t0 < 1 do h.AssemblyLinearVelocity = Vector3.zero Run.Heartbeat:Wait() end
+		nx, lvl, ready = ascendCost()
+		if nx and ready and (not onlyLevel or lvl + 1 == onlyLevel) then
+			local res, info = invoke("Ascend", "Ascend")
+			local tw = os.clock()
+			repeat task.wait(0.2) until (tonumber(attr("AscLevel")) or 0) > lvl or os.clock() - tw > 4
+			done = (tonumber(attr("AscLevel")) or 0) > lvl
+			why = done and "ok" or tostring(res) .. " " .. (type(info) == "table" and tostring(info.Reason or info.Error or "") or tostring(info))
+		else
+			why = "เงินหรือแรงไม่พอแล้ว"
+		end
+	end
+	if done then ust.ascends += 1 end
+	push(ust.log, done and ("Ascend → ระดับ %d"):format(lvl + 1) or "Ascend ไม่สำเร็จ: " .. why)
+	ust.status = done and "Ascend แล้ว" or why
+	vst.status = "บินกลับบ้าน"
+	flyTo(function() return HOME end, 2)
+	task.wait(1.5)
+	return done, why
+end
 local function rareTrip()
 	fire("Current", false)
 	local strikes0 = tonumber((snap().Stats or {}).Strikes) or 0
@@ -1094,7 +1147,6 @@ task.spawn(function()
 end)
 
 -- ------------------------------------------------------------------ upgrades / sky tree / molt / ascend
-local ust = {status = "ปิดอยู่", buys = 0, molts = 0, ascends = 0, log = {}}
 local function upgCost(name)
 	local ok, c = pcall(Util.UpgradeCost, name, tonumber(attr(UPG_ATTR[name] or "")) or 0)
 	return ok and tonumber(c) or nil
@@ -1203,18 +1255,15 @@ task.spawn(function()
 				end
 			end)
 		end
-		if e.ascOn and carryCount() == 0 then
-			pcall(function()
-				local lvl = math.floor(tonumber(attr("AscLevel")) or 0)
-				local nx = C.AscendNext(lvl)
-				local floor = (C.Ascension and C.Ascension.StaminaFloor) or 0
-				if nx and (tonumber(nx.Stamina) or 0) + floor <= (tonumber(attr("StaminaStat")) or 0)
-					and (tonumber(nx.Cash) or 0) <= (tonumber(attr("Money")) or 0) then
-					local ok = invoke("Ascend", "Ascend")
-					if ok then ust.ascends += 1; push(ust.log, ("Ascend → ระดับ %d"):format(lvl + 1)) end
-					task.wait(10)
-				end
-			end)
+		if e.ascOn and e.flyOn and carryCount() == 0 and os.clock() > (ust.ascRetry or 0) then
+			local _, _, ready = ascendCost()
+			if ready and not pickRare(startY(), nil) then
+				ust.ascRetry = os.clock() + 20
+				withBody("fly", function()
+					local done, why = ascendTrip()
+					if not done and why ~= "no time" and why ~= "not ready" then ust.ascRetry = os.clock() + 600 end
+				end)
+			end
 		end
 		task.wait(2)
 	end
@@ -1343,7 +1392,7 @@ preset(UL, "└ เก็บเงินไว้อย่างน้อย", {
 UL:Toggle({Name = "Auto Sky Tree (ซื้อช่องถูกสุดก่อน)", Default = false, Callback = function(v) e.treeOn = v; sv() end}, "GWSTree")
 UL:Header({Text = "Molt / Ascend"})
 UL:Toggle({Name = "Auto Molt (ใช้ขนนกโตขั้นถัดไป)", Default = false, Callback = function(v) e.moltOn = v; sv() end}, "GWSMolt")
-UL:Toggle({Name = "Auto Ascend (รีเซ็ตความคืบหน้า แลกโบนัส)", Default = false, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
+UL:Toggle({Name = "Auto Ascend (บินไปแท่นบูชา จ่ายแรง+เงิน เหลือแรงไว้ 3.2B เพ็ทอยู่ครบ ต้องเปิดโหมดบิน)", Default = false, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
 UL:Label({Text = "ทั้งหน้านี้ใช้เงิน/ขนนก หรือรีเซ็ต เลยปิดเองทุกครั้งที่โหลดสคริปต์"})
 local UR = Tabs.Grow:Section({Side = "Right"})
 UR:Header({Text = "สถานะ"})
@@ -1424,7 +1473,7 @@ task.spawn(function()
 	end
 end)
 
-getgenv().__GWSd = {rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
+getgenv().__GWSd = {ascendCost = ascendCost, ascendOnce = function(level) return withBody("fly", function() return table.pack(ascendTrip(level)) end) end, startY = startY, rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
 restoreCaps()
 pcall(function() Tabs.Farm:Select() end)
 pcall(function()
