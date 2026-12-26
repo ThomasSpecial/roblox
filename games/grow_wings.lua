@@ -71,7 +71,7 @@ local e = {}
 pcall(function() if isfile and isfile(SF) then local t = HS:JSONDecode(readfile(SF)); if type(t) == "table" then e = t end end end)
 for k, v in pairs(DEFAULTS) do if e[k] == nil then e[k] = v end end
 if e.farmMaxY == 7000 then e.farmMaxY = 0 end -- old default; 0 = no limit
-e.upgOn, e.moltOn, e.ascOn, e.treeOn = false, false, false, false -- spend cash / feathers or reset progress: never resume on load
+e.upgOn, e.moltOn, e.treeOn = false, false, false -- spend cash / feathers: never resume on load (Auto Ascend does: it waits for the worth-it point)
 getgenv().__GWSe = e
 local function sv()
 	pcall(function()
@@ -1426,8 +1426,8 @@ preset(UL, "└ เก็บเงินไว้อย่างน้อย", {
 UL:Toggle({Name = "Auto Sky Tree (ซื้อช่องถูกสุดก่อน)", Default = false, Callback = function(v) e.treeOn = v; sv() end}, "GWSTree")
 UL:Header({Text = "Molt / Ascend"})
 UL:Toggle({Name = "Auto Molt (ใช้ขนนกโตขั้นถัดไป)", Default = false, Callback = function(v) e.moltOn = v; sv() end}, "GWSMolt")
-UL:Toggle({Name = "Auto Ascend (บินไปแท่นบูชา จ่ายแรง+เงิน เฉพาะตอนคุ้ม เพ็ทอยู่ครบ ต้องเปิดโหมดบิน)", Default = false, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
-UL:Label({Text = "ทั้งหน้านี้ใช้เงิน/ขนนก หรือรีเซ็ต เลยปิดเองทุกครั้งที่โหลดสคริปต์"})
+UL:Toggle({Name = "Auto Ascend (บินไปแท่นบูชา จ่ายแรง+เงิน เฉพาะตอนคุ้ม เพ็ทอยู่ครบ ต้องเปิดโหมดบิน · จำค่าไว้)", Default = e.ascOn, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
+UL:Label({Text = "หน้านี้ใช้เงิน/ขนนก เลยปิดเองทุกครั้งที่โหลดสคริปต์ (ยกเว้น Auto Ascend)"})
 local UR = Tabs.Grow:Section({Side = "Right"})
 UR:Header({Text = "สถานะ"})
 local growLbl = UR:Label({Text = "-"})
