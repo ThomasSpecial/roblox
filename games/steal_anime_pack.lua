@@ -60,6 +60,7 @@ local DEFAULTS = {on = false, chars = {}, allPlaced = false, targets = {}, orBet
 	sumOn = false, sumBanner = "Starfall", sumTier = "Normal", sumBatch = 0, sumPaid = false, sumUnits = {},
 	sumRarity = "", sumFeatWait = false, sumFeat = {}, sumKeep = 0, sumMax = 0,
 	keepAuto = false, keepReplay = false, keepAfk = false, keepUlt = false, autoRebirth = false, noShake = false,
+	autoSkip = false, fastReplay = false,
 	alertOn = false, alertLuck = 1000000, alertRars = {}, alertNames = {}, alertSound = true, alertEsp = true,
 	batOn = false, batWhere = "any", batSkipFriends = true,
 	luckOn = false, luckKeepPct = 50, luckMaxLevel = 0}
@@ -598,6 +599,8 @@ end
 local function keepAttr(flag, attr, remoteName, label)
 	if not e[flag] then return end
 	if plr:GetAttribute(attr) == true then return end
+	-- outside a dungeon the attribute does not exist: nothing to keep on (was firing the remote every 4 s in the lobby)
+	if plr:GetAttribute(attr) == nil and not plr.PlayerGui:FindFirstChild("DungeonHud") then return end
 	if os.clock() - (dst.last[attr] or 0) < 4 then return end
 	dst.last[attr] = os.clock()
 	pcall(function() Remotes.Get("Towers", remoteName):Fire(true) end)
@@ -630,6 +633,79 @@ task.spawn(function()
 			end
 		end)
 		task.wait(1)
+	end
+end)
+
+-- Instant Skip / Replay. Every cinematic in this game (UpdateCinematic, AdminAbuseCinematic, the Christmas intro)
+-- puts its SKIP button on a "BarBottom" bar and listens on Skip.Activated; the join loading screen has its own
+-- GameLoadingScreen.Loading.Skip (hidden for the first 5 s). Firing those Activated connections is the same as the
+-- click, so the button does not have to be visible yet. Only these named spots: other "Skip" buttons in this game
+-- (treadmill skip, growth skip) are Robux / item purchases. Replay: the end panel DungeonHud.Defeat holds
+-- Replay / Next / Leave (UI.Helpers.PadNav); any Dungeon/Raid/Tower screen with a shown "Replay" button counts.
+local qst = {skips = 0, replays = 0, lastReplay = 0, cand = setmetatable({}, {__mode = "k"})}
+getgenv().__SAPDBG.qst = qst
+local function shown(g)
+	local o = g
+	while o and o ~= plr.PlayerGui do
+		if o:IsA("GuiObject") and not o.Visible then return false end
+		if o:IsA("LayerCollector") and not o.Enabled then return false end
+		o = o.Parent
+	end
+	return o == plr.PlayerGui
+end
+local function isSkipBtn(d)
+	if not (d:IsA("GuiButton") and d.Name == "Skip") then return false end
+	if d.Parent and d.Parent.Name == "BarBottom" then return true end
+	local l = d.Parent and d.Parent.Parent
+	return d.Parent and d.Parent.Name == "Loading" and l and l.Name == "GameLoadingScreen"
+end
+local function isReplayBtn(d)
+	if not (d:IsA("GuiButton") and d.Name == "Replay") then return false end
+	local sg = d:FindFirstAncestorWhichIsA("LayerCollector")
+	local n = sg and sg.Name:lower() or ""
+	return n:find("dungeon") or n:find("raid") or n:find("tower")
+end
+local function fireBtn(b)
+	local n = 0
+	pcall(function() for _, c in ipairs(getconnections(b.Activated)) do c:Fire(); n += 1 end end)
+	if n == 0 then pcall(function() for _, c in ipairs(getconnections(b.MouseButton1Click)) do c:Fire(); n += 1 end end) end
+	return n
+end
+local function watchGui(d)
+	if isSkipBtn(d) then qst.cand[d] = {kind = "skip", at = 0}
+	elseif isReplayBtn(d) then qst.cand[d] = {kind = "replay", at = 0} end
+end
+pcall(function()
+	for _, d in ipairs(plr.PlayerGui:GetDescendants()) do watchGui(d) end
+	local qConn
+	qConn = plr.PlayerGui.DescendantAdded:Connect(function(d)
+		if not alive() then qConn:Disconnect() return end
+		watchGui(d)
+	end)
+end)
+task.spawn(function()
+	while alive() do
+		if e.autoSkip or e.fastReplay then
+			local now = os.clock()
+			for b, st in pairs(qst.cand) do
+				if not b.Parent then qst.cand[b] = nil
+				elseif st.kind == "skip" and e.autoSkip then
+					-- fire once the game has hooked the button; again only if it is still up 3 s later
+					if now - st.at > 3 and b.Parent and shown(b.Parent) and (st.at == 0 or b.Visible) and fireBtn(b) > 0 then
+						st.at = now
+						qst.skips += 1
+						dLog("กด SKIP ให้ (" .. (b.Parent and b.Parent.Name or "?") .. ")")
+					end
+				elseif st.kind == "replay" and e.fastReplay and now - qst.lastReplay > 2 and shown(b) then
+					if fireBtn(b) > 0 then
+						qst.lastReplay = now
+						qst.replays += 1
+						dLog("กด REPLAY ให้ทันที")
+					end
+				end
+			end
+		end
+		task.wait(0.05)
 	end
 end)
 
@@ -1574,6 +1650,11 @@ DL:Toggle({Name = "AUTO REPLAY", Default = e.keepReplay, Callback = function(v) 
 DL:Toggle({Name = "AFK", Default = e.keepAfk, Callback = function(v) e.keepAfk = v; sv() end}, "SAPKeepAfk")
 DL:Toggle({Name = "AUTO ULT", Default = e.keepUlt, Callback = function(v) e.keepUlt = v; sv() end}, "SAPKeepUlt")
 DL:Label({Text = "เช็กทุก 1 วิ เจออันไหน OFF กดเปิดให้แบบเดียวกับกดปุ่มเอง\nใช้ในดัน (ปุ่ม AUTO อยู่ในหน้าดันเท่านั้น)"})
+DL:Header({Text = "ทันที"})
+DL:Toggle({Name = "Auto Skip (คัตซีน + หน้าโหลดเกม)", Default = e.autoSkip, Callback = function(v) e.autoSkip = v; sv() end}, "SAPAutoSkip")
+DL:Toggle({Name = "Auto Replay ทันที (กด Replay ตอนจบดันไม่รอนับถอยหลัง)", Default = e.fastReplay,
+	Callback = function(v) e.fastReplay = v; sv() end}, "SAPFastReplay")
+DL:Label({Text = "Skip: กดปุ่ม SKIP ของคัตซีนเกมให้ทันทีที่มันโผล่ (ไม่ต้องรอ 5 วิ)\nไม่แตะปุ่ม Skip ที่เป็นของซื้อ (Robux / ไอเทม)\nReplay: เช็กทุก 0.05 วิ หน้าจบดันขึ้นปุ๊บกด Replay ปั๊บ"})
 DL:Header({Text = "จอนิ่ง"})
 DL:Toggle({Name = "ปิดจอสั่น (Camera Shake ของเกม)", Default = e.noShake, Callback = function(v)
 	e.noShake = v
@@ -1617,6 +1698,8 @@ local function dunText()
 		("Camera Shake ของเกม: %s · No Cutscenes: %s"):format(
 			SettingsUtils and (SettingsUtils.Get("CameraShake") == false and "ปิด" or "เปิด") or "-",
 			SettingsUtils and (SettingsUtils.Get("DungeonNoCutscenes") == true and "เปิด" or "ปิด") or "-"),
+		("Auto Skip: %s (กดไป %d) · Auto Replay ทันที: %s (กดไป %d)"):format(e.autoSkip and "เปิด" or "ปิด", qst.skips,
+			e.fastReplay and "เปิด" or "ปิด", qst.replays),
 		dst.rebirthStatus,
 		("Auto Rebirth: %s · Rebirth ไป %d ครั้งรอบนี้"):format(e.autoRebirth and "เปิด" or "ปิด", dst.rebirths),
 		luckText(),
