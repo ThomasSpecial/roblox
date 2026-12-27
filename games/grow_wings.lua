@@ -523,8 +523,21 @@ local function climbCost(y0, y1)
 	return math.max(0, at(y1) - at(y0))
 end
 local islands = nil
+-- bought Sky Tree nodes that change how a trip should be flown
+local perk = {}
+function perk.has(stat) return (tonumber(attr("T_" .. stat)) or 0) > 0 end
+-- bar share to keep while carrying: Gravity Grip = pets stay even when the bar runs out, so far less is needed
+function perk.guard(normal, grip) return perk.has("GravityGrip") and grip or normal end
+-- seconds for a full refill on an island (Soft Landing / Star Rest / Updraft Heart)
+function perk.refill() return 3.5 / (1 + (tonumber(attr("T_StaminaRecover")) or 0)) / (perk.has("UpdraftHeart") and 2 or 1) end
 -- flying sideways costs too, and in thin air it empties the bar in seconds
 local function flatCost(dist, y)
+	-- Slipstream: cheaper after 3 s of fast flight (a carried pet can slow us under the speed it asks for)
+	local slip = tonumber(attr("T_Slipstream")) or 0
+	if slip > 0 and carryCount() == 0 then
+		local lead = C.Flight.Speed * (tonumber(wing().Speed) or 1) * 0.9 * ((C.SkyTree and tonumber(C.SkyTree.SlipSeconds) or 3) + 1)
+		if dist > lead then dist = lead + (dist - lead) * (1 - slip) end
+	end
 	return dist * C.ThinAirAt(math.max(0, y)) * C.Stamina.HorizontalCostPerStud * (tonumber(wing().CostMult) or 1)
 		* (1 - (tonumber(attr("T_CostForward")) or 0)) * (1 - (tonumber(attr("T_CostAll")) or 0)) * 1.1
 end
@@ -678,7 +691,9 @@ local function ladder(y0, origin, onIsle, mx, floor, slow)
 						local bar, a, b, T, h = flyLeg(L.y, isle.Y + 50, math.max(0, L.r1 - w[1]), math.max(0, L.r2 - w[1]), mx, side, floor, slow)
 						if bar then
 							-- the rest itself: descent to the ground of the island + refill (3 s for a full bar)
-							local rest = 3 + (1 - bar) * 3.5
+							local rest = 3 + (1 - bar) * perk.refill()
+							local rush = tonumber(attr("T_AbilityRush")) or 0 -- landing takes seconds off the cooldown
+							if a <= b then a -= rush else b -= rush end
 							new[#new + 1] = {t = L.t + w[1] + T + rest, r1 = math.max(0, a - rest), r2 = math.max(0, b - rest),
 								y = isle.Y, pos = isle, isle = true, from = L, wait = w[2], burst = h}
 						end
@@ -709,7 +724,7 @@ local function route(y0, y1, bar, at, origin, maxT)
 	local _, mx = stamina()
 	mx = bar or mx
 	local holding = carryCount() > 0
-	local floor, slow = holding and 0.27 or 0.1, 1
+	local floor, slow = holding and perk.guard(0.27, 0.15) or 0.1, 1
 	if holding then
 		local cs = tonumber(attr("CarryScale")) or 1
 		local okC, m = pcall(C.CarrySpeedMult, cs)
@@ -722,7 +737,7 @@ local function route(y0, y1, bar, at, origin, maxT)
 			if L.y < y1 + 40 or L.from == nil then
 				local side = (at and flatCost(flat(at, L.pos), L.y + 60) or 0) + flatCost(80, y1)
 				for _, w in ipairs(waits(L.r1, L.r2, L.isle)) do
-					local left, _, _, T, h = flyLeg(L.y, y1, math.max(0, L.r1 - w[1]), math.max(0, L.r2 - w[1]), mx, side, math.max(floor, 0.22), slow)
+					local left, _, _, T, h = flyLeg(L.y, y1, math.max(0, L.r1 - w[1]), math.max(0, L.r2 - w[1]), mx, side, math.max(floor, perk.guard(0.22, 0.15)), slow)
 					if left then
 						local t = L.t + w[1] + T + (at and flat(at, L.pos) / (speeds()) * 0.5 or 0)
 						local score = t + 80 * (1 - left)
@@ -779,7 +794,7 @@ function flyTo(goal, near, step, burst)
 		local holding = carryCount() > 0
 		if pos.Y > 4600 and g.Y - pos.Y > -300 then
 			local st, mx = stamina()
-			if st < mx * (holding and 0.25 or 0.06) then
+			if st < mx * (holding and perk.guard(0.25, 0.1) or 0.06) then
 				if surge() and abilityLeft() <= 0 then useAbility() else vst.saved = os.clock() return false end
 			end
 		end
@@ -874,7 +889,7 @@ local function pickRare(fromY, bar, isle)
 					local lvl = p.Y < fromY - 300 and p.Y + 300 or math.max(fromY, p.Y) -- lower targets: dive first, cross down there
 					local need = climbCost(fromY, p.Y) * 1.2
 						+ (h and flatCost(Vector3.new(p.X - h.Position.X, 0, p.Z - h.Position.Z).Magnitude + 60, lvl) or math.huge) * 1.2
-					stops = bar - need >= mx * 0.35 and {} or nil
+					stops = bar - need >= mx * perk.guard(0.35, 0.18) and {} or nil
 				else
 					local lim, extra = nil, math.max(0, 65 - (os.clock() - lastWarp))
 					if isle then -- on from a rest stop with pets in hand: they add drain, and the bar must stay above the guard
@@ -902,7 +917,7 @@ local function pickNext()
 	for _, isle in ipairs(islandList()) do
 		if isle.Y < h.Position.Y + 5 and isle.Y > 4200 and (not rest or isle.Y > rest.Y + 40
 			or (math.abs(isle.Y - rest.Y) <= 40 and (isle - h.Position).Magnitude < (rest - h.Position).Magnitude)) then
-			if st - flatCost(Vector3.new(isle.X - h.Position.X, 0, isle.Z - h.Position.Z).Magnitude + 40, isle.Y + 300) * 1.3 >= mx * 0.3 then rest = isle end
+			if st - flatCost(Vector3.new(isle.X - h.Position.X, 0, isle.Z - h.Position.Z).Magnitude + 40, isle.Y + 300) * 1.3 >= mx * perk.guard(0.3, 0.15) then rest = isle end
 		end
 	end
 	if rest then
@@ -1073,7 +1088,7 @@ local function rareTrip()
 	-- fly back down (no warp) and land at home
 	vst.status = "บินกลับบ้าน"
 	local t0, h = os.clock(), hrp()
-	local had, slipped = carryCount(), exhausted()
+	local had, slipped = carryCount(), exhausted() and not perk.has("GravityGrip")
 	if h and e.flyOn then flyTo(function() return HOME end, 2) end
 	h = hrp()
 	while alive() and h and h.Parent and carryCount() > 0 and os.clock() - t0 < 300 do
@@ -1081,7 +1096,7 @@ local function rareTrip()
 		if h.Position.Y < GROUND + 12 then break end
 		task.wait(0.2)
 	end
-	if exhausted() then slipped = true end
+	if exhausted() and not perk.has("GravityGrip") then slipped = true end
 	if gotNow > 0 and (slipped or had < gotNow) then
 		vst.lost = (vst.lost or 0) + math.max(1, gotNow - had)
 		push(vst.log, ("⚠ แรงหมด เพ็ทหลุดมือ %d ตัว"):format(math.max(1, gotNow - had)))
@@ -1370,23 +1385,80 @@ task.spawn(function()
 		end
 	end
 end)
--- Sky Tree: cheapest node that is reachable, unlocked and not one of the three spine upgrades above
+-- Sky Tree: best value first. A node's gain is the relative improvement it gives (5% climb cost on top of 25% = 6.7%),
+-- weighted by how much this script gets out of that stat; a node behind others is judged with the whole path to it.
 local tst = {status = "ปิดอยู่", buys = 0}
+function tst.gain(node)
+	local v, have = tonumber(node.Value) or 0, tonumber(attr("T_" .. tostring(node.Stat))) or 0
+	local st = node.Stat
+	if st == "Carry" then return math.log((carryCap() + v) / carryCap()) end
+	if st == "CostAll" or st == "CostClimb" or st == "CostForward" or st == "CostGlide" then
+		local w = ({CostAll = 1.1, CostClimb = 1, CostForward = 0.15, CostGlide = 0.05})[st]
+		return w * math.log(math.max(0.05, 1 - have) / math.max(0.05, 1 - have - v))
+	end
+	if st == "GravityGrip" or st == "Echo" then return 0.4 end
+	if st == "SecondWind" or st == "UpdraftHeart" or st == "Homing" then return 0.12 end
+	local w = ({Income = 1, CurrentPower = 0.6, Luck = 0.6, MutMagnet = 0.3, AbilityCD = 0.5, FeatherValue = 0.2, FeatherRate = 0.2,
+		SkyFeather = 0.03, StaminaRecover = 0.05, OfflinePct = 0.1, NightShift = 0.2, GoldenFeathers = 0.2, GoldenPen = 0.3})[st]
+	if w then return w * math.log((1 + have + v) / (1 + have)) end
+	return 0.01 -- PvP, sight and other comfort nodes: last
+end
+-- returns the node to buy now, its price, and the node it is on the way to
 local function treeNext()
 	local T = C.SkyTree
 	if not T then return nil end
 	local own, up = {}, {}
 	for m in string.gmatch(attr("TreeOwned") or "", "[^,]+") do own[m] = true end
 	for n, a in pairs(UPG_ATTR) do up[n] = tonumber(attr(a)) or 0 end
-	local best, cost
+	local bestY = tonumber(attr("BestY")) or 0
+	local function price(node) return tonumber(T.Price(node, T.CreepFor(node, own))) end
+	-- unowned nodes from here to the target, first one to buy first; nil = blocked (spine upgrade, zone lock, hidden)
+	local function path(node, out, depth)
+		if T.Owns(node, own, up) then return out end
+		if depth > 12 or node.Kind == "Spine" or C.NodeHidden(node) or C.NodeLockZone(node, bestY) or not price(node) then return nil end
+		if not T.CanReach(node, own, up) then
+			for _, id in ipairs(node.Needs) do
+				local sub = T.Nodes[id] and path(T.Nodes[id], node.AnyNeed and table.clone(out) or out, depth + 1)
+				if node.AnyNeed then
+					if sub then out = sub break end
+				elseif not sub then
+					return nil
+				end
+			end
+		end
+		out[#out + 1] = node
+		return out
+	end
+	local best, goal, score
 	for _, node in ipairs(T.List) do
-		if node.Kind ~= "Start" and node.Kind ~= "Spine" and not T.Owns(node, own, up) and T.CanReach(node, own, up)
-			and not C.NodeHidden(node) and not C.NodeLockZone(node, tonumber(attr("BestY")) or 0) then
-			local p = T.Price(node, T.CreepFor(node, own))
-			if p and (not cost or p < cost) then best, cost = node, p end
+		if node.Kind ~= "Start" and node.Kind ~= "Spine" and not T.Owns(node, own, up) then
+			local way = path(node, {}, 0)
+			if way and #way > 0 then
+				local g, c = 0, 0
+				for _, n in ipairs(way) do g += tst.gain(n); c += price(n) end
+				if c > 0 and (not score or g / c > score) then best, goal, score = way[1], node, g / c end
+			end
 		end
 	end
-	return best, cost
+	return best, best and price(best), goal
+end
+-- money left alone: the user's own floor, plus the Ascend fee once the stamina for it is nearly there
+function tst.keep()
+	local keep = tonumber(e.upgKeep) or 0
+	if e.ascOn then
+		local nx = ascendCost()
+		if nx and (tonumber(attr("StaminaStat")) or 0) >= ascendTarget(nx) * 0.85 then keep = math.max(keep, tonumber(nx.Cash) or 0) end
+	end
+	return keep
+end
+function tst.advice()
+	if tst.advAt and os.clock() - tst.advAt < 5 then return tst.adv end
+	tst.advAt = os.clock()
+	local ok, node, cost, goal = pcall(treeNext)
+	if not ok or not node then tst.adv = ok and "ซื้อครบแล้ว/ติดล็อก" or "คำนวณไม่ได้" return tst.adv end
+	tst.adv = ("%s ($%s)%s%s"):format(tostring(node.Name), short(cost), goal ~= node and " → เพื่อไปถึง " .. tostring(goal.Name) or "",
+		(tonumber(attr("Money")) or 0) - cost >= tst.keep() and " · เงินพอแล้ว" or "")
+	return tst.adv
 end
 task.spawn(function()
 	while alive() do
@@ -1396,12 +1468,13 @@ task.spawn(function()
 				tst.status = "error: " .. tostring(node)
 			elseif not node then
 				tst.status = "ไม่มีช่องที่ซื้อได้ตอนนี้"
-			elseif (tonumber(attr("Money")) or 0) - cost < (tonumber(e.upgKeep) or 0) then
+			elseif (tonumber(attr("Money")) or 0) - cost < tst.keep() then
 				tst.status = ("รอเงิน $%s ซื้อ %s"):format(short(cost), tostring(node.Name or node.Id))
 			else
 				local ok, why = invoke("SkyTree", "Buy", node.Id)
 				if ok then
 					tst.buys += 1
+					tst.advAt = nil
 					push(ust.log, ("Sky Tree: %s ($%s)"):format(tostring(node.Name or node.Id), short(cost)))
 				else
 					tst.status = "ซื้อไม่ได้: " .. tostring(why)
@@ -1579,7 +1652,7 @@ UL:Dropdown({Name = "└ อัปอะไรบ้าง", Multi = true, Requi
 	e.upgList = out; sv()
 end}, "GWSUpgList")
 preset(UL, "└ เก็บเงินไว้อย่างน้อย", {0, 1e6, 1e9, 1e12}, function(v) return v == 0 and "ไม่เก็บ" or ("$" .. short(v)) end, tonumber(e.upgKeep) or 0, "GWSUpgKeep", function(v) e.upgKeep = v end)
-UL:Toggle({Name = "Auto Sky Tree (ซื้อช่องถูกสุดก่อน)", Default = false, Callback = function(v) e.treeOn = v; sv() end}, "GWSTree")
+UL:Toggle({Name = "Auto Sky Tree (ซื้อช่องที่คุ้มสุดก่อน)", Default = false, Callback = function(v) e.treeOn = v; sv() end}, "GWSTree")
 UL:Header({Text = "Molt / Ascend"})
 UL:Toggle({Name = "Auto Molt (ใช้ขนนกโตขั้นถัดไป)", Default = false, Callback = function(v) e.moltOn = v; sv() end}, "GWSMolt")
 UL:Toggle({Name = "Auto Ascend (บินไปแท่นบูชา จ่ายแรง+เงิน เฉพาะตอนคุ้ม เพ็ทอยู่ครบ ต้องเปิดโหมดบิน · จำค่าไว้)", Default = e.ascOn, Callback = function(v) e.ascOn = v; sv() end}, "GWSAsc")
@@ -1704,6 +1777,7 @@ local function growText()
 	local out = {
 		"อัปเกรด: " .. ust.status,
 		("Sky Tree: %s · ซื้อไป %d"):format(tst.status, tst.buys),
+		"└ ช่องคุ้มสุดตอนนี้: " .. tst.advice(),
 		table.concat(parts, "\n"),
 		("ขั้น %d · Molt ถัดไปใช้ขนนก %s · Ascend ระดับ %s"):format(stage, nextCost, tostring(attr("AscLevel") or 0)),
 		("ซื้อไป %d · Molt %d · Ascend %d"):format(ust.buys, ust.molts, ust.ascends),
@@ -1732,7 +1806,7 @@ task.spawn(function()
 	end
 end)
 
-getgenv().__GWSd = {ladder = ladder, ride = ride, riding = riding, rebirthText = rebirthText, ascendCost = ascendCost, ascendOnce = function(level) return withBody("fly", function() return table.pack(ascendTrip(level)) end) end, startY = startY, rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, pickNext = pickNext, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
+getgenv().__GWSd = {perk = perk, tst = tst, treeNext = treeNext, flatCost = flatCost, ladder = ladder, ride = ride, riding = riding, rebirthText = rebirthText, ascendCost = ascendCost, ascendOnce = function(level) return withBody("fly", function() return table.pack(ascendTrip(level)) end) end, startY = startY, rst = rst, needFor = needFor, route = route, charges = charges, bestLeg = bestLeg, nextGoal = nextGoal, vst = vst, pickRare = pickRare, pickNext = pickNext, weakestPen = weakestPen, pst = pst, fst = fst, kst = kst, cst = cst, xst = xst, ust = ust, tst = tst, pen = penState, treeNext = treeNext}
 restoreCaps()
 pcall(function() Tabs.Farm:Select() end)
 pcall(function()
