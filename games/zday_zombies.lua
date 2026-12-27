@@ -68,7 +68,7 @@ workspace:GetAttributeChangedSignal("ZY_RaidStage"):Connect(refreshWhere)
 -- ------------------------------------------------------------------ settings
 local SF = ("ZDayZombies/state_%d.json"):format(plr.UserId)
 local DEFAULTS = {
-	gymClick = false, gymRebirth = false, gymShake = false,
+	gymClick = false, gymRebirth = false, gymShake = false, gymRush = false,
 	shootOn = false, aimPart = "Head", shootRange = 300, shootBoss = true,
 	reloadOn = false, reloadEarly = false, useQ = false, useE = false, useG = false,
 	pickOn = false, replayOn = false, continueOn = false, presentOn = false, supplyOn = false,
@@ -228,6 +228,47 @@ task.spawn(function()
 			end)
 		end
 		task.wait(2)
+	end
+end)
+
+-- STRENGTH RUSH: +10x strength for 10 minutes, free once an hour for members of the game's group. "ClaimRush" is
+-- the free claim only (the paid one goes through a Robux prompt this script never opens). Claimed while curling, so
+-- the ten minutes are never spent standing around.
+local RobuxCfg = nil
+pcall(function() RobuxCfg = require(Config.Robux) end)
+local function rushState()
+	if not (RobuxCfg and RobuxCfg.rushLeft and RobuxCfg.freeIn) then return nil end
+	local okO, on = pcall(RobuxCfg.rushOn)
+	if okO and not on then return nil end
+	local okL, left = pcall(RobuxCfg.rushLeft, plr)
+	local okF, wait = pcall(RobuxCfg.freeIn, plr)
+	if not (okL and okF) then return nil end
+	return tonumber(left) or 0, tonumber(wait) or 0
+end
+local function rushText()
+	local left, wait = rushState()
+	if not left then return "ไม่เปิดในเซิร์ฟนี้" end
+	if left > 0 then return ("กำลังทำงาน เหลือ %d:%02d"):format(left // 60, left % 60) end
+	if wait > 0 then return ("รับฟรีได้ในอีก %d:%02d"):format(wait // 60, wait % 60) end
+	if attr("InGroup") == false then return "ต้องเข้ากลุ่มของเกมก่อนถึงรับได้" end
+	return curling() and "พร้อมรับ" or "พร้อมรับ (รอเริ่มยกเวท)"
+end
+task.spawn(function()
+	while alive() do
+		if e.gymRush and curling() and attr("InGroup") ~= false then
+			local left, wait = rushState()
+			if left and left <= 0 and wait <= 0 and os.clock() - (gst.rushAt or -99) > 30 then
+				gst.rushAt = os.clock()
+				fire("Robux", "ClaimRush")
+				local t0 = os.clock()
+				while alive() and (rushState() or 0) <= 0 and os.clock() - t0 < 5 do task.wait(0.1) end
+				if (rushState() or 0) > 0 then
+					gst.rushes = (gst.rushes or 0) + 1
+					push(gst.log, "รับ Strength Rush +10x แล้ว")
+				end
+			end
+		end
+		task.wait(1)
 	end
 end)
 
@@ -988,6 +1029,7 @@ end)
 local ost = {status = "ปิดอยู่", prompts = 0, caches = 0, path = nil, wp = 0, goal = nil, lastCalc = 0, lastProg = 0,
 	bestD = math.huge, log = {}}
 getgenv().__ZDZDBG.ost = ost
+getgenv().__ZDZDBG.rushText = rushText
 -- local note of big hits and the zombie events just before them (debug handle only, nothing leaves the game)
 local hitLog, evRing = {}, {}
 getgenv().__ZDZDBG.hitLog = hitLog
@@ -1410,6 +1452,7 @@ GL:Header({Text = "ฝึก Strength (1 Strength = ดาเมจ +1%)"})
 GL:Toggle({Name = "Auto Click ฝึก (แทน Auto Clicker 149 R$)", Default = e.gymClick, Callback = function(v) e.gymClick = v; sv() end}, "ZDZGymClick")
 GL:Toggle({Name = "Auto Rebirth เมื่อถึงเลเวล (แทน 199 R$)", Default = e.gymRebirth, Callback = function(v) e.gymRebirth = v; sv() end}, "ZDZGymReb")
 GL:Toggle({Name = "Auto ดื่ม Protein / Energy Shake ตอนฝึก (ใช้ของ)", Default = e.gymShake, Callback = function(v) e.gymShake = v; sv() end}, "ZDZGymShake")
+GL:Toggle({Name = "Auto รับ Strength Rush +10x ฟรีทุกชั่วโมง (ตอนฝึก)", Default = e.gymRush, Callback = function(v) e.gymRush = v; sv() end}, "ZDZGymRush")
 GL:Label({Text = "ต้องยืนบนที่ยกเวทเอง (ขึ้น CLICK TO TRAIN FASTER!)\nกด " .. tostring(StrengthCfg.Clicks or 6) .. " ครั้ง/วิ เท่าที่เกมรับได้\nRebirth รีเซ็ต Strength แต่ได้ +3 Skill Point และฝึกได้ไวขึ้น"})
 local GR = Tabs.Gym:Section({Side = "Right"})
 GR:Header({Text = "สถานะ"})
@@ -1548,7 +1591,7 @@ local function rewardText()
 end
 task.spawn(function()
 	while alive() do
-		pcall(function() setText(gymLbl, gymText()) end)
+		pcall(function() setText(gymLbl, gymText() .. "\nStrength Rush: " .. rushText()) end)
 		pcall(function() setText(shootLbl, shootText()) end)
 		pcall(function() setText(missionLbl, missionText()) end)
 		pcall(function() setText(rewardLbl, rewardText()) end)
