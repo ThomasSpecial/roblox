@@ -946,7 +946,7 @@ local function nextGoal()
 	return dream.text
 end
 -- the home trampoline throws you LaunchHeight studs up for free (3,004 in ~9 s at level 8, flying takes ~58 s)
-local function launchUp(toY)
+local function launchOnce(toY)
 	local h = hrp()
 	if not h or not FlightMod or type(FlightMod.Launch) ~= "function" then return false end
 	local top = C.World.TrampolineTopY
@@ -962,10 +962,30 @@ local function launchUp(toY)
 	while alive() and e.flyOn and h.Parent and os.clock() - t1 < 20 do
 		Run.Heartbeat:Wait()
 		peak = math.max(peak, h.Position.Y)
+		if h.Position.Y < peak - 400 then break end -- pulled back down
 		if os.clock() - t1 > 1 and (h.AssemblyLinearVelocity.Y < 12 or h.Position.Y >= top + want) then break end
 	end
 	vst.launch = ("%d studs / %.1f วิ"):format(peak - y0, os.clock() - t1)
-	return peak - y0 > 40
+	return peak - y0 > 40, peak
+end
+-- a launch can end with the character back on the ground (seen once: 6,432 up, then down again); climbing 14,000 studs
+-- from there takes three minutes, so launch again instead
+local function launchUp(toY)
+	for try = 1, 3 do
+		local ok, peak = launchOnce(toY)
+		if not ok then return false end
+		task.wait(0.15)
+		local t0 = os.clock()
+		while alive() and not hrp() and os.clock() - t0 < 6 do task.wait(0.1) end
+		local h = hrp()
+		if h and h.Position.Y >= peak - 400 then return true end
+		vst.fell = (vst.fell or 0) + 1
+		push(vst.log, ("ดีดถึง %d แล้วโดนดึงกลับมาที่ %d · ดีดใหม่"):format(peak, h and h.Position.Y or 0))
+		if not h or try == 3 or not e.flyOn then return false end
+		if h.Position.Y > GROUND + 400 then return false end -- still up there: just fly on
+		task.wait(1)
+	end
+	return false
 end
 local ust = {status = "ปิดอยู่", buys = 0, molts = 0, ascends = 0, log = {}}
 -- Ascend = pay stamina + cash at the altar (7,700 studs); pets and bonuses stay. Pay only with 3.2B stamina to spare,
@@ -1019,6 +1039,24 @@ local function ascendTrip(onlyLevel)
 	task.wait(1.5)
 	return done, why
 end
+-- pets circle on a fixed path: aim at where the pet will be on arrival, a straight line instead of circling after it
+local function petAhead(A, from)
+	local p = petPos(A)
+	if not p then return nil end
+	local side, up, down, dive = speeds()
+	local aim = p
+	for _ = 1, 4 do
+		local dy = aim.Y - from.Y
+		local eta = Vector3.new(aim.X - from.X, 0, aim.Z - from.Z).Magnitude / side
+		local climb = dy > 0 and dy / up or -dy / (dy < -120 and dive or down)
+		eta = dy > 80 and eta + climb or math.max(eta, climb)
+		if eta < 0.4 then return p end
+		local ok, q = pcall(Util.PetPosition, A, serverNow() + math.min(eta, 200))
+		if not ok or typeof(q) ~= "Vector3" then return p end
+		aim = q
+	end
+	return aim
+end
 local function rareTrip()
 	fire("Current", false)
 	local strikes0 = tonumber((snap().Stats or {}).Strikes) or 0
@@ -1029,7 +1067,12 @@ local function rareTrip()
 	do
 		local p0 = petPos(inst:GetAttributes())
 		vst.status = "โดดแทรมโพลีนขึ้นไป"
-		if p0 then launchUp(stops[1] and stops[1].pos.Y + 40 or p0.Y - 20) end
+		if p0 then
+			local want = stops[1] and stops[1].pos.Y + 40 or p0.Y - 20
+			launchUp(want)
+			local h = hrp()
+			if h and h.Position.Y < math.min(want, startY()) - 600 then inst, stops = pickRare(h.Position.Y, nil) end -- lower than planned: plan again from here
+		end
 	end
 	while inst and alive() and e.flyOn do
 		local name = tostring(inst:GetAttribute("Species"))
@@ -1044,9 +1087,9 @@ local function rareTrip()
 			local c0, tries, last = carryCount(), 0, 0
 			local function goal()
 				if not inst.Parent or inst:GetAttribute("State") ~= "Wild" then return nil end
-				local p = petPos(inst:GetAttributes())
 				local h = hrp()
-				if not p or not h then return nil end
+				local p = h and petAhead(inst:GetAttributes(), h.Position)
+				if not p then return nil end
 				-- cross sideways while still low, where the air costs little, then climb
 				local side = Vector3.new(p.X - h.Position.X, 0, p.Z - h.Position.Z).Magnitude
 				if side > 60 and p.Y - h.Position.Y > 80 then return Vector3.new(p.X, math.max(h.Position.Y, GROUND + 60), p.Z) end
@@ -1055,6 +1098,7 @@ local function rareTrip()
 			local function late() local h = hrp(); local _, left = skyClock(); return h and left < downTime(h.Position.Y) + 4 end
 			flyTo(function() if (tries > 0 and carryCount() > c0) or tries >= 3 or late() then return nil end return goal() end, 0.5, function(pos)
 				local p = inst.Parent and petPos(inst:GetAttributes())
+				if p and tries == 0 and (p - pos).Magnitude > 40 then c0 = math.max(c0, carryCount()) end -- picked up on the way, not the target
 				if p and (p - pos).Magnitude <= 6 and os.clock() - last > 0.8 then
 					last = os.clock(); tries += 1
 					fire("Catch", inst.Name)
