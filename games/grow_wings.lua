@@ -226,16 +226,25 @@ local function weakestPen(extra)
 			if not pet then for _, q in pairs(s.Pets or {}) do if q.Id == id then pet = q break end end end
 			if pet and C.Species[pet.S] then list[#list + 1] = petIncome(pet.S, pet.Z, pet.M, pet.I) end
 		end
+		-- pens still loading (or being swapped by Equip Best) read as empty slots and would make any junk look good: keep the last list
+		if weak.list and weak.list[1] > 0 and #list < #weak.list and os.clock() - (weak.full or 0) < 30 then return weak.list[math.min(1 + (extra or 0), #weak.list)] end
+		if #list >= (tonumber(s.PenSlots) or 0) then weak.full = os.clock() end
 		while #list < (tonumber(s.PenSlots) or 0) do list[#list + 1] = 0 end
 		table.sort(list)
-		weak.list = list
+		weak.list, weak.total = list, 0
+		for _, v in ipairs(list) do weak.total += v end
 	end
 	return weak.list[math.min(1 + (extra or 0), #weak.list)] or 0
 end
+-- a flight takes most of a sky cycle: the pet has to raise the whole pen by at least 1%, not just beat the weakest by a hair
+local function flightFloor(extra)
+	local w = weakestPen(extra)
+	return (extra or 0) > 0 and w * 1.1 or w + (weak.total or 0) * 0.01
+end
 local function worthIt(A)
-	if not e.betterOnly then return true end
 	if e.farmPick == "new" and not (snap().Discovered or {})[A.Species] then return true end
-	return incomeOf(A) > weakestPen()
+	-- even with "better than the pen only" off, a pet under 1% of the weakest pen pet is junk
+	return incomeOf(A) > weakestPen() * (e.betterOnly and 1 or 0.01)
 end
 local function ceiling()
 	if os.clock() - pst.ceilAt > 120 then pst.ceil = math.huge end
@@ -361,7 +370,7 @@ local function farmStep()
 	local inst = pickTarget(false) or (e.farmFallback and pickTarget(true) or nil)
 	if not inst then
 		if carryCount() > 0 then bankHome() end
-		pst.status = e.betterOnly and ("รอตัวใหม่ที่ดีกว่าในคอก (> %s/วิ)"):format(short(weakestPen())) or "ระดับที่เลือกโดนจับหมดแล้ว รอตัวใหม่เกิด"
+		pst.status = e.betterOnly and ("รอตัวใหม่ที่ดีกว่าในคอก (> %s/วิ)"):format(short(weakestPen())) or ("ไม่มีตัวคุ้ม ข้ามตัวที่ต่ำกว่า %s/วิ"):format(short(weakestPen() * 0.01))
 		return 0.5
 	end
 	local A = inst:GetAttributes()
@@ -872,7 +881,7 @@ local function followStops(stops, getPos, label)
 end
 local function pickRare(fromY, bar, isle)
 	local best, bestInc, bestStops
-	local floorInc = weakestPen(carryCount())
+	local floorInc = flightFloor(carryCount())
 	local phase, left = skyClock()
 	if phase < 4 or left < 20 then return nil end -- fresh pets are still spawning / fog is close
 	for _, inst in ipairs(PetsFolder:GetChildren()) do
@@ -936,7 +945,7 @@ local function nextGoal()
 	local low, lowY
 	for _, inst in ipairs(PetsFolder:GetChildren()) do
 		local A = inst:GetAttributes()
-		if A.State == "Wild" and (RAR_ORDER[rarityOf(A)] or 0) >= GUARD_ORDER and incomeOf(A) > weakestPen() then
+		if A.State == "Wild" and (RAR_ORDER[rarityOf(A)] or 0) >= GUARD_ORDER and incomeOf(A) > flightFloor() then
 			local p = petPos(A)
 			if p and (not lowY or p.Y < lowY) then low, lowY = A, p.Y end
 		end
@@ -1163,7 +1172,7 @@ task.spawn(function()
 				vst.status = "กระเป๋าเต็ม"
 			elseif not pickRare(startY(), nil) then
 				local _, left = skyClock()
-				vst.status = ("ฟ้ารีเซ็ตใน %d วิ · "):format(math.max(0, left) + C.SkyReset.FogSeconds) .. (nextGoal() or "รอตัวดีกว่าในคอก")
+				vst.status = ("ฟ้ารีเซ็ตใน %d วิ · "):format(math.max(0, left) + C.SkyReset.FogSeconds) .. (nextGoal() or ("รอตัวเกิน %s/วิ"):format(short(flightFloor())))
 			else
 				withBody("fly", function()
 					local st, mx = stamina()
