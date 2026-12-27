@@ -149,6 +149,7 @@ local GAME_SCRIPTS = {
     [10774046818] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/zday_zombies.lua",     -- [🎅] Operation Z-Day: Zombies (HQ gym + every mission server)
     [10779741448] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/muay_thai_gym.lua",    -- [NEW] Build a Muay Thai Gym (Roll / Sign / Trees / Vault)
     [10775233577] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/grow_wings.lua",       -- [NEW] Grow Wings! (Catch / Feathers / Upgrade / Free)
+    [10770100476] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/grow_a_planet.lua",    -- Grow a Planet (Collect / Develop / Sky events / Free)
 }
 
 -- a game with no script: do nothing at all -- no waiting, no notification, nothing touched.
@@ -168,6 +169,7 @@ local plr = Players.LocalPlayer
 -- games that never give anyone a character: waiting for one was 30 s of nothing on screen
 local NO_CHARACTER = {
     [127888232241302] = true,   -- Anime Pixel Legends
+    [123467409844694] = true,   -- Grow a Planet
     [81530008908818]  = true,   -- [UPD] Pixel Rangers (2D game, no character)
 }
 say("กำลังโหลดสคริปต์ รอสักครู่", 6)
