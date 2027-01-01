@@ -917,7 +917,7 @@ toggle(F, "เอาเฉพาะตัวที่ดีกว่าที่
 F:Header({ Text = "ฝึกและบอส" })
 toggle(F, "Auto ฝึก Might ตอนว่าง", "train")
 toggle(F, "Auto สู้บอส", "boss", retry)
-toggle(F, "Auto ล่ามังกรป่า (Dragon Arena ทุก 30 นาที)", "dragon")
+toggle(F, "Auto ล่ามังกรป่า", "dragon")
 pick(F, "เริ่มสู้บอสเมื่อ Might ถึง", "bossAt", { 50, 75, 100, 150 }, function(v) return v .. "% ของที่แนะนำ" end)
 local F2 = Tabs.Farm:Section({ Side = "Right" })
 F2:Header({ Text = "ตอนนี้" })
@@ -959,8 +959,12 @@ task.spawn(function()
 		pcall(function()
 			local k = bestKingdom()
 			local need = k and Might.limitOf(k)
-			farmLbl:UpdateName(("%s\nอาณาจักร: %s\nMight %s / แนะนำ %s\nช่วยแล้ว %d ตัว · กรงรีใน %d วิ"):format(st.text,
-				k and Config.Kingdoms[k].displayName or "-", short(Data.Get("might") or 0), need and short(need) or "-", st.freed, math.max(0, refreshIn())))
+			local wild = State:FindFirstChild("WildDragon")
+			local left = wild and math.max(0, math.ceil((wild:GetAttribute("NextAt") or 0) - workspace:GetServerTimeNow())) or 0
+			local phase = wild and wild:GetAttribute("Phase")
+			local dragon = (phase == "gather" or phase == "fight") and "มาแล้ว!" or ("อีก %d:%02d นาที"):format(left // 60, left % 60)
+			farmLbl:UpdateName(("%s\nอาณาจักร: %s\nMight %s / แนะนำ %s\nช่วยแล้ว %d ตัว · กรงรีใน %d วิ\nมังกรป่า: %s"):format(st.text,
+				k and Config.Kingdoms[k].displayName or "-", short(Data.Get("might") or 0), need and short(need) or "-", st.freed, math.max(0, refreshIn()), dragon))
 			logLbl:UpdateName(#st.log > 0 and table.concat(st.log, "\n") or "-")
 			local C, out = Config.Upgrades, { "ทองที่มี " .. short(Data.Get("gold") or 0) }
 			for _, x in { { "ลานฝึก", "training", "trainingLevel" }, { "ปราสาท", "castle", "castleLevel" }, { "ค่ายทหาร", "barracks", "barracksLevel" } } do
