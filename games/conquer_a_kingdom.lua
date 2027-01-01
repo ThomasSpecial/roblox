@@ -73,7 +73,7 @@ local function manual()
 	for _, k in { Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D } do
 		if UIS:IsKeyDown(k) then handsAt = os.clock() end
 	end
-	return os.clock() - handsAt < 4
+	return os.clock() - handsAt < 8
 end
 
 -- stop() is asked every step; walking ends early the moment it returns true
@@ -224,13 +224,17 @@ local function leg(goal, near, stop, avoidYard)
 end
 -- jump to open floor just inside the wanted distance; false = no safe spot known, so walk
 local warpAt = 0
+local feel = Instance.new("Part")
+feel.Anchored, feel.CanCollide, feel.CanQuery, feel.CanTouch, feel.Transparency, feel.Size = true, false, false, false, 1, Vector3.new(3, 4.2, 3)
+feel.Parent = workspace
+local function warping() return not st.noWarp and (e.warp or (getgenv().__CKTEST or {}).warp) end
 local function warp(goal, near)
 	local r = body()
-	if not r or not (e.warp or (getgenv().__CKTEST or {}).warp) or flat(goal - r.Position).Magnitude < near + 20 then return false end
+	if not r or not warping() or flat(goal - r.Position).Magnitude < near + 6 then return false end
 	local rp, op = RaycastParams.new(), OverlapParams.new()
 	rp.FilterType, op.FilterType = Enum.RaycastFilterType.Exclude, Enum.RaycastFilterType.Exclude
 	rp.FilterDescendantsInstances = { plr.Character, workspace.Enemies, workspace.Cages }
-	op.FilterDescendantsInstances = { plr.Character }
+	op.FilterDescendantsInstances = { plr.Character, feel }
 	op.RespectCanCollide = true
 	local back = flat(r.Position - goal)
 	local home = math.atan2(back.Z, back.X)
@@ -241,7 +245,9 @@ local function warp(goal, near)
 			local hit = workspace:Raycast(Vector3.new(at.X, r.Position.Y + 6, at.Z), Vector3.new(0, -14, 0), rp)
 			if hit and math.abs(hit.Position.Y + 3 - r.Position.Y) < 4 then
 				local to = hit.Position + Vector3.new(0, 3.1, 0)
-				if #workspace:GetPartBoundsInBox(CFrame.new(to + Vector3.new(0, 0.4, 0)), Vector3.new(3.5, 4.5, 3.5), op) == 0 then
+				-- real surfaces, not bounding boxes: the castle walls' boxes cover the whole yard
+				feel.Position = to + Vector3.new(0, 0.4, 0)
+				if #workspace:GetPartsInPart(feel, op) == 0 then
 					while os.clock() - warpAt < 0.6 do task.wait() end
 					r = body()
 					if not r then return false end
@@ -251,11 +257,16 @@ local function warp(goal, near)
 					warpAt = os.clock()
 					task.wait(0.25)
 					r = body()
-					-- pulled back by the server: stop warping for this session and walk from now on
-					if r and not kingdom() and flat(r.Position - to).Magnitude > 25 then
-						e.warp = false
-						say("เซิร์ฟเวอร์ดึงกลับ เปลี่ยนเป็นเดินให้แล้ว")
+					-- three pull-backs in a row means the server minds: walk for the rest of this session
+					if r and not kingdom() and not covered() and flat(r.Position - to).Magnitude > 25 then
+						st.pulls = (st.pulls or 0) + 1
+						if st.pulls >= 3 then
+							st.noWarp = true
+							say("วาร์ปแล้วโดนดึงกลับ 3 ครั้งติด เปลี่ยนเป็นเดิน")
+						end
+						return false
 					end
+					st.pulls = 0
 					return true
 				end
 			end
@@ -300,7 +311,8 @@ local function leaveTraining()
 	end
 	local t = os.clock()
 	repeat task.wait(0.05) until not plr:GetAttribute("Training") or os.clock() - t > 2
-	if e.warp or (getgenv().__CKTEST or {}).warp then return end
+	-- the game slides the king out of the yard for half a second; a warp during that slide is undone
+	if warping() then task.wait(0.7) return end
 	-- out through the opening between the two piers, clear of the sign, before any route is asked for
 	local c = castle()
 	local y = c and c.TrainingYard:FindFirstChild("Collision")
@@ -322,7 +334,7 @@ local function train()
 	local pad = c and c:FindFirstChild("TrainingYard") and c.TrainingYard:FindFirstChild("Collision") and c.TrainingYard.Collision:FindFirstChild("Pad")
 	if not pad then return end
 	local z = Config.Training.zone
-	st.text = "เดินไปลานฝึก"
+	st.text = "ไปลานฝึก"
 	walk(pad.CFrame:PointToWorldSpace(Vector3.new(z.x, 0, z.z)), 1.5, function() return plr:GetAttribute("Training") end)
 end
 
@@ -355,11 +367,11 @@ local function goTo(k)
 	end
 	if k == ARENA then gate = workspace.Hub.TomePlaza.DragonGate:FindFirstChild("Portal") end
 	if not gate then return false end
-	st.text = "เดินไปประตู " .. Config.Kingdoms[k].displayName
+	st.text = "ไปประตู " .. Config.Kingdoms[k].displayName
 	local arrived = function() return kingdom() ~= nil end
 	local front = (flat(workspace.Hub.Pit.Portal.Position - gate.Position)).Unit
 	for _ = 1, 4 do
-		if walk(Vector3.new(gate.Position.X, 3, gate.Position.Z) + front * 10, 3, arrived, true) or arrived() or manual() or not busy() then break end
+		if walk(Vector3.new(gate.Position.X, 3, gate.Position.Z) + front * (warping() and 5 or 10), 3, arrived, true) or arrived() or manual() or not busy() then break end
 		leaveTraining()
 	end
 	local t = os.clock()
@@ -498,6 +510,8 @@ local function hit(m)
 	if lands then
 		h:MoveTo(r.Position)
 		st.hitAt = os.clock()
+	elseif gap > 10 and warping() and warp(b.Position, math.max(b.Size.X, b.Size.Z) / 2 + 4) then
+		return
 	elseif gap > 24 then
 		-- far away: take a proper route instead of pushing straight at it
 		walk(b.Position, math.max(b.Size.X, b.Size.Z) / 2 + 12, function() return not b.Parent or dragonOn() end)
@@ -818,7 +832,7 @@ task.spawn(function()
 	end
 	while alive do
 		pcall(function()
-			if not Data.IsReady() or plr:GetAttribute("InBossFight") then return end
+			if not Data.IsReady() or kingdom() then return end -- the team is locked while fighting
 			local d = Data.Get("dragons") or {}
 			if e.hatch then
 				local now, waiting, used = workspace:GetServerTimeNow(), 0, 0
@@ -837,12 +851,12 @@ task.spawn(function()
 			end
 			if e.eqHero then
 				local now = newest(Data.Get("army") or {}) + newest(Data.Get("party") or {})
-				if seen.heroes ~= now then seen.heroes = now if ask("ArmyRequest", "autoBest") then say("ใส่ฮีโร่ชุดเก่งสุดแล้ว") end end
+				if seen.heroes ~= now and ask("ArmyRequest", "autoBest") then seen.heroes = now say("ใส่ฮีโร่ชุดเก่งสุดแล้ว") end
 			end
 			if e.eqDragon then
 				d = Data.Get("dragons") or {}
 				local now = newest(d.owned or {})
-				if seen.dragons ~= now then seen.dragons = now if ask("DragonRequest", "equipBest") then say("ใส่มังกรตัวเก่งสุดแล้ว") end end
+				if seen.dragons ~= now and ask("DragonRequest", "equipBest") then seen.dragons = now say("ใส่มังกรตัวเก่งสุดแล้ว") end
 			end
 			if not e.eqHero then seen.heroes = nil end
 			if not e.eqDragon then seen.dragons = nil end
@@ -865,6 +879,7 @@ getgenv().__CKOFF = function()
 	alive = false
 	for _, c in conns do c:Disconnect() end
 	for b in blocks do b:Destroy() end
+	feel:Destroy()
 	if Win then pcall(function() Win:Unload() end) end
 end
 getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing }
@@ -905,7 +920,7 @@ local F = Tabs.Farm:Section({ Side = "Left" })
 F:Header({ Text = "ช่วยฮีโร่" })
 toggle(F, "Auto ช่วยฮีโร่จากกรง", "cages", retry)
 toggle(F, "Auto คลิกตี (ไวสุดที่เกมให้)", "click")
-toggle(F, "วาร์ปแทนเดิน (เสี่ยงโดนเตะกว่าเดิน)", "warp")
+toggle(F, "วาร์ปแทนเดิน (เสี่ยงโดนเตะกว่าเดิน)", "warp", function() st.noWarp, st.pulls = nil, 0 end)
 local places = { "Auto" }
 for _, k in Config.Kingdoms.order do if k ~= "K0" and k ~= "K10" then places[#places + 1] = k end end
 pick(F, "อาณาจักร", "kingdom", places, function(k) return k == "Auto" and "Auto (ไกลสุดที่เปิด)" or k:sub(2) .. ". " .. Config.Kingdoms[k].displayName end)
@@ -952,7 +967,7 @@ toggle(R, "สุ่ม Mutation ฟรีวันละครั้ง (เฉ
 local S = Tabs.Settings:Section({ Side = "Left" })
 S:Keybind({ Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift, Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end }, "CKToggleUI")
 toggle(S, "Anti-AFK", "antiAfk")
-S:Label({ Text = "กด WASD เมื่อไหร่ คุณได้คุมเองทันที ปล่อย 4 วินาทีแล้วทำต่อ" })
+S:Label({ Text = "กด WASD เมื่อไหร่ คุณได้คุมเองทันที ปล่อย 8 วินาทีแล้วทำต่อ" })
 
 task.spawn(function()
 	while alive do
