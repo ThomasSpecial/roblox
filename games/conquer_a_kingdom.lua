@@ -1,5 +1,5 @@
 -- Conquer a Kingdom! : Farm / Upgrade / Reward tabs in a MacLib window (RightShift). Everything starts OFF.
--- Walks like a player (no teleport, no speed change). Never touches Robux prompts, never sells heroes.
+-- Walks like a player; the optional warp toggle jumps straight to the goal instead (no speed change). Never touches Robux prompts, never sells heroes.
 
 if getgenv().__CKOFF then pcall(getgenv().__CKOFF) end
 
@@ -32,7 +32,7 @@ local function on(sig, fn) conns[#conns + 1] = sig:Connect(fn) end
 local e = {
 	cages = false, click = false, train = false, boss = false, dragon = false, kingdom = "Auto", rarity = "Common", mutation = "Any", better = true, bossAt = 100,
 	upTraining = false, upCastle = false, upBarracks = false, upParty = false, upMutate = false, keep = 0,
-	dailyHero = false, dailyEgg = false, index = false, freeMut = false, hatch = false, eqHero = false, eqDragon = false, antiAfk = false,
+	dailyHero = false, dailyEgg = false, index = false, freeMut = false, hatch = false, warp = false, eqHero = false, eqDragon = false, antiAfk = false,
 }
 local function upgrading() return e.upTraining or e.upCastle or e.upBarracks or e.upParty or e.upMutate end
 local function wantDragon() return e.dragon or (getgenv().__CKTEST or {}).dragon end
@@ -222,7 +222,49 @@ local function leg(goal, near, stop, avoidYard)
 	end
 	return "again"
 end
+-- jump to open floor just inside the wanted distance; false = no safe spot known, so walk
+local warpAt = 0
+local function warp(goal, near)
+	local r = body()
+	if not r or not (e.warp or (getgenv().__CKTEST or {}).warp) or flat(goal - r.Position).Magnitude < near + 20 then return false end
+	local rp, op = RaycastParams.new(), OverlapParams.new()
+	rp.FilterType, op.FilterType = Enum.RaycastFilterType.Exclude, Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = { plr.Character, workspace.Enemies, workspace.Cages }
+	op.FilterDescendantsInstances = { plr.Character }
+	op.RespectCanCollide = true
+	local back = flat(r.Position - goal)
+	local home = math.atan2(back.Z, back.X)
+	for _, ring in { near * 0.8, near * 0.4, 0 } do
+		for _, turn in { 0, 1, -1, 2, -2, 3, -3, 4 } do
+			local a = home + turn * math.pi / 4
+			local at = goal + Vector3.new(math.cos(a), 0, math.sin(a)) * ring
+			local hit = workspace:Raycast(Vector3.new(at.X, r.Position.Y + 6, at.Z), Vector3.new(0, -14, 0), rp)
+			if hit and math.abs(hit.Position.Y + 3 - r.Position.Y) < 4 then
+				local to = hit.Position + Vector3.new(0, 3.1, 0)
+				if #workspace:GetPartBoundsInBox(CFrame.new(to + Vector3.new(0, 0.4, 0)), Vector3.new(3.5, 4.5, 3.5), op) == 0 then
+					while os.clock() - warpAt < 0.6 do task.wait() end
+					r = body()
+					if not r then return false end
+					local look = flat(goal - to)
+					r.CFrame = look.Magnitude > 0.5 and CFrame.lookAlong(to, look) or CFrame.new(to)
+					r.AssemblyLinearVelocity = Vector3.zero
+					warpAt = os.clock()
+					task.wait(0.25)
+					r = body()
+					-- pulled back by the server: stop warping for this session and walk from now on
+					if r and not kingdom() and flat(r.Position - to).Magnitude > 25 then
+						e.warp = false
+						say("เซิร์ฟเวอร์ดึงกลับ เปลี่ยนเป็นเดินให้แล้ว")
+					end
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
 local function walk(goal, near, stop, avoidYard)
+	if not manual() and not (stop and stop()) then warp(goal, near) end
 	for _ = 1, 8 do
 		local r = leg(goal, near, stop, avoidYard)
 		if r == "there" then return true elseif r == "end" then return false end
@@ -258,6 +300,7 @@ local function leaveTraining()
 	end
 	local t = os.clock()
 	repeat task.wait(0.05) until not plr:GetAttribute("Training") or os.clock() - t > 2
+	if e.warp or (getgenv().__CKTEST or {}).warp then return end
 	-- out through the opening between the two piers, clear of the sign, before any route is asked for
 	local c = castle()
 	local y = c and c.TrainingYard:FindFirstChild("Collision")
@@ -862,6 +905,7 @@ local F = Tabs.Farm:Section({ Side = "Left" })
 F:Header({ Text = "ช่วยฮีโร่" })
 toggle(F, "Auto ช่วยฮีโร่จากกรง", "cages", retry)
 toggle(F, "Auto คลิกตี (ไวสุดที่เกมให้)", "click")
+toggle(F, "วาร์ปแทนเดิน (เสี่ยงโดนเตะกว่าเดิน)", "warp")
 local places = { "Auto" }
 for _, k in Config.Kingdoms.order do if k ~= "K0" and k ~= "K10" then places[#places + 1] = k end end
 pick(F, "อาณาจักร", "kingdom", places, function(k) return k == "Auto" and "Auto (ไกลสุดที่เปิด)" or k:sub(2) .. ". " .. Config.Kingdoms[k].displayName end)
@@ -889,10 +933,11 @@ toggle(U, "ค่ายทหาร (ฮีโร่ทำเงินได้�
 toggle(U, "ช่องปาร์ตี้ (พาฮีโร่ไปสู้เพิ่ม)", "upParty")
 toggle(U, "ใส่ Mutation ให้ฮีโร่ที่ยังไม่มี (ตัวเก่งก่อน)", "upMutate")
 pick(U, "เก็บทองไว้", "keep", { 0, 1e6, 1e7, 1e8, 1e9, 1e10, 1e12 }, function(v) return v == 0 and "ไม่เก็บ" or short(v) end)
-U:Header({ Text = "จัดทีม" })
-toggle(U, "Auto ใส่ฮีโร่เก่งสุด", "eqHero")
-toggle(U, "Auto ใส่มังกรเก่งสุด", "eqDragon")
 local U2 = Tabs.Upgrade:Section({ Side = "Right" })
+U2:Header({ Text = "ทีมและไข่" })
+toggle(U2, "Auto Equip Best Heroes", "eqHero")
+toggle(U2, "Auto Equip Best Dragon", "eqDragon")
+toggle(U2, "Auto Hatch Egg (ฟัก + วางใบใหม่)", "hatch")
 U2:Header({ Text = "ราคาขั้นถัดไป" })
 local upLbl = U2:Label({ Text = "-" })
 
@@ -903,9 +948,6 @@ toggle(R, "ฮีโร่ฟรี (รายวัน + เวลาเล่�
 toggle(R, "ไข่มังกรฟรี", "dailyEgg", soon)
 toggle(R, "รางวัลสมุดสะสม", "index", soon)
 toggle(R, "สุ่ม Mutation ฟรีวันละครั้ง (เฉพาะตัว Silver)", "freeMut")
-
-R:Header({ Text = "ไข่มังกร" })
-toggle(R, "Auto ฟักไข่ + วางไข่ใหม่", "hatch")
 
 local S = Tabs.Settings:Section({ Side = "Left" })
 S:Keybind({ Name = "เปิด/ปิด UI", Blacklist = false, Default = Enum.KeyCode.RightShift, Callback = function() pcall(function() Win:SetState(not Win:GetState()) end) end }, "CKToggleUI")
