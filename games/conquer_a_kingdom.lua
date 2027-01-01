@@ -35,7 +35,7 @@ local e = {
 	dailyHero = false, dailyEgg = false, index = false, freeMut = false, hatch = false, warp = false, eqHero = false, eqDragon = false, antiAfk = false,
 }
 local function upgrading() return e.upTraining or e.upCastle or e.upBarracks or e.upParty or e.upMutate end
-local function wantDragon() return e.dragon or (getgenv().__CKTEST or {}).dragon end
+local function wantDragon() return e.dragon end
 local function busy() return e.cages or e.train or e.boss or wantDragon() or e.freeMut or upgrading() end
 local FILE = "ConquerKingdom_" .. plr.UserId .. ".json"
 pcall(function()
@@ -227,7 +227,7 @@ local warpAt = 0
 local feel = Instance.new("Part")
 feel.Anchored, feel.CanCollide, feel.CanQuery, feel.CanTouch, feel.Transparency, feel.Size = true, false, false, false, 1, Vector3.new(3, 4.2, 3)
 feel.Parent = workspace
-local function warping() return not st.noWarp and (e.warp or (getgenv().__CKTEST or {}).warp) end
+local function warping() return not st.noWarp and e.warp end
 local function warp(goal, near)
 	local r = body()
 	if not r or not warping() or flat(goal - r.Position).Magnitude < near + 6 then return false end
@@ -441,7 +441,7 @@ end
 local rare = getgenv().__CKRARE or { since = workspace:GetServerTimeNow(), list = {} }
 getgenv().__CKRARE = rare
 local function fits(id, mut)
-	local want = getgenv().__CKTEST or e
+	local want = e
 	return Config.Heroes[id] and (RANK[Config.Heroes[id].rarity] or 1) >= (RANK[want.rarity] or 1) and mutOk(mut)
 end
 on(Remotes.event("RareSpawn").OnClientEvent, function(items)
@@ -455,7 +455,7 @@ on(Remotes.event("RareSpawn").OnClientEvent, function(items)
 	end
 end)
 function worthGoing(k)
-	local want = getgenv().__CKTEST or e
+	local want = e
 	local A = Config.Announce
 	if A.skipKingdoms[k] or not ((RANK[want.rarity] or 1) >= RANK[A.alwaysFrom] or e.mutation == A.alwaysMutation) then return true end
 	local start = (State:GetAttribute("RefreshAt") or 0) - 305
@@ -466,7 +466,7 @@ function worthGoing(k)
 	return false
 end
 local function pickCage()
-	local want = getgenv().__CKTEST or e
+	local want = e
 	local floor, index, best, score = floorIncome(), Data.Get("index") or {}, nil, nil
 	local r = body()
 	if not r then return end
@@ -735,7 +735,10 @@ local function doUpgrade(u)
 		pcall(function() Remotes.func("ArmyRequest"):InvokeServer(u.kind == "party" and "buyPartySlot" or "upgradeBarracks") end)
 	else
 		local c = castle()
-		local p = c and c:FindFirstChild(u.kind == "training" and "TrainUpgrade" or "Upgrade", true)
+		local p
+		for _, x in c and c:GetDescendants() or {} do
+			if x:IsA("ProximityPrompt") and x.Name == (u.kind == "training" and "TrainUpgrade" or "Upgrade") then p = x break end
+		end
 		if not p then return end
 		markYard()
 		leaveTraining()
@@ -751,7 +754,6 @@ end
 task.spawn(function()
 	while alive do
 		local ok, err = pcall(function()
-			if (getgenv().__CKTEST or {}).tour then return end
 			if not busy() then st.text = "ยังไม่ได้เปิดอะไร" return end
 			if not Data.IsReady() or not body() or covered() then st.text = "รอโหลด" return end
 			if manual() then st.text = "คุณบังคับอยู่ พักก่อน" return end
