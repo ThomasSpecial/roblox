@@ -151,6 +151,7 @@ local GAME_SCRIPTS = {
     [10775233577] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/grow_wings.lua",       -- [NEW] Grow Wings! (Catch / Feathers / Upgrade / Free)
     [10770100476] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/grow_a_planet.lua",    -- Grow a Planet (Collect / Develop / Sky events / Free)
     [10795589964] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/can_you_survive.lua",  -- [RELEASE] CAN YOU SURVIVE ? (Battle / Lobby / Fly / Warp)
+    [10778775425] = "https://raw.githubusercontent.com/ThomasSpecial/roblox/main/games/conquer_a_kingdom.lua",  -- [RELEASE] Conquer a Kingdom! (Farm / Upgrade / Reward)
 }
 
 -- a game with no script: do nothing at all -- no waiting, no notification, nothing touched.
