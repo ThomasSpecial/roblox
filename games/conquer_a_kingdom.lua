@@ -663,7 +663,7 @@ local function hit(m)
 	local lands, gap = Reach.punchHits(r.CFrame, b, box or b, Config.Combat.punchReach - 1, Config.Combat.swingArcCos)
 	if lands then
 		h:MoveTo(r.Position)
-		st.hitAt = os.clock()
+		st.hitAt, st.focus = os.clock(), box or b
 	elseif gap > 10 and warping() and warp(b.Position, math.max(b.Size.X, b.Size.Z) / 2 + 4) then
 		return
 	elseif gap > 24 then
@@ -673,10 +673,29 @@ local function hit(m)
 		h:MoveTo(b.Position)
 	end
 end
+-- the whole team attacks whatever the king hit last, and the game's own swing takes the nearest enemy:
+-- with a boss among its minions that sends the team after the minions. Same swing, same rate, chosen target.
+local struckAt = 0
+local function strike(box)
+	local r = body()
+	if not r or not box or not box.Parent then return end
+	local near, nd
+	for _, x in game:GetService("CollectionService"):GetTagged("EnemyHitbox") do
+		local b = x.Parent and x.Parent:FindFirstChild("Body")
+		if b and x:IsA("BasePart") then
+			local ok, d = Reach.punchHits(r.CFrame, b, x, Config.Combat.punchReach, Config.Combat.swingArcCos)
+			if ok and (not nd or d < nd) then near, nd = x, d end
+		end
+	end
+	if near == box or not box:HasTag("EnemyHitbox") then Attack._punch() return end
+	if os.clock() - struckAt < 1 / Config.Combat.kingAttacksPerSecond then return end
+	struckAt = os.clock()
+	Remotes.event("KingAttack"):FireServer(box)
+end
 -- asked every frame, so each swing lands the moment the game's own limit (3 a second) lets it
 on(game:GetService("RunService").Heartbeat, function()
-	if os.clock() - (st.hitAt or 0) < 0.12 then Attack._punch() return end
-	if not e.click then return end
+	if os.clock() - (st.hitAt or 0) < 0.12 then strike(st.focus) return end
+	if not e.click or plr:GetAttribute("InBossFight") then return end
 	local r = body()
 	if not r then return end
 	for _, m in workspace.Enemies:GetChildren() do
@@ -746,7 +765,7 @@ end
 
 ------------------------------------------------------------------ boss
 -- how much of the boss the team should get through before it falls: 1 = enough to win.
--- 2.4 is fitted on real fights: K5 won, K6 stopped after 2.1M (weak team) and 6.9M of 14.6M (Legendary team)
+-- share of the boss this team gets through; 3.3 is fitted on two full K6 fights that ended at 66% and 63% of 14.6M
 local function chance(k)
 	local b = Config.Bosses[Config.Kingdoms[k] and Config.Kingdoms[k].boss or ""]
 	if not b or not b.bodyguard or not b.king then return 1 end
@@ -765,7 +784,7 @@ local function chance(k)
 	local g, late = b.bodyguard, b.king.soul and b.king.soul.awakened
 	local total = g.count * g.maxHealth + b.king.maxHealth + (late and late.maxHealth or 0)
 	-- heroes land a bit over half of their paper damage; a refresh throws everybody out of the fight
-	return 2.4 * dps * hp / (g.count * g.damage / g.attackInterval) / total, total / (dps * 0.55) + 20
+	return 3.3 * dps * hp / (g.count * g.damage / g.attackInterval) / total, total / (dps * 0.55) + 20
 end
 local function chanceNow(k)
 	if os.clock() > (st.oddsAt or 0) then
@@ -776,7 +795,7 @@ local function chanceNow(k)
 end
 local function bossReady(k)
 	local need = Might.limitOf(k)
-	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= 0.8 and refreshIn() > math.min(st.bossSecs, 270) and not dragonSoon()
+	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= math.max(0.9, (st.lostAt or 0) * 1.1) and refreshIn() > math.min(st.bossSecs, 270) and not dragonSoon()
 end
 -- eight ways to run: the open one that ends furthest from every enemy
 local function retreat()
@@ -803,10 +822,12 @@ local function fight(label, going)
 		st.text = label
 		local r, best, bd = body(), nil, nil
 		if r and not manual() then
+			-- the biggest enemy is the boss: stay on it, minions only when nothing bigger stands
+			local big = 0
 			for _, m in workspace.Enemies:GetChildren() do
 				if not m:GetAttribute("CageGuard") and not m:GetAttribute("Dying") and (m:GetAttribute("Health") or 0) > 0 then
-					local d = flat(m:GetPivot().Position - r.Position).Magnitude
-					if d < 400 and (not bd or d < bd) then best, bd = m, d end
+					local d, max = flat(m:GetPivot().Position - r.Position).Magnitude, m:GetAttribute("MaxHealth") or 0
+					if d < 400 and (max > big or max == big and (not bd or d < bd)) then best, bd, big = m, d, max end
 				end
 			end
 			local _, h = body()
@@ -834,6 +855,7 @@ local function fightBoss(k)
 	end)
 	local cut = State:GetAttribute("RefreshAt") ~= from or refreshIn() < 1
 	task.wait(1)
+	if not cut and alive and e.boss and not table.find(Data.Get("conquered") or {}, k) then st.lostAt = chanceNow(k) else st.lostAt = nil end
 	say(table.find(Data.Get("conquered") or {}, k) and "ชนะบอส เปิดอาณาจักรใหม่" or "ยังไม่ชนะบอส " .. left .. (cut and " (กรงรีตัดจบ)" or ""))
 end
 local function doDragon()
@@ -903,11 +925,12 @@ local function nextUpgrade()
 	local slots = Data.Get("partySlots") or U.partySlots.start
 	if e.upParty and slots < U.partySlots.max then add("party", "ช่องปาร์ตี้", U.partySlots.costs[slots + 1]) end
 	if e.upMutate then
-		local team = table.clone(Data.Get("party") or {})
+		-- the fighting party first (a mutation multiplies damage and health), then the ones earning gold
+		local team = table.clone(HeroStats.sortByIncome(Data.Get("party") or {}))
 		for i, h in HeroStats.sortByIncome(Data.Get("army") or {}) do
 			if i <= HeroStats.barracks(Data.Get("barracksLevel") or 1).slots then team[#team + 1] = h end
 		end
-		for _, h in HeroStats.sortByIncome(team) do
+		for _, h in team do
 			if Config.Heroes[h.typeId] and not Station.mutated(h) then
 				local cost = Station.price("hero", h.typeId, Data.Get("conquered"))
 				if cost and cost <= gold then
