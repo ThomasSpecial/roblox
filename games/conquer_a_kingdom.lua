@@ -351,13 +351,26 @@ function bestKingdom()
 	end
 	return best
 end
--- the wild dragon comes every half hour; true from 20 s before it lands until the fight is over
+-- the wild dragon comes every half hour, together with a cage refresh, and only lands 60 s after it is called:
+-- that minute goes to the wanted cages first, and the king leaves for the arena 15 s before it lands
 local ARENA = Config.WildDragons.id
+local DRAGON_LEAD = 15
+local cagesLeft
 local function dragonOn()
 	local d = State:FindFirstChild("WildDragon")
 	if not wantDragon() or not d or st.dragonDone == d:GetAttribute("FightAt") then return false end
 	local phase = d:GetAttribute("Phase")
-	return phase == "gather" or phase == "fight" or (phase == "warn" and (d:GetAttribute("NextAt") or math.huge) - workspace:GetServerTimeNow() < 20)
+	if phase == "fight" then return true end
+	if phase ~= "gather" then return false end
+	local left = (d:GetAttribute("FightAt") or 0) - workspace:GetServerTimeNow()
+	return kingdom() == ARENA or left <= DRAGON_LEAD or not cagesLeft(left)
+end
+-- a boss fight takes over a minute: none is started when the dragon would come in the middle of it
+local function dragonSoon()
+	local d = State:FindFirstChild("WildDragon")
+	if not wantDragon() or not d then return false end
+	local phase = d:GetAttribute("Phase")
+	return phase == "gather" and st.dragonDone ~= d:GetAttribute("FightAt") or (d:GetAttribute("NextAt") or math.huge) - workspace:GetServerTimeNow() < 120
 end
 local function goTo(k)
 	if kingdom() == k then return true end
@@ -594,6 +607,21 @@ local function pickCage()
 	end
 	return best
 end
+-- is there still a wanted cage worth the time before the dragon lands?
+local leftAt, leftIs = 0, false
+function cagesLeft(left)
+	if not e.cages then return false end
+	if os.clock() - leftAt < 0.25 then return leftIs end
+	leftAt, leftIs = os.clock(), false
+	if kingdom() and pickCage() or nextTrip() then leftIs = true return true end
+	-- the new cages are still dropping in: give the look a few seconds before deciding
+	if left > 40 then
+		for _, k in Config.Kingdoms.order do
+			if k ~= "K0" and k ~= "K10" and wanted(k) and Progress.kingdomOpen(Data.Get("conquered"), k) and not settled(book(k)) then leftIs = true end
+		end
+	end
+	return leftIs
+end
 local function guardOf(c)
 	local at, best, bd = c:GetPivot().Position, nil, 45
 	for _, m in workspace.Enemies:GetChildren() do
@@ -729,7 +757,7 @@ local function chanceNow(k)
 end
 local function bossReady(k)
 	local need = Might.limitOf(k)
-	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= 0.8
+	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= 0.8 and not dragonSoon()
 end
 -- eight ways to run: the open one that ends furthest from every enemy
 local function retreat()
@@ -1039,7 +1067,7 @@ getgenv().__CKOFF = function()
 	feel:Destroy()
 	if Win then pcall(function() Win:Unload() end) end
 end
-getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing, trip = nextTrip, scan = scan, wanted = wanted, chance = chance }
+getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing, trip = nextTrip, dragonOn = dragonOn, cagesLeft = cagesLeft, scan = scan, wanted = wanted, chance = chance }
 
 local okL, Lib = pcall(function()
 	return loadstring(getgenv().__TS_MACLIB or game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
