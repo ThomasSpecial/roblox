@@ -25,7 +25,7 @@ local State = RS:WaitForChild("GameState")
 
 local alive, conns = true, {}
 local RARITIES, RANK = nil, {}
-local worthGoing, bestKingdom
+local worthGoing, bestKingdom, nextTrip
 local function on(sig, fn) conns[#conns + 1] = sig:Connect(fn) end
 
 ------------------------------------------------------------------ settings
@@ -34,6 +34,7 @@ local e = {
 	upTraining = false, upCastle = false, upBarracks = false, upParty = false, upMutate = false, keep = 0,
 	dailyHero = false, dailyEgg = false, index = false, freeMut = false, hatch = false, warp = false, eqHero = false, eqDragon = false, antiAfk = false,
 }
+for i = 1, 9 do e["k" .. i] = "Off" end -- lowest rarity to fetch from kingdom i while another one is the main one
 local function upgrading() return e.upTraining or e.upCastle or e.upBarracks or e.upParty or e.upMutate end
 local function wantDragon() return e.dragon end
 local function busy() return e.cages or e.train or e.boss or wantDragon() or e.freeMut or upgrading() end
@@ -42,7 +43,7 @@ pcall(function()
 	for k, v in HS:JSONDecode(readfile(FILE)) do if type(e[k]) == type(v) then e[k] = v end end
 end)
 local function save() pcall(function() writefile(FILE, HS:JSONEncode(e)) end) end
-local st = { text = "ปิดอยู่", freed = 0, log = {}, skip = {}, bossWait = 0 }
+local st = { text = "ปิดอยู่", freed = 0, log = {}, skip = {}, done = {}, scan = {}, bossWait = 0 }
 local function say(t)
 	table.insert(st.log, 1, os.date("%H:%M:%S ") .. t)
 	st.log[13] = nil
@@ -248,14 +249,15 @@ local function warp(goal, near)
 				-- real surfaces, not bounding boxes: the castle walls' boxes cover the whole yard
 				feel.Position = to + Vector3.new(0, 0.4, 0)
 				if #workspace:GetPartsInPart(feel, op) == 0 then
-					while os.clock() - warpAt < 0.6 do task.wait() end
+					while os.clock() - warpAt < 0.4 do task.wait() end
 					r = body()
 					if not r then return false end
 					local look = flat(goal - to)
 					r.CFrame = look.Magnitude > 0.5 and CFrame.lookAlong(to, look) or CFrame.new(to)
 					r.AssemblyLinearVelocity = Vector3.zero
 					warpAt = os.clock()
-					task.wait(0.25)
+					-- only the hub needs the pull-back check below
+					task.wait(kingdom() and 0.05 or 0.25)
 					r = body()
 					-- three pull-backs in a row means the server minds: walk for the rest of this session
 					if r and not kingdom() and not covered() and flat(r.Position - to).Magnitude > 25 then
@@ -329,7 +331,7 @@ local function leaveTraining()
 	end
 end
 local function train()
-	if plr:GetAttribute("Training") then st.text = (e.cages and not worthGoing(bestKingdom()) and "ฝึก Might (รอบนี้ไม่มีตัวที่เลือก)" or "ฝึก Might") return end
+	if plr:GetAttribute("Training") then st.text = (e.cages and not nextTrip() and "ฝึก Might (รอบนี้ไม่มีตัวที่เลือก)" or "ฝึก Might") return end
 	local c = castle()
 	local pad = c and c:FindFirstChild("TrainingYard") and c.TrainingYard:FindFirstChild("Collision") and c.TrainingYard.Collision:FindFirstChild("Pad")
 	if not pad then return end
@@ -391,10 +393,10 @@ local function goTo(k)
 	end
 	-- cages arrive one by one: go on once the number has held still for a moment
 	local n, since = -1, os.clock()
-	while os.clock() - t < 14 and (covered() or n <= 0 or os.clock() - since < 1) do
+	while os.clock() - t < 14 and (covered() or n <= 0 or os.clock() - since < 0.35) do
 		local now = #workspace.Cages:GetChildren()
 		if now ~= n then n, since = now, os.clock() end
-		task.wait(0.2)
+		task.wait(0.05)
 	end
 	local top, name
 	n = 0
@@ -413,8 +415,8 @@ local function goHome()
 		st.text = "กลับปราสาท"
 		Remotes.event("GoHome"):FireServer()
 		local t = os.clock()
-		repeat task.wait(0.2) until (not kingdom() and not covered()) or os.clock() - t > 8
-		task.wait(0.8)
+		repeat task.wait(0.05) until (not kingdom() and not covered()) or os.clock() - t > 8
+		task.wait(0.2)
 	end
 end
 
@@ -440,9 +442,16 @@ end
 -- the game announces every Mythic or better (and every Chosen) cage to the whole server, except in K1
 local rare = getgenv().__CKRARE or { since = workspace:GetServerTimeNow(), list = {} }
 getgenv().__CKRARE = rare
-local function fits(id, mut)
-	local want = e
-	return Config.Heroes[id] and (RANK[Config.Heroes[id].rarity] or 1) >= (RANK[want.rarity] or 1) and mutOk(mut)
+-- lowest rarity wanted from kingdom k; nil = do not go there
+local function wanted(k)
+	local own = e[k:lower()]
+	if own and own ~= "Off" then return own end
+	return k == bestKingdom() and e.rarity or nil
+end
+local function rankOf(id) return Config.Heroes[id] and RANK[Config.Heroes[id].rarity] or 1 end
+local function fits(id, mut, k)
+	local low = wanted(k)
+	return low and Config.Heroes[id] and rankOf(id) >= (RANK[low] or 1) and mutOk(mut)
 end
 on(Remotes.event("RareSpawn").OnClientEvent, function(items)
 	for _, x in type(items) == "table" and items or {} do
@@ -450,24 +459,123 @@ on(Remotes.event("RareSpawn").OnClientEvent, function(items)
 			local mut = Config.Mutations[x[3]] and x[3] or "None"
 			table.insert(rare.list, 1, { id = x[1], k = x[2], mut = mut, at = workspace:GetServerTimeNow() })
 			rare.list[60] = nil
-			if fits(x[1], mut) then st.doneAt = nil end
+			if fits(x[1], mut, x[2]) then st.done[x[2]] = nil end
 		end
 	end
 end)
-function worthGoing(k)
-	local want = e
-	local A = Config.Announce
-	if A.skipKingdoms[k] or not ((RANK[want.rarity] or 1) >= RANK[A.alwaysFrom] or e.mutation == A.alwaysMutation) then return true end
-	local start = (State:GetAttribute("RefreshAt") or 0) - 305
-	if rare.since > start + 5 then return true end
-	for _, x in rare.list do
-		if x.at >= start and x.k == k and fits(x.id, x.mut) then return true end
+local function good(id, mut, k)
+	if not fits(id, mut, k) then return false end
+	if not e.better then return true end
+	return HeroStats.income({ typeId = id, mutationId = mut }) > floorIncome() or not (Data.Get("index") or {})[id .. ":" .. mut]
+end
+-- cages of every kingdom, known from anywhere. A cage is written down the moment the game streams it in
+-- (it may stream out again a second later) and crossed off when the game says somebody opened it.
+local function book(k)
+	local at = State:GetAttribute("RefreshAt")
+	local b = st.scan[k]
+	if not b or b.round ~= at then
+		b = { round = at, list = {}, asked = 0, askAt = 0, since = os.clock() }
+		st.scan[k] = b
 	end
-	return false
+	return b
+end
+local function note(c)
+	local spot, id = tostring(c:GetAttribute("SpotKey")), c:GetAttribute("HeroType")
+	local k, cycle = spot:match("^[^:]+"), tonumber(c:GetAttribute("Cycle"))
+	local at = State:GetAttribute("RefreshAt")
+	if not id or not k or not cycle or not at or cycle ~= math.floor(at / 300 + 0.01) - 1 then return end
+	local b = book(k)
+	if not b.list[spot] then b.list[spot] = { id = id, mut = c:GetAttribute("Mutation") or "None", key = spot .. tostring(cycle), pos = c:GetPivot().Position } end
+end
+local function noteAll() for _, c in workspace.Cages:GetChildren() do pcall(note, c) end end
+on(workspace.Cages.ChildAdded, function(c)
+	task.wait()
+	pcall(note, c)
+end)
+on(Remotes.event("CageClaimed").OnClientEvent, function(_, _, _, _, pos)
+	if typeof(pos) ~= "Vector3" then return end
+	for _, b in st.scan do
+		for _, x in b.list do if flat(x.pos - pos).Magnitude < 12 then x.gone = true end end
+	end
+end)
+local FULL, SPOTS = 10, { { -120, -130 }, { -48, -196 }, { 48, -196 }, { 120, -130 }, { -158, -276 }, { 158, -276 }, { -67, -350 }, { 67, -350 }, { -146, -440 }, { 146, -440 } }
+local function scan(k)
+	local b, model = book(k), workspace.Kingdoms:FindFirstChild(k)
+	if not model then return end
+	b.asked += 1
+	b.askAt = os.clock()
+	local mid = model:GetPivot().Position
+	for _, p in SPOTS do
+		local at = Vector3.new(mid.X + p[1], 3, p[2] * mid.Z / -336)
+		-- later requests push out earlier ones, so each look asks only for what is still missing
+		local known
+		for _, x in b.list do if flat(x.pos - at).Magnitude < 45 then known = true end end
+		if not known then task.spawn(function() pcall(function() plr:RequestStreamAroundAsync(at, 2) end) end) end
+	end
+end
+-- enough seen to decide: the full set, or five looks
+local function settled(b)
+	local n = 0
+	for _ in b.list do n += 1 end
+	return n >= FULL or (b.asked >= 5 and os.clock() - b.askAt > 1)
+end
+task.spawn(function()
+	while alive do
+		pcall(function()
+			if not Data.IsReady() then return end
+			if os.clock() > (st.noteAt or 0) then st.noteAt = os.clock() + 1 noteAll() end
+			if not e.cages or kingdom() or covered() then return end
+			-- cages drop in one by one over the first seconds of a round
+			if refreshIn() > 297 then return end
+			for _, k in Config.Kingdoms.order do
+				if k ~= "K0" and k ~= "K10" and wanted(k) and Progress.kingdomOpen(Data.Get("conquered"), k) then
+					local b = book(k)
+					if b.asked < 5 and not settled(b) and os.clock() - b.askAt > 0.8 then
+						scan(k)
+						task.wait(0.4)
+					end
+				end
+			end
+		end)
+		task.wait(0.1)
+	end
+end)
+-- false, or the highest rarity known to be there (the wanted minimum when the game has not announced anything)
+function worthGoing(k)
+	local low = wanted(k)
+	if not low then return false end
+	local seen = book(k)
+	if not settled(seen) then return false end
+	if next(seen.list) then
+		local top
+		for _, x in seen.list do
+			if not x.gone and not st.skip[x.key] and good(x.id, x.mut, k) then top = math.max(top or 0, rankOf(x.id)) end
+		end
+		return top or false
+	end
+	-- nothing streamed in: fall back on the game's announcements
+	local A = Config.Announce
+	local start, top = (State:GetAttribute("RefreshAt") or 0) - 305, nil
+	for _, x in rare.list do
+		if x.at >= start and x.k == k and fits(x.id, x.mut, k) then top = math.max(top or 0, rankOf(x.id)) end
+	end
+	if top then return top end
+	if A.skipKingdoms[k] or not ((RANK[low] or 1) >= RANK[A.alwaysFrom] or e.mutation == A.alwaysMutation) then return RANK[low] or 1 end
+	return rare.since > start + 5 and (RANK[low] or 1)
+end
+-- which kingdom to visit now: the one with the highest rarity first, the main one on a tie
+function nextTrip()
+	local main, best, top = bestKingdom(), nil, 0
+	for _, k in Config.Kingdoms.order do
+		if k ~= "K0" and k ~= "K10" and st.done[k] ~= State:GetAttribute("RefreshAt") and Progress.kingdomOpen(Data.Get("conquered"), k) then
+			local v = worthGoing(k)
+			if v and v + (k == main and 0.5 or 0) > top then best, top = k, v + (k == main and 0.5 or 0) end
+		end
+	end
+	return best
 end
 local function pickCage()
-	local want = e
-	local floor, index, best, score = floorIncome(), Data.Get("index") or {}, nil, nil
+	local best, score
 	local r = body()
 	if not r then return end
 	for _, c in workspace.Cages:GetChildren() do
@@ -477,9 +585,9 @@ local function pickCage()
 		local mine = tostring(c:GetAttribute("SpotKey")):match("^[^:]+") == kingdom()
 		if mine and id and Config.Heroes[id] and not st.skip[key] then
 			local v = cageValue(c)
-			local good = fits(id, mut)
-			if good and (not want.better or v > floor or not index[id .. ":" .. mut]) then
-				local rate = math.sqrt(v) / (flat(c:GetPivot().Position - r.Position).Magnitude / 32 + 6)
+			if good(id, mut, kingdom()) then
+				-- higher rarity always first, then value for the walking time
+				local rate = rankOf(id) * 1e6 + math.sqrt(v) / (flat(c:GetPivot().Position - r.Position).Magnitude / 32 + 6)
 				if not score or rate > score then best, score = c, rate end
 			end
 		end
@@ -546,7 +654,8 @@ local function doCage(c)
 	local quit = function() return not c.Parent or not kingdom() or refreshIn() < 4 or dragonOn() end
 	st.text = "ไปช่วย " .. name
 	local g = guardOf(c)
-	if not walk(cage, 16, quit) and not manual() then
+	-- with warp on, hit() jumps straight to the guard: no stop at the cage first
+	if not (g and warping()) and not walk(cage, 16, quit) and not manual() then
 		st.skip[key] = true
 		say((c.Parent and "ไปไม่ถึง " or "กรงหายไปก่อนถึง ") .. name)
 	end
@@ -564,11 +673,13 @@ local function doCage(c)
 		if prompt then
 			st.text = "เปิดกรง " .. name
 			local r, h = body()
-			if flat(r.Position - cage).Magnitude > 11 then h:MoveTo(cage)
+			if not r then task.wait(0.1) continue end
+			if flat(r.Position - cage).Magnitude > 11 then if not warp(cage, 9) then h:MoveTo(cage) end
 			else
 				h:MoveTo(r.Position)
 				pcall(fireproximityprompt, prompt)
-				task.wait(0.5)
+				local asked = os.clock()
+				repeat task.wait() until (plr:GetAttribute("HeroesFreed") or 0) > had or os.clock() - asked > 0.5
 			end
 		elseif g then
 			local hp = g:GetAttribute("Health") or 0
@@ -577,8 +688,9 @@ local function doCage(c)
 			if os.clock() - seenAt > 20 then st.skip[key] = true say("ตีไม่เข้า ข้าม " .. name) return end
 			hit(g)
 		else
-			local _, h = body()
-			if h then h:MoveTo(cage) end
+			-- guard down: be at the cage before the prompt opens
+			local r, h = body()
+			if h and flat(r.Position - cage).Magnitude > 10 and not warp(cage, 9) then h:MoveTo(cage) end
 			if os.clock() - seenAt > 25 then st.skip[key] = true say("ไม่เจอยามหรือปุ่มเปิดกรง " .. name) return end
 		end
 		task.wait(0.08)
@@ -806,26 +918,27 @@ task.spawn(function()
 			end
 			if here then
 				if here == k and bossReady(k) then doBoss(k) return end
-				local c = here == k and e.cages and refreshIn() > 15 and pickCage()
+				local c = e.cages and refreshIn() > 15 and pickCage()
 				if c then doCage(c) return end
-				if here == k then st.doneAt = State:GetAttribute("RefreshAt") end
+				st.done[here] = State:GetAttribute("RefreshAt")
 				goHome()
 				return
 			end
-			local trip = bossReady(k) or (e.cages and refreshIn() > 45 and st.doneAt ~= State:GetAttribute("RefreshAt") and worthGoing(k))
+			local hunt = e.cages and refreshIn() > 20 and nextTrip()
+			local trip = hunt or bossReady(k) and k
 			if trip and not low() then
-				if not goTo(k) and not manual() then
+				if not goTo(trip) and not manual() then
 					st.fail = (st.fail or 0) + 1
-					if st.fail > 2 then st.fail, st.doneAt, st.bossWait = 0, State:GetAttribute("RefreshAt"), os.clock() + 300 end
+					if st.fail > 2 then st.fail, st.done[trip], st.bossWait = 0, State:GetAttribute("RefreshAt"), os.clock() + 300 end
 				end
 			elseif e.train then
 				train()
 			else
-				st.text = e.cages and (worthGoing(k) and "รอกรงชุดใหม่" or "รอบนี้ไม่มีตัวที่เลือก รอรอบใหม่") or "รอ"
+				st.text = e.cages and "รอบนี้ไม่มีตัวที่เลือก รอรอบใหม่" or "รอ"
 			end
 		end)
 		if not ok then st.err = tostring(err) end
-		task.wait(0.25)
+		task.wait(0.1)
 	end
 end)
 
@@ -926,7 +1039,7 @@ getgenv().__CKOFF = function()
 	feel:Destroy()
 	if Win then pcall(function() Win:Unload() end) end
 end
-getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing, chance = chance }
+getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing, trip = nextTrip, scan = scan, wanted = wanted, chance = chance }
 
 local okL, Lib = pcall(function()
 	return loadstring(getgenv().__TS_MACLIB or game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
@@ -949,7 +1062,7 @@ local function pick(sec, name, key, values, label)
 	sec:Dropdown({ Name = name, Multi = false, Required = true, Options = opts, Default = def, Callback = function(v)
 		if type(v) == "table" then for k, yes in v do v = type(k) == "number" and yes or k break end end
 		local i = table.find(opts, v)
-		if i then e[key] = values[i] st.doneAt = nil save() end
+		if i then e[key] = values[i] st.done = {} save() end
 	end }, "CK" .. key)
 end
 local function short(n)
@@ -959,7 +1072,7 @@ local function short(n)
 	return ("%d"):format(n)
 end
 
-local function retry() st.doneAt, st.skip, st.bossWait = nil, {}, 0 end
+local function retry() st.done, st.skip, st.bossWait = {}, {}, 0 end
 local F = Tabs.Farm:Section({ Side = "Left" })
 F:Header({ Text = "ช่วยฮีโร่" })
 toggle(F, "Auto ช่วยฮีโร่จากกรง", "cages", retry)
@@ -967,8 +1080,8 @@ toggle(F, "Auto คลิกตี (ไวสุดที่เกมให้)"
 toggle(F, "วาร์ปแทนเดิน (เสี่ยงโดนเตะกว่าเดิน)", "warp", function() st.noWarp, st.pulls = nil, 0 end)
 local places = { "Auto" }
 for _, k in Config.Kingdoms.order do if k ~= "K0" and k ~= "K10" then places[#places + 1] = k end end
-pick(F, "อาณาจักร", "kingdom", places, function(k) return k == "Auto" and "Auto (ไกลสุดที่เปิด)" or k:sub(2) .. ". " .. Config.Kingdoms[k].displayName end)
-pick(F, "ระดับขั้นต่ำ", "rarity", RARITIES)
+pick(F, "ด่านหลัก", "kingdom", places, function(k) return k == "Auto" and "Auto (ไกลสุดที่เปิด)" or k:sub(2) .. ". " .. Config.Kingdoms[k].displayName end)
+pick(F, "ด่านหลักเอาขั้นต่ำ", "rarity", RARITIES)
 pick(F, "Mutation", "mutation", MUTS, function(m)
 	return m == "Any" and "ทั้งหมด" or (m == "Chosen" or m == "Infernal") and "เฉพาะ " .. m or m .. " ขึ้นไป"
 end)
@@ -978,6 +1091,14 @@ toggle(F, "Auto ฝึก Might ตอนว่าง", "train")
 toggle(F, "Auto สู้บอส", "boss", retry)
 toggle(F, "Auto ล่ามังกรป่า", "dragon")
 pick(F, "เริ่มสู้บอสเมื่อ Might ถึง", "bossAt", { 50, 75, 100, 150 }, function(v) return v .. "% ของที่แนะนำ" end)
+local F3 = Tabs.Farm:Section({ Side = "Left" })
+F3:Header({ Text = "แวะด่านอื่นด้วย (เลือกขั้นต่ำแต่ละด่าน)" })
+for i = 9, 1, -1 do
+	local have, list = {}, { "Off" }
+	for _, id in Config.Kingdoms["K" .. i].heroPool do have[Config.Heroes[id].rarity] = true end
+	for _, v in RARITIES do if have[v] then list[#list + 1] = v end end
+	pick(F3, i .. ". " .. Config.Kingdoms["K" .. i].displayName, "k" .. i, list, function(v) return v == "Off" and "ไม่แวะ" or v .. (v == list[#list] and "" or " ขึ้นไป") end)
+end
 local F2 = Tabs.Farm:Section({ Side = "Right" })
 F2:Header({ Text = "ตอนนี้" })
 local farmLbl = F2:Label({ Text = "-" })
@@ -1018,12 +1139,21 @@ task.spawn(function()
 		pcall(function()
 			local k = bestKingdom()
 			local need = k and Might.limitOf(k)
+			local peek = ""
+			for i = 9, 1, -1 do
+				local x = st.scan["K" .. i]
+				if x and x.round == State:GetAttribute("RefreshAt") and wanted("K" .. i) then
+					local top, n = nil, 0
+					for _, h in x.list do if h.gone then continue end n += 1 if not top or rankOf(h.id) > rankOf(top) then top = h.id end end
+					peek ..= ("\nส่องด่าน %d: %d กรง ดีสุด %s"):format(i, n, top and Config.Heroes[top].rarity or "-")
+				end
+			end
 			local wild = State:FindFirstChild("WildDragon")
 			local left = wild and math.max(0, math.ceil((wild:GetAttribute("NextAt") or 0) - workspace:GetServerTimeNow())) or 0
 			local phase = wild and wild:GetAttribute("Phase")
 			local dragon = (phase == "gather" or phase == "fight") and "มาแล้ว!" or ("อีก %d:%02d นาที"):format(left // 60, left % 60)
-			farmLbl:UpdateName(("%s\nอาณาจักร: %s\nMight %s / แนะนำ %s · แรงทีมสู้บอสได้ %s\nช่วยแล้ว %d ตัว · กรงรีใน %d วิ\nมังกรป่า: %s"):format(st.text,
-				k and Config.Kingdoms[k].displayName or "-", short(Data.Get("might") or 0), need and short(need) or "-", need and ("~%d%%"):format(math.min(chanceNow(k) * 100, 999)) or "-", st.freed, math.max(0, refreshIn()), dragon))
+			farmLbl:UpdateName(("%s\nอาณาจักร: %s\nMight %s / แนะนำ %s · แรงทีมสู้บอสได้ %s\nช่วยแล้ว %d ตัว · กรงรีใน %d วิ%s\nมังกรป่า: %s"):format(st.text,
+				k and Config.Kingdoms[k].displayName or "-", short(Data.Get("might") or 0), need and short(need) or "-", need and ("~%d%%"):format(math.min(chanceNow(k) * 100, 999)) or "-", st.freed, math.max(0, refreshIn()), peek, dragon))
 			logLbl:UpdateName(#st.log > 0 and table.concat(st.log, "\n") or "-")
 			local C, out = Config.Upgrades, { "ทองที่มี " .. short(Data.Get("gold") or 0) }
 			for _, x in { { "ลานฝึก", "training", "trainingLevel" }, { "ปราสาท", "castle", "castleLevel" }, { "ค่ายทหาร", "barracks", "barracksLevel" } } do
