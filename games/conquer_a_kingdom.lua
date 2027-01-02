@@ -594,13 +594,19 @@ function worthGoing(k)
 	if A.skipKingdoms[k] or not ((RANK[low] or 1) >= RANK[A.alwaysFrom] or e.mutation == A.alwaysMutation) then return RANK[low] or 1 end
 	return rare.since > start + 5 and (RANK[low] or 1)
 end
--- which kingdom to visit now: the one with the highest rarity first, the main one on a tie
+-- which kingdom to visit now: the newest one first, always; then the stopovers, highest rarity first
 function nextTrip()
 	local main, best, top = bestKingdom(), nil, 0
+	local function open(k) return k ~= "K0" and k ~= "K10" and st.done[k] ~= State:GetAttribute("RefreshAt") and Progress.kingdomOpen(Data.Get("conquered"), k) end
+	if main and open(main) then
+		if worthGoing(main) then return main end
+		-- its cages are still dropping in: no stopover before they have been seen
+		if wanted(main) and refreshIn() > 290 and not settled(book(main)) then return nil end
+	end
 	for _, k in Config.Kingdoms.order do
-		if k ~= "K0" and k ~= "K10" and st.done[k] ~= State:GetAttribute("RefreshAt") and Progress.kingdomOpen(Data.Get("conquered"), k) then
+		if k ~= main and open(k) then
 			local v = worthGoing(k)
-			if v and v + (k == main and 0.5 or 0) > top then best, top = k, v + (k == main and 0.5 or 0) end
+			if v and v > top then best, top = k, v end
 		end
 	end
 	return best
@@ -1196,7 +1202,7 @@ toggle(F, "Auto สู้บอส", "boss", retry)
 toggle(F, "Auto ล่ามังกรป่า", "dragon")
 pick(F, "เริ่มสู้บอสเมื่อ Might ถึง", "bossAt", { 50, 75, 100, 150 }, function(v) return v .. "% ของที่แนะนำ" end)
 local F3 = Tabs.Farm:Section({ Side = "Left" })
-F3:Header({ Text = "แวะด่านอื่นด้วย (เลือกขั้นต่ำแต่ละด่าน)" })
+F3:Header({ Text = "แวะด่านอื่น หลังเก็บด่านล่าสุดหมด (เลือกขั้นต่ำ)" })
 for i = 9, 1, -1 do
 	local have, list = {}, { "Off" }
 	for _, id in Config.Kingdoms["K" .. i].heroPool do have[Config.Heroes[id].rarity] = true end
