@@ -546,7 +546,10 @@ local function doCage(c)
 	local quit = function() return not c.Parent or not kingdom() or refreshIn() < 4 or dragonOn() end
 	st.text = "ไปช่วย " .. name
 	local g = guardOf(c)
-	if not walk(cage, 16, quit) and not manual() then st.skip[key] = true end
+	if not walk(cage, 16, quit) and not manual() then
+		st.skip[key] = true
+		say((c.Parent and "ไปไม่ถึง " or "กรงหายไปก่อนถึง ") .. name)
+	end
 	local t, seen, seenAt = os.clock(), nil, os.clock()
 	while alive and e.cages and not manual() and not quit() and os.clock() - t < 120 do
 		if low() then st.skip[key] = true say("เลือดน้อย ถอยจาก " .. name) goHome() return end
@@ -576,17 +579,45 @@ local function doCage(c)
 		else
 			local _, h = body()
 			if h then h:MoveTo(cage) end
-			if os.clock() - seenAt > 25 then st.skip[key] = true return end
+			if os.clock() - seenAt > 25 then st.skip[key] = true say("ไม่เจอยามหรือปุ่มเปิดกรง " .. name) return end
 		end
 		task.wait(0.08)
 	end
-	if os.clock() - t >= 120 then st.skip[key] = true end
+	if os.clock() - t >= 120 then st.skip[key] = true say("ช้าเกิน 2 นาที ข้าม " .. name) end
 end
 
 ------------------------------------------------------------------ boss
+-- how much of the boss the team should get through before it falls: 1 = enough to win.
+-- 4.2 comes from two real fights: K5 (won) and K6 (lost after 2.08M damage), so it is a rough guide
+local function chance(k)
+	local b = Config.Bosses[Config.Kingdoms[k] and Config.Kingdoms[k].boss or ""]
+	if not b or not b.bodyguard or not b.king then return 1 end
+	local team = table.clone(Data.Get("party") or {})
+	local legion = HeroStats.legion(team)
+	local own = Data.Get("dragons") or {}
+	for _, d in own.owned or {} do if table.find(own.equipped or {}, d.uid) then team[#team + 1] = d end end
+	local sword = Config.Swords.list[(Data.Get("swords") or {}).equipped or 1]
+	local dps, hp = 0, 0
+	for _, h in team do
+		local def = Config.Heroes[h.typeId] or Dragons.combatDef(h.typeId, h) or {}
+		dps += HeroStats.damage(h, h, legion) / (def.attackInterval or 1)
+		hp += HeroStats.health(h, h, legion)
+	end
+	dps = dps * Might.mult(Data.Get("might") or 0, Data.Get("conquered")) + (sword and sword.damage or 0) * Config.Combat.kingAttacksPerSecond
+	local g, late = b.bodyguard, b.king.soul and b.king.soul.awakened
+	local total = g.count * g.maxHealth + b.king.maxHealth + (late and late.maxHealth or 0)
+	return 4.2 * dps * hp / (g.count * g.damage / g.attackInterval) / total
+end
+local function chanceNow(k)
+	if os.clock() > (st.oddsAt or 0) then
+		local ok, v = pcall(chance, k)
+		st.odds, st.oddsAt = ok and v or 1, os.clock() + 3
+	end
+	return st.odds
+end
 local function bossReady(k)
 	local need = Might.limitOf(k)
-	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait
+	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= 0.8
 end
 -- eight ways to run: the open one that ends furthest from every enemy
 local function retreat()
@@ -839,17 +870,26 @@ task.spawn(function()
 			if e.hatch then
 				local now, waiting, used = workspace:GetServerTimeNow(), 0, 0
 				for _, egg in table.clone(d.eggs or {}) do
-					if egg.seat or egg.instant then
-						used += 1
+					-- seat 0 = still waiting for a spot
+					local seated = (tonumber(egg.seat) or 0) > 0
+					if seated or egg.instant then
+						if seated then used += 1 end
 						if (egg.readyAt or math.huge) <= now or egg.instant then
-							if ask("DragonRequest", "hatch", egg.uid) then say("ฟักไข่ " .. tostring(egg.rarity) .. " แล้ว") end
+							if ask("DragonRequest", "hatch", egg.uid) then
+								if seated then used -= 1 end
+								say("ฟักไข่ " .. tostring(egg.rarity) .. " แล้ว")
+							end
 							task.wait(1)
 						end
 					else
 						waiting += 1
 					end
 				end
-				if waiting > 0 and used < Dragons.eggSeats(d, Data.Get("premium")) and ask("DragonRequest", "placeBest") then say("วางไข่ในเตาแล้ว") end
+				for _ = 1, math.min(waiting, Dragons.eggSeats(d, Data.Get("premium")) - used) do
+					if not ask("DragonRequest", "placeBest") then break end
+					say("วางไข่ในช่องว่างแล้ว")
+					task.wait(0.5)
+				end
 			end
 			if e.eqHero then
 				local now = newest(Data.Get("army") or {}) + newest(Data.Get("party") or {})
@@ -884,7 +924,7 @@ getgenv().__CKOFF = function()
 	feel:Destroy()
 	if Win then pcall(function() Win:Unload() end) end
 end
-getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing }
+getgenv().__CK = { e = e, st = st, pickCage = pickCage, floor = floorIncome, next = nextUpgrade, best = bestKingdom, route = route, body = body, goTo = goTo, goHome = goHome, worth = worthGoing, chance = chance }
 
 local okL, Lib = pcall(function()
 	return loadstring(getgenv().__TS_MACLIB or game:HttpGet("https://github.com/biggaboy212/Maclib/releases/latest/download/maclib.txt"))()
@@ -980,8 +1020,8 @@ task.spawn(function()
 			local left = wild and math.max(0, math.ceil((wild:GetAttribute("NextAt") or 0) - workspace:GetServerTimeNow())) or 0
 			local phase = wild and wild:GetAttribute("Phase")
 			local dragon = (phase == "gather" or phase == "fight") and "มาแล้ว!" or ("อีก %d:%02d นาที"):format(left // 60, left % 60)
-			farmLbl:UpdateName(("%s\nอาณาจักร: %s\nMight %s / แนะนำ %s\nช่วยแล้ว %d ตัว · กรงรีใน %d วิ\nมังกรป่า: %s"):format(st.text,
-				k and Config.Kingdoms[k].displayName or "-", short(Data.Get("might") or 0), need and short(need) or "-", st.freed, math.max(0, refreshIn()), dragon))
+			farmLbl:UpdateName(("%s\nอาณาจักร: %s\nMight %s / แนะนำ %s · แรงทีมสู้บอสได้ %s\nช่วยแล้ว %d ตัว · กรงรีใน %d วิ\nมังกรป่า: %s"):format(st.text,
+				k and Config.Kingdoms[k].displayName or "-", short(Data.Get("might") or 0), need and short(need) or "-", need and ("~%d%%"):format(math.min(chanceNow(k) * 100, 999)) or "-", st.freed, math.max(0, refreshIn()), dragon))
 			logLbl:UpdateName(#st.log > 0 and table.concat(st.log, "\n") or "-")
 			local C, out = Config.Upgrades, { "ทองที่มี " .. short(Data.Get("gold") or 0) }
 			for _, x in { { "ลานฝึก", "training", "trainingLevel" }, { "ปราสาท", "castle", "castleLevel" }, { "ค่ายทหาร", "barracks", "barracksLevel" } } do
