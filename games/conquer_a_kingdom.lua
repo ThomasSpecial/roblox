@@ -634,8 +634,10 @@ function cagesLeft(left)
 	if kingdom() and pickCage() or nextTrip() then leftIs = true return true end
 	-- the new cages are still dropping in: give the look a few seconds before deciding
 	if left > 40 then
+		-- the clock sits at zero for about 5 s before the new round counts; until then the list is last round's
+		local turning = refreshIn() < 1 or refreshIn() > 294
 		for _, k in Config.Kingdoms.order do
-			if k ~= "K0" and k ~= "K10" and wanted(k) and Progress.kingdomOpen(Data.Get("conquered"), k) and not settled(book(k)) then leftIs = true end
+			if k ~= "K0" and k ~= "K10" and wanted(k) and Progress.kingdomOpen(Data.Get("conquered"), k) and (turning or not settled(book(k))) then leftIs = true end
 		end
 	end
 	return leftIs
@@ -1002,7 +1004,8 @@ task.spawn(function()
 			local k, here = bestKingdom(), kingdom()
 			if dragonOn() and (not plr:GetAttribute("InBossFight") or here == ARENA) then doDragon() return end
 			if plr:GetAttribute("InBossFight") and here ~= ARENA then
-				if e.boss then fightBoss(here or k) end
+				-- thrown out of the dragon arena the flag stays up for a moment: that is no castle boss
+				if e.boss and here then fightBoss(here) end
 				return
 			end
 			if not here and upgrading() and os.clock() > upgradeAt then
