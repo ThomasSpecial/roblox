@@ -74,7 +74,7 @@ local function manual()
 	for _, k in { Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D } do
 		if UIS:IsKeyDown(k) then handsAt = os.clock() end
 	end
-	return os.clock() - handsAt < 8
+	return os.clock() - handsAt < (st.rush and 2.5 or 8)
 end
 
 -- stop() is asked every step; walking ends early the moment it returns true
@@ -372,6 +372,24 @@ local function dragonSoon()
 	local phase = d:GetAttribute("Phase")
 	return phase == "gather" and st.dragonDone ~= d:GetAttribute("FightAt") or (d:GetAttribute("NextAt") or math.huge) - workspace:GetServerTimeNow() < 120
 end
+local function gateOf(k)
+	for _, p in game:GetService("CollectionService"):GetTagged("KingdomPortal") do
+		if p:GetAttribute("Kingdom") == k and p:IsDescendantOf(workspace) then return p end
+	end
+end
+-- everybody starts from the city when the cages change: be at the gate already, not on the training pad
+local function stage(k)
+	local gate = gateOf(k)
+	local r = body()
+	if not gate or not r then return end
+	st.text = "รอหน้าประตู กรงใหม่กำลังลง"
+	local front = flat(workspace.Hub.Pit.Portal.Position - gate.Position).Unit
+	local at = Vector3.new(gate.Position.X, 3, gate.Position.Z) + front * 14
+	if flat(at - r.Position).Magnitude < 12 then return end
+	markYard()
+	leaveTraining()
+	walk(at, 4, kingdom, true)
+end
 local function goTo(k)
 	if kingdom() == k then return true end
 	markYard()
@@ -530,7 +548,7 @@ end
 local function settled(b)
 	local n = 0
 	for _ in b.list do n += 1 end
-	return n >= FULL or (b.asked >= 5 and os.clock() - b.askAt > 1)
+	return n >= FULL or (b.asked >= 5 and refreshIn() < 292 and os.clock() - b.askAt > 1)
 end
 task.spawn(function()
 	while alive do
@@ -539,13 +557,13 @@ task.spawn(function()
 			if os.clock() > (st.noteAt or 0) then st.noteAt = os.clock() + 1 noteAll() end
 			if not e.cages or kingdom() or covered() then return end
 			-- cages drop in one by one over the first seconds of a round
-			if refreshIn() > 297 then return end
+			if refreshIn() > 299.7 then return end
 			for _, k in Config.Kingdoms.order do
 				if k ~= "K0" and k ~= "K10" and wanted(k) and Progress.kingdomOpen(Data.Get("conquered"), k) then
 					local b = book(k)
-					if b.asked < 5 and not settled(b) and os.clock() - b.askAt > 0.8 then
+					if (b.asked < 5 or refreshIn() > 292) and not settled(b) and os.clock() - b.askAt > 0.6 then
 						scan(k)
-						task.wait(0.4)
+						task.wait(0.25)
 					end
 				end
 			end
@@ -558,7 +576,6 @@ function worthGoing(k)
 	local low = wanted(k)
 	if not low then return false end
 	local seen = book(k)
-	if not settled(seen) then return false end
 	if next(seen.list) then
 		local top
 		for _, x in seen.list do
@@ -566,6 +583,7 @@ function worthGoing(k)
 		end
 		return top or false
 	end
+	if not settled(seen) then return false end
 	-- nothing streamed in: fall back on the game's announcements
 	local A = Config.Announce
 	local start, top = (State:GetAttribute("RefreshAt") or 0) - 305, nil
@@ -728,7 +746,7 @@ end
 
 ------------------------------------------------------------------ boss
 -- how much of the boss the team should get through before it falls: 1 = enough to win.
--- 4.2 comes from two real fights: K5 (won) and K6 (lost after 2.08M damage), so it is a rough guide
+-- 2.4 is fitted on real fights: K5 won, K6 stopped after 2.1M (weak team) and 6.9M of 14.6M (Legendary team)
 local function chance(k)
 	local b = Config.Bosses[Config.Kingdoms[k] and Config.Kingdoms[k].boss or ""]
 	if not b or not b.bodyguard or not b.king then return 1 end
@@ -746,18 +764,19 @@ local function chance(k)
 	dps = dps * Might.mult(Data.Get("might") or 0, Data.Get("conquered")) + (sword and sword.damage or 0) * Config.Combat.kingAttacksPerSecond
 	local g, late = b.bodyguard, b.king.soul and b.king.soul.awakened
 	local total = g.count * g.maxHealth + b.king.maxHealth + (late and late.maxHealth or 0)
-	return 4.2 * dps * hp / (g.count * g.damage / g.attackInterval) / total
+	-- heroes land a bit over half of their paper damage; a refresh throws everybody out of the fight
+	return 2.4 * dps * hp / (g.count * g.damage / g.attackInterval) / total, total / (dps * 0.55) + 20
 end
 local function chanceNow(k)
 	if os.clock() > (st.oddsAt or 0) then
-		local ok, v = pcall(chance, k)
-		st.odds, st.oddsAt = ok and v or 1, os.clock() + 3
+		local ok, v, secs = pcall(chance, k)
+		st.odds, st.bossSecs, st.oddsAt = ok and v or 1, ok and secs or 90, os.clock() + 3
 	end
 	return st.odds
 end
 local function bossReady(k)
 	local need = Might.limitOf(k)
-	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= 0.8 and not dragonSoon()
+	return e.boss and need and not table.find(Data.Get("conquered") or {}, k) and (Data.Get("might") or 0) >= need * e.bossAt / 100 and os.clock() > st.bossWait and chanceNow(k) >= 0.8 and refreshIn() > math.min(st.bossSecs, 270) and not dragonSoon()
 end
 -- eight ways to run: the open one that ends furthest from every enemy
 local function retreat()
@@ -805,9 +824,17 @@ local function fight(label, going)
 	end
 end
 local function fightBoss(k)
-	fight("สู้บอส", function() return e.boss and plr:GetAttribute("InBossFight") end)
-	task.wait(3)
-	say(table.find(Data.Get("conquered") or {}, k) and "ชนะบอส เปิดอาณาจักรใหม่" or "ยังไม่ชนะบอส ฝึกต่อก่อน")
+	local state, left = State:FindFirstChild("Boss_" .. k), ""
+	local from = State:GetAttribute("RefreshAt")
+	fight("สู้บอส", function()
+		if not (e.boss and plr:GetAttribute("InBossFight")) then return false end
+		local stage, hp, max = state and state:GetAttribute("Stage"), state and state:GetAttribute("StageHealth") or 0, state and state:GetAttribute("StageMaxHealth") or 0
+		if max > 0 and hp > 0 then left = ("%s เหลือ %d%%"):format(stage == "stage1" and "ยาม" or "บอส", math.ceil(hp / max * 100)) end
+		return true
+	end)
+	local cut = State:GetAttribute("RefreshAt") ~= from or refreshIn() < 1
+	task.wait(1)
+	say(table.find(Data.Get("conquered") or {}, k) and "ชนะบอส เปิดอาณาจักรใหม่" or "ยังไม่ชนะบอส " .. left .. (cut and " (กรงรีตัดจบ)" or ""))
 end
 local function doDragon()
 	local d = State.WildDragon
@@ -833,13 +860,33 @@ local function doBoss(k)
 	local f = workspace.Kingdoms[k]:FindFirstChild("Boss")
 	local spot = f and f:FindFirstChild("Prompt")
 	local prompt = spot and spot:FindFirstChildWhichIsA("ProximityPrompt", true)
+	local state = State:FindFirstChild("Boss_" .. k)
+	local stage = function() return state and state:GetAttribute("Stage") or "idle" end
 	st.text = "ไปหาบอส"
-	st.bossWait = os.clock() + 600
-	if not prompt or not walk(spot.Position, 8) then return end
-	pcall(fireproximityprompt, prompt)
-	local t = os.clock()
-	repeat task.wait(0.2) until plr:GetAttribute("InBossFight") or os.clock() - t > 20
-	if plr:GetAttribute("InBossFight") then fightBoss(k) end
+	st.bossWait = os.clock() + 20
+	if not prompt then say("หาปุ่มเริ่มบอสไม่เจอ") return end
+	if not walk(spot.Position, 8) then return end
+	-- one press can be lost right after a jump: press until the 10 s countdown shows, then wait for the fight
+	local t, pressAt, from = os.clock(), 0, State:GetAttribute("RefreshAt")
+	while alive and e.boss and not manual() and kingdom() == k and not plr:GetAttribute("InBossFight") and State:GetAttribute("RefreshAt") == from do
+		if os.clock() - t > (stage() == "idle" and 8 or 25) then break end
+		if stage() == "idle" and os.clock() - pressAt > 0.7 then
+			pressAt = os.clock()
+			local r, h = body()
+			if r and flat(r.Position - spot.Position).Magnitude > 9 then h:MoveTo(spot.Position) end
+			pcall(fireproximityprompt, prompt)
+		end
+		st.text = stage() == "countdown" and ("บอสเริ่มใน %d วิ"):format(math.max(0, (state:GetAttribute("StartsAt") or 0) - workspace:GetServerTimeNow())) or "กดเริ่มบอส"
+		task.wait(0.1)
+	end
+	if plr:GetAttribute("InBossFight") then
+		st.bossWait = os.clock() + 600
+		fightBoss(k)
+	else
+		local r = body()
+		say(("เริ่มบอสไม่ได้ (ปุ่ม%s ห่าง %d)"):format(prompt.Enabled and "เปิด" or "ปิด", r and flat(r.Position - spot.Position).Magnitude or -1))
+		st.bossWait = os.clock() + 60
+	end
 end
 
 ------------------------------------------------------------------ upgrades (gold only)
@@ -927,6 +974,7 @@ task.spawn(function()
 		local ok, err = pcall(function()
 			if not busy() then st.text = "ยังไม่ได้เปิดอะไร" return end
 			if not Data.IsReady() or not body() or covered() then st.text = "รอโหลด" return end
+			st.rush = e.cages and not kingdom() and nextTrip() ~= nil
 			if manual() then st.text = "คุณบังคับอยู่ พักก่อน" return end
 			local k, here = bestKingdom(), kingdom()
 			if dragonOn() and (not plr:GetAttribute("InBossFight") or here == ARENA) then doDragon() return end
@@ -959,6 +1007,8 @@ task.spawn(function()
 					st.fail = (st.fail or 0) + 1
 					if st.fail > 2 then st.fail, st.done[trip], st.bossWait = 0, State:GetAttribute("RefreshAt"), os.clock() + 300 end
 				end
+			elseif e.cages and (refreshIn() < 4 or refreshIn() > 293) and not low() then
+				stage(k)
 			elseif e.train then
 				train()
 			else
