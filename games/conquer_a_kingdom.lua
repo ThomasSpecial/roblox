@@ -892,12 +892,14 @@ task.spawn(function()
 				end
 			end
 			if e.eqHero then
-				local now = newest(Data.Get("army") or {}) + newest(Data.Get("party") or {})
+				-- the slot count is part of it: a new slot changes nothing else, and it stayed empty
+				local party, slots = Data.Get("party") or {}, Data.Get("partySlots") or 2
+				local now = newest(Data.Get("army") or {}) .. "/" .. newest(party) .. "/" .. slots
 				if seen.heroes ~= now and ask("ArmyRequest", "autoBest") then seen.heroes = now say("ใส่ฮีโร่ชุดเก่งสุดแล้ว") end
 			end
 			if e.eqDragon then
 				d = Data.Get("dragons") or {}
-				local now = newest(d.owned or {})
+				local now = newest(d.owned or {}) .. "/" .. tostring(d.dragonSlotsGold) .. "/" .. #(d.equipped or {})
 				if seen.dragons ~= now and ask("DragonRequest", "equipBest") then seen.dragons = now say("ใส่มังกรตัวเก่งสุดแล้ว") end
 			end
 			if not e.eqHero then seen.heroes = nil end
